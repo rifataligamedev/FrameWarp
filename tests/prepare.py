@@ -8,9 +8,15 @@ read_timing = 'reshade::get_config_value(nullptr, "FrameWarp", "FrameGenTiming",
 assert s.count(read_timing) == 1
 s = s.replace(read_timing, 'test_get_timing(timing)')
 s=s.replace('reshade::log::message(reshade::log::level::info, text);','(void)text;')
+# Saving a setting in the test program is just noted, never written (there is no ReShade host to call).
+save = 'reshade::set_config_value('
+assert s.count(save) >= 1
+s = s.replace(save, 'test_set_config_value(')
 start=s.index('static std::wstring beside(')
 end=s.index('\n}',start)+2
-s=s[:start]+'''static std::wstring beside(const wchar_t *name)
+s=s[:start]+'''// (No ReShade in the test program: saving a setting is just noted, never written.)
+template <typename... A> static void test_set_config_value(A &&...) {}
+static std::wstring beside(const wchar_t *name)
 {
     static const auto folder = [] {
         auto dir = std::filesystem::temp_directory_path() / (L"FrameWarpTest-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64()));
