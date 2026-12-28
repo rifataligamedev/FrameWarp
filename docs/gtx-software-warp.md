@@ -97,6 +97,10 @@ the frame, and so how far to warp it.
   **Edge blur** is set. Moving objects ghost, as they do with NVIDIA's runtime.
 - The fallback needs the game to turn the view with the mouse and draws the HUD in the same place from frame to
   frame (ULTRAKILL's HUD does; a HUD that slides in or bounces does not hold).
+- The warp is only written for swap chains in `R8G8B8A8` (UNORM or sRGB), `R10G10B10A2` or `R16G16B16A16_FLOAT`.
+  A BGRA swap chain is not warped: the frame is shown as it is, and `Frame Warp: the swap chain's format <n> is
+  not one the warp is written to here; no warp` is logged once. (The shader warp writes through a compute shader,
+  which cannot write BGRA.)
 
 ## Checking the build
 

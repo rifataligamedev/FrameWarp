@@ -39,12 +39,15 @@ cards (developed on a GeForce GTX 1050 Ti) and in games the NVIDIA runtime canno
   so it knows which report each frame's camera was drawn from.
 - **Streamline 1.x hook** (`src/sl1hook.cpp`) - patches the `sl.interposer.dll` exports with Microsoft Detours
   (bundled in `third_party/detours/`), chained on top of any other mod's hooks such as OptiScaler's, so cameras,
-  depth and layer tags from a Streamline 1.x game reach the add-on.
+  depth and layer tags from a Streamline 1.x game reach the add-on. Hooks that are placed stay placed; if an
+  essential one (`slSetConstants`, `slSetTag`, `slEvaluateFeature`) is missing, the game is treated as one
+  without Streamline and the missing ones are tried again about once a second.
 
-The software warp's limits are stated plainly in the docs: HUD parts that are see-through or anti-aliased over a
-moving scene are not held, pixels revealed at the screen edge keep the nearest edge colour (or smear with **Edge
-blur**), moving objects ghost, and the fallback needs a game that turns the view with the mouse and draws its HUD
-in the same place from frame to frame.
+The software warp's limits are stated plainly in the docs: a BGRA swap chain is not warped (the frame is shown as
+it is and the log says so once), HUD parts that are see-through or anti-aliased over a moving scene are not held,
+pixels revealed at the screen edge keep the nearest edge colour (or smear with **Edge blur**), moving objects
+ghost, and the fallback needs a game that turns the view with the mouse and draws its HUD in the same place from
+frame to frame.
 
 ### Where to read more
 

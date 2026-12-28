@@ -29,7 +29,7 @@ several ways of doing the warp:
 | `src/framewarp.cpp` | The add-on itself (one file, about 620 KB): config, ReShade overlay, hooks, present loop, passes, HUD and Extra-frames layers. Most changes land here. |
 | `src/latewarp.cpp`, `latewarp.h` | Thin wrapper over NVIDIA's Frame Warp runtime (`nvngx_latewarp.dll`), called through NGX on D3D12. |
 | `src/shaderwarp.cpp`, `shaderwarp.h`, `shaderwarp_shader.inl` | Software warp compute shader; the HLSL lives in the `.inl`. |
-| `src/sl1hook.cpp`, `sl1hook.h` | Streamline 1.x function hooks, chained on top of other mods' hooks (e.g. OptiScaler). |
+| `src/sl1hook.cpp`, `sl1hook.h` | Streamline 1.x function hooks, chained on top of other mods' hooks (e.g. OptiScaler); a partly placed set keeps its hooks and retries the missing essential ones about once a second. |
 | `src/hud_rebuild.h` | Rebuilds Cyberpunk 2077's two HUD compute shaders with one more output (HUD cover in alpha) using Microsoft's shader compiler (`dxcompiler.dll`, `dxil.dll`). Optional at run time. |
 | `src/base_cap.h` | Base FPS cap (rate limiter) arithmetic. See `docs/base-fps.md`. |
 | `src/camera_profiles.h`, `src/native_cameras.h` | Camera tracking: view modes (first person, third person, driving, transition) and Cyberpunk's own camera calls. |
