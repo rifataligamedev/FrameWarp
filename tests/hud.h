@@ -3,8 +3,8 @@
 #include <DirectXPackedVector.h>
 static void test_hud()
 {
-	ComPtr<ID3D12Debug> debug;
-	if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&debug)))) debug->EnableDebugLayer();
+	// (The debug layer, when this machine has it, is switched on at the start of main: enabling it after a D3D12
+	// device exists removes that device, and D3D12CreateDevice then fails on the adapter that still has it.)
 	ComPtr<IDXGIFactory4> factory;
 	ComPtr<IDXGIAdapter> adapter;
 	assert(SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))));

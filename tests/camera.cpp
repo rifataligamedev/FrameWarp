@@ -37,6 +37,13 @@ static void xyz(uint8_t *p, float x,float y,float z)
 }
 int main(int argc, char **argv)
 {
+	// Switch the D3D12 debug layer on before any device is created. It has to come first: calling EnableDebugLayer
+	// once a device exists removes that device, and the later D3D12CreateDevice on the same (WARP) adapter then
+	// fails because D3D12 devices are singletons per adapter. Runners without Graphics Tools do not have the
+	// layer, and D3D12GetDebugInterface fails there; the tests run the same without it.
+	ComPtr<ID3D12Debug> debug;
+	if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&debug))))
+		debug->EnableDebugLayer();
 	assert(!g_move.load());
 	for (int saved : {-1, 1, -1, 1, 0})
 	{
