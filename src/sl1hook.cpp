@@ -259,18 +259,19 @@ struct Hook
 	const char *name;
 	void *ours;
 	void **real;
+	bool essential;  // without it the add-on cannot follow the game's frames (camera, resources, evaluation)
 };
 
 const Hook kHooks[] = {
-	{"slInit", reinterpret_cast<void *>(&on_init), reinterpret_cast<void **>(&g_init)},
-	{"slSetConstants", reinterpret_cast<void *>(&on_set_constants), reinterpret_cast<void **>(&g_set_constants)},
-	{"slSetTag", reinterpret_cast<void *>(&on_set_tag), reinterpret_cast<void **>(&g_set_tag)},
-	{"slEvaluateFeature", reinterpret_cast<void *>(&on_evaluate_feature), reinterpret_cast<void **>(&g_evaluate_feature)},
-	{"slIsFeatureSupported", reinterpret_cast<void *>(&on_is_feature_supported), reinterpret_cast<void **>(&g_is_feature_supported)},
-	{"slIsFeatureEnabled", reinterpret_cast<void *>(&on_is_feature_enabled), reinterpret_cast<void **>(&g_is_feature_enabled)},
-	{"slSetFeatureEnabled", reinterpret_cast<void *>(&on_set_feature_enabled), reinterpret_cast<void **>(&g_set_feature_enabled)},
-	{"slSetFeatureConstants", reinterpret_cast<void *>(&on_set_feature_constants), reinterpret_cast<void **>(&g_set_feature_constants)},
-	{"slGetFeatureSettings", reinterpret_cast<void *>(&on_get_feature_settings), reinterpret_cast<void **>(&g_get_feature_settings)},
+	{"slInit", reinterpret_cast<void *>(&on_init), reinterpret_cast<void **>(&g_init), false},
+	{"slSetConstants", reinterpret_cast<void *>(&on_set_constants), reinterpret_cast<void **>(&g_set_constants), true},
+	{"slSetTag", reinterpret_cast<void *>(&on_set_tag), reinterpret_cast<void **>(&g_set_tag), true},
+	{"slEvaluateFeature", reinterpret_cast<void *>(&on_evaluate_feature), reinterpret_cast<void **>(&g_evaluate_feature), true},
+	{"slIsFeatureSupported", reinterpret_cast<void *>(&on_is_feature_supported), reinterpret_cast<void **>(&g_is_feature_supported), false},
+	{"slIsFeatureEnabled", reinterpret_cast<void *>(&on_is_feature_enabled), reinterpret_cast<void **>(&g_is_feature_enabled), false},
+	{"slSetFeatureEnabled", reinterpret_cast<void *>(&on_set_feature_enabled), reinterpret_cast<void **>(&g_set_feature_enabled), false},
+	{"slSetFeatureConstants", reinterpret_cast<void *>(&on_set_feature_constants), reinterpret_cast<void **>(&g_set_feature_constants), false},
+	{"slGetFeatureSettings", reinterpret_cast<void *>(&on_get_feature_settings), reinterpret_cast<void **>(&g_get_feature_settings), false},
 };
 
 // Which of the functions the add-on's hook is actually on (a function too short to patch is left as it was).
@@ -280,12 +281,15 @@ bool g_attached[kHookCount] = {};
 enum State
 {
 	kNotYet = 0,    // sl.interposer.dll not in the process yet (or unloaded again)
-	kInstalling = 1,
-	kInstalled = 2,
-	kLeftAlone = 3, // a sl.interposer.dll that does not export the 1.x API, or hooks that could not be placed
+	kInstalling = 1, // a poll is hooking (or unhooking) right now
+	kInstalled = 2,  // every essential hook is on: the add-on follows the game's frames (see sl1_process)
+	kPartial = 3,    // an essential hook is still missing: tried again once a second (see sl1_poll)
+	kLeftAlone = 4,  // a sl.interposer.dll that does not export the 1.x API
 };
 std::atomic<int> g_state{kNotYet};
 HMODULE g_module = nullptr;
+// (The set of hooks last written to the log, one bit each: -1 before the first attempt.)
+int g_reported = -1;
 
 // The 1.0 API's own exports (2.x has slSetFeatureLoaded / slGetFeatureFunction instead): what tells a 1.x
 // interposer from a 2.x one.
@@ -296,65 +300,94 @@ static bool is_sl1_exports(HMODULE module)
 		GetProcAddress(module, "slGetFeatureSettings") != nullptr;
 }
 
+static bool all_essential_attached()
+{
+	for (size_t i = 0; i < kHookCount; i++)
+		if (kHooks[i].essential && !g_attached[i])
+			return false;
+	return true;
+}
+
+static int attached_bits()
+{
+	int bits = 0;
+	for (size_t i = 0; i < kHookCount; i++)
+		if (g_attached[i])
+			bits |= 1 << i;
+	return bits;
+}
+
+static void add_name(char *list, size_t size, const char *name)
+{
+	if (list[0] != 0)
+		strcat_s(list, size, ", ");
+	strcat_s(list, size, name);
+}
+
+// Chains the add-on's hooks onto whichever of the module's functions are not hooked yet. A hook that is already
+// on stays as it is (its real pointer is the trampoline that reaches Streamline); only the missing ones are looked
+// up and tried. True when every essential hook is on. Logs when the set of hooks changes.
 static bool install(HMODULE module)
 {
-	// (The functions' addresses first: every entry is looked up before any is patched.)
-	char done[400] = "", missed[200] = "", skipped[200] = "";
-	int attached = 0;
+	char found[400] = "", missed[200] = "", skipped[200] = "", essential_missing[120] = "";
 	void *address[kHookCount] = {};
+	size_t missing[kHookCount] = {};
+	size_t n_missing = 0;
 	for (size_t i = 0; i < kHookCount; i++)
 	{
 		address[i] = reinterpret_cast<void *>(GetProcAddress(module, kHooks[i].name));
-		char *list = address[i] != nullptr ? done : missed;
-		const size_t size = address[i] != nullptr ? sizeof(done) : sizeof(missed);
-		strcat_s(list, size, list[0] != 0 ? ", " : "");
-		strcat_s(list, size, kHooks[i].name);
-		*kHooks[i].real = address[i];
-		g_attached[i] = false;
+		add_name(address[i] != nullptr ? found : missed, address[i] != nullptr ? sizeof(found) : sizeof(missed), kHooks[i].name);
+		if (address[i] != nullptr && !g_attached[i])
+		{
+			*kHooks[i].real = address[i];
+			missing[n_missing++] = i;
+		}
 	}
 	// (All in one transaction first. If any one function cannot be patched, Detours calls off the whole
 	// transaction, so then each is tried in a transaction of its own and only the ones that fail are skipped.)
-	bool all = false;
-	LONG error = DetourTransactionBegin();
-	if (error == NO_ERROR)
+	bool all = n_missing != 0;
+	LONG error = NO_ERROR;
+	if (all)
 	{
-		DetourUpdateThread(GetCurrentThread());
-		all = true;
-		for (size_t i = 0; i < kHookCount; i++)
+		error = DetourTransactionBegin();
+		if (error == NO_ERROR)
 		{
-			if (address[i] == nullptr)
-				continue;
-			error = DetourAttach(kHooks[i].real, kHooks[i].ours);
-			if (error != NO_ERROR)
+			DetourUpdateThread(GetCurrentThread());
+			for (size_t k = 0; k < n_missing; k++)
 			{
-				all = false;
-				DetourTransactionAbort();
-				break;
+				const size_t i = missing[k];
+				error = DetourAttach(kHooks[i].real, kHooks[i].ours);
+				if (error != NO_ERROR)
+				{
+					all = false;
+					DetourTransactionAbort();
+					break;
+				}
+			}
+			if (all)
+			{
+				error = DetourTransactionCommit();
+				all = error == NO_ERROR;
 			}
 		}
-		if (all)
-		{
-			error = DetourTransactionCommit();
-			all = error == NO_ERROR;
-		}
+		else
+			all = false;
 	}
 	if (all)
 	{
-		for (size_t i = 0; i < kHookCount; i++)
-			if (address[i] != nullptr)
-				g_attached[i] = true;
+		for (size_t k = 0; k < n_missing; k++)
+			g_attached[missing[k]] = true;
 	}
-	else
+	else if (n_missing != 0)
 	{
 		logf("Frame Warp [SL1]: hooking sl.interposer.dll in one go did not work (error %ld): trying the functions one at a time", error);
-		// (The failed transaction left nothing behind; put every pointer back as looked up before retrying.)
-		for (size_t i = 0; i < kHookCount; i++)
-			*kHooks[i].real = address[i];
-		for (size_t i = 0; i < kHookCount; i++)
+		// (The failed transaction left nothing behind; put the missing hooks' real pointers back as looked up and
+		// retry each in a transaction of its own. Hooks already on are not touched.)
+		for (size_t k = 0; k < n_missing; k++)
+			*kHooks[missing[k]].real = address[missing[k]];
+		for (size_t k = 0; k < n_missing; k++)
 		{
-			if (address[i] == nullptr)
-				continue;
-			g_attached[i] = false;
+			const size_t i = missing[k];
 			if (DetourTransactionBegin() != NO_ERROR)
 				continue;
 			DetourUpdateThread(GetCurrentThread());
@@ -372,37 +405,42 @@ static bool install(HMODULE module)
 			g_attached[i] = true;
 		}
 	}
+	int attached = 0;
 	for (size_t i = 0; i < kHookCount; i++)
 	{
 		if (g_attached[i])
 			attached++;
 		else if (address[i] != nullptr)
-		{
-			strcat_s(skipped, sizeof(skipped), skipped[0] != 0 ? ", " : "");
-			strcat_s(skipped, sizeof(skipped), kHooks[i].name);
-		}
+			add_name(skipped, sizeof(skipped), kHooks[i].name);
 	}
-	if (attached == 0)
+	const bool complete = all_essential_attached();
+	for (size_t i = 0; i < kHookCount; i++)
+		if (kHooks[i].essential && !g_attached[i])
+			add_name(essential_missing, sizeof(essential_missing), kHooks[i].name);
+	const int bits = attached_bits();
+	if (bits != g_reported)
 	{
-		for (size_t i = 0; i < kHookCount; i++)
-		{
-			*kHooks[i].real = nullptr;
-			g_attached[i] = false;
-		}
-		logf("Frame Warp [SL1]: Detours could not hook any of sl.interposer.dll's functions: it is left alone");
-		return false;
+		g_reported = bits;
+		if (attached == 0)
+			logf("Frame Warp [SL1]: Detours could not hook any of sl.interposer.dll's functions (%s): the add-on's hooks are not on, trying again; the game is treated as one without Streamline",
+				skipped[0] != 0 ? skipped : "none patchable");
+		else
+			logf("Frame Warp [SL1]: sl.interposer.dll at %p: the add-on's hooks are chained onto %s%s%s%s%s (%d attached%s%s%s)",
+				static_cast<void *>(module), found, missed[0] != 0 ? "; not found: " : "", missed,
+				skipped[0] != 0 ? "; left unhooked: " : "", skipped, attached,
+				complete ? "" : "; missing essential: ", complete ? "" : essential_missing,
+				complete ? " (Streamline 1.x frames are followed)" : " (not followed: the guessed camera is used, and the missing hooks are tried again)");
 	}
-	logf("Frame Warp [SL1]: sl.interposer.dll at %p: the add-on's hooks are chained onto %s%s%s%s%s (%d attached; whatever was there, another mod's hook or Streamline's own code, is called as before)",
-		static_cast<void *>(module), done, missed[0] != 0 ? "; not found: " : "", missed,
-		skipped[0] != 0 ? "; left unhooked: " : "", skipped, attached);
-	return true;
+	return complete;
 }
 
 } // namespace
 
 bool sl1_process()
 {
-	return is_sl1_exports(GetModuleHandleW(L"sl.interposer.dll"));
+	// (Only once every essential hook is on: a partly hooked interposer hands over none of the camera, tag or
+	// evaluation calls the add-on needs, so the game is treated as one without Streamline until the rest is on.)
+	return g_state.load(std::memory_order_acquire) == kInstalled;
 }
 
 void sl1_poll()
@@ -415,22 +453,49 @@ void sl1_poll()
 		return;
 	if (!is_sl1_exports(module))
 	{
-		int expected = kNotYet;
+		// (A 2.x interposer, or not Streamline's: left alone for good.)
+		int expected = state == kPartial ? kPartial : kNotYet;
 		if (g_state.compare_exchange_strong(expected, kLeftAlone, std::memory_order_acq_rel))
 			logf("Frame Warp [SL1]: sl.interposer.dll at %p does not export the 1.x functions: left alone (not a Streamline 1.x game)", static_cast<void *>(module));
 		return;
 	}
 	int expected = kNotYet;
+	if (state == kPartial)
+	{
+		// (Some hooks could not be placed before: the missing ones are tried again once a second, so a function that
+		// was too short to patch the first time (or not there yet), or a transaction that failed, can still be taken.)
+		static ULONGLONG last_try = 0;
+		const ULONGLONG now = GetTickCount64();
+		if (last_try != 0 && now - last_try < 1000)
+			return;
+		if (module != g_module)
+		{
+			// (Another sl.interposer.dll than the one hooked: its hooks are not ours to touch; left alone.)
+			expected = kPartial;
+			if (g_state.compare_exchange_strong(expected, kLeftAlone, std::memory_order_acq_rel))
+				logf("Frame Warp [SL1]: sl.interposer.dll is not the one hooked before (%p, was %p): left alone", static_cast<void *>(module), static_cast<void *>(g_module));
+			return;
+		}
+		expected = kPartial;
+		if (!g_state.compare_exchange_strong(expected, kInstalling, std::memory_order_acq_rel))
+			return;
+		last_try = now;
+		const bool complete = install(module);
+		g_state.store(complete ? kInstalled : kPartial, std::memory_order_release);
+		return;
+	}
 	if (!g_state.compare_exchange_strong(expected, kInstalling, std::memory_order_acq_rel))
 		return;
 	g_module = module;
-	const bool ok = install(module);
-	g_state.store(ok ? kInstalled : kLeftAlone, std::memory_order_release);
+	const bool complete = install(module);
+	g_state.store(complete ? kInstalled : kPartial, std::memory_order_release);
 }
 
 void sl1_shutdown()
 {
-	int expected = kInstalled;
+	int expected = g_state.load(std::memory_order_acquire);
+	if (expected != kInstalled && expected != kPartial)
+		return;
 	if (!g_state.compare_exchange_strong(expected, kInstalling, std::memory_order_acq_rel))
 		return;
 	bool any = false;
@@ -451,6 +516,7 @@ void sl1_shutdown()
 		*kHooks[i].real = nullptr;
 		g_attached[i] = false;
 	}
+	g_reported = -1;
 	g_module = nullptr;
 	g_state.store(kNotYet, std::memory_order_release);
 }

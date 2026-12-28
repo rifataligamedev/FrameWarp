@@ -3,15 +3,19 @@
 
 // Looks for sl.interposer.dll exporting the 1.x API and, once found, chains the add-on's hooks onto its
 // functions (slInit, slSetConstants, slSetTag, slEvaluateFeature ...), on top of whatever hooks are already
-// there (OptiScaler's). Cheap once installed or while the module is not loaded. Any thread, any number of times
-// (from AddonInit and from the present).
+// there (OptiScaler's). If an essential hook (slSetConstants, slSetTag, slEvaluateFeature) could not be placed,
+// the missing ones are tried again about once a second; the ones already on stay on. Cheap once installed or
+// while the module is not loaded. Any thread, any number of times (from AddonInit and from the present).
 void sl1_poll();
 
-// Whether this process's Streamline is the 1.x kind (sl.interposer.dll loaded, exporting the 1.0 API that
-// only 1.x has). Games with it get their cameras from their own slSetConstants calls through these hooks.
+// Whether this process's Streamline 1.x hooks are all in place (sl.interposer.dll loaded with the 1.0 API that
+// only 1.x has, and every essential hook attached). Only then are the game's cameras, tags and evaluations seen
+// through them; until then (or for good, if a hook cannot be placed) the game is treated as one without
+// Streamline and its camera is guessed from the mouse. See sl1_poll.
 bool sl1_process();
 
-// Takes the add-on's hooks back out (ReShade unloads and reloads its add-ons; the next sl1_poll hooks again).
+// Takes the add-on's hooks back out, also when only some could be placed (ReShade unloads and reloads its add-ons;
+// the next sl1_poll hooks again).
 void sl1_shutdown();
 
 // --- What the wrappers in sl1hook.cpp hand to the add-on (framewarp.cpp) ---
