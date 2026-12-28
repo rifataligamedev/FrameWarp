@@ -1,0 +1,31 @@
+# Files pulled from the game. NVIDIA's binaries are never committed here.
+finals-reflex2/
+*.dll
+
+# Microsoft's shader compiler, as scripts\get-shader-compiler.cmd leaves it
+dxc/
+
+# Fetched third-party code (ReShade and ImGui headers, NGX SDK headers and import library)
+deps/
+
+# Build output
+build/
+*.addon64
+*.log
+*.csv
+*.bmp
+installer/bin/
+installer/obj/
+tests/setup/bin/
+tests/setup/obj/
+
+# Local toolchains and session output (never part of the project)
+VSS/
+Git/
+artifacts/
+*.obj
+*.exe
+*.pdb
+*.exp
+*.lib
+*.zip

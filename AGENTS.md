@@ -1,0 +1,125 @@
+# AGENTS.md
+
+Notes for AI coding agents working in this repository. Read this first, then [README.md](README.md) for the
+user-facing overview and the matching page in `docs/` for the area you are changing.
+
+## What FrameWarp is
+
+FrameWarp is a ReShade add-on (Windows x64, Direct3D 12, C++20 / MSVC) that updates a game's picture with the
+player's most recent mouse or controller input just before display, so camera turns feel faster. One add-on,
+several ways of doing the warp:
+
+- **NVIDIA Reflex 2 Frame Warp** - calls NVIDIA's runtime `nvngx_latewarp.dll` (NGX feature id 15) right before
+  the frame is presented. Works in games that use NVIDIA Streamline (DLSS); originally made for Cyberpunk 2077.
+  MIT licence, Copyright (c) 2026 chasmlol; upstream: https://github.com/chasmlol/reflex2-framewarp-reshade
+- **Software warp** (`src/shaderwarp.*`) - the same reprojection as a D3D12 compute shader, used when NVIDIA's
+  runtime is not usable on the machine or GPU (games without Streamline, GPUs without Reflex 2). See
+  `docs/gtx-software-warp.md`.
+- **Streamline 1.x hook** (`src/sl1hook.*`) - for games that ship Streamline 1.x (the 1.0 API), such as
+  Bright Memory: Infinite: patches the `sl.interposer.dll` exports on top of any other mod's hooks, so the
+  add-on can read their cameras and depth. Uses the bundled Detours in `third_party/detours` (see "Third-party dependencies").
+- **Extra frames** ("ExtraFps" in the config) - between real game frames the add-on can present warped copies of
+  the newest frame, aimed at the mouse as it is at that moment. Menu slider; default 60, `0` turns it off.
+  The value is a cap the layer is asked for, not a promise of what is shown.
+
+## Repository layout
+
+| Path | Contents |
+|---|---|
+| `src/framewarp.cpp` | The add-on itself (one file, about 620 KB): config, ReShade overlay, hooks, present loop, passes, HUD and Extra-frames layers. Most changes land here. |
+| `src/latewarp.cpp`, `latewarp.h` | Thin wrapper over NVIDIA's Frame Warp runtime (`nvngx_latewarp.dll`), called through NGX on D3D12. |
+| `src/shaderwarp.cpp`, `shaderwarp.h`, `shaderwarp_shader.inl` | Software warp compute shader; the HLSL lives in the `.inl`. |
+| `src/sl1hook.cpp`, `sl1hook.h` | Streamline 1.x function hooks, chained on top of other mods' hooks (e.g. OptiScaler). |
+| `src/hud_rebuild.h` | Rebuilds Cyberpunk 2077's two HUD compute shaders with one more output (HUD cover in alpha) using Microsoft's shader compiler (`dxcompiler.dll`, `dxil.dll`). Optional at run time. |
+| `src/base_cap.h` | Base FPS cap (rate limiter) arithmetic. See `docs/base-fps.md`. |
+| `src/camera_profiles.h`, `src/native_cameras.h` | Camera tracking: view modes (first person, third person, driving, transition) and Cyberpunk's own camera calls. |
+| `src/pc_latency.h` | Latency counter bookkeeping (which mouse report first reached which picture). |
+| `src/spaced_2x.h` | "Spaced" 2x output bookkeeping (frame markers). |
+| `src/ngx_compat.cpp` | Separate small add-on built with `build.bat --ngx-compat` (startup-crash workaround for RenoDX DLSS 5). |
+| `third_party/detours/` | Microsoft Detours 4.0.1 (MIT, Copyright (c) Microsoft Corporation): `detours.cpp`, `detours.h`, `disasm.cpp`, `modules.cpp`, `LICENSE.md`. Compiled into the add-on for `src/sl1hook.cpp`. |
+| `tests/` | Offline tests (no game, no GPU): `run.bat`, `prepare.py`, `shaderwarp_math_check.py`, `camera.cpp`, the `*_tests.h` suites, `hold.h`, `hud.h`, `sl1_stubs.cpp`, and `setup/` (.NET tests of installer logic). |
+| `tools/` | `hud_rebuild_test` - standalone check of `src/hud_rebuild.h` against one of the game's shader files. |
+| `installer/` | .NET 10 WPF setup / updater app (`FrameWarp-Setup.csproj`). See `installer/README.md`. |
+| `scripts/` | `fetch-deps.bat` (third-party headers into `deps/`) and helpers for runtime-only files. |
+| `docs/` | User and technical documentation, plus `docs/research/` (dated research notes). |
+| `.github/workflows/build.yml` | CI: Python maths check, then `build.bat` on `windows-latest`. |
+
+## Documentation
+
+| File | Contents |
+|---|---|
+| `README.md` | Install, settings, troubleshooting (Cyberpunk 2077) |
+| `docs/advanced.md` | Settings and technical notes, latency measurement |
+| `docs/base-fps.md` | How the Base FPS cap works |
+| `docs/gtx-software-warp.md` | Software warp: games without Streamline, GPUs without Reflex 2 |
+| `docs/manual-install.md` | Manual installation |
+| `docs/plan-upscaler-games.md` | Plan for games with upscaling / frame generation; Bright Memory: Infinite findings |
+| `docs/log-report-2026-12-26.md` | Analysis of one session log |
+| `installer/README.md` | The setup app and its tests |
+
+### Research notes (`docs/research/`)
+
+Dated snapshots written while the work was going on. They describe the state on their date and are not
+updated afterwards; the game logs and session records they cite were local files and are not in this
+repository.
+
+| File | Subject |
+|---|---|
+| `streamline-framewarp-research.md` | Frame Warp on Streamline 1.x: where the time goes, what could be cheaper (Bright Memory: Infinite, GTX 1050 Ti) |
+| `mouse-look-smoothness-report.md` | Options for smoother mouse-look at 30 fps on a GTX 1050 Ti |
+| `reflex2-latewarp-1050ti-research.md` | Whether `nvngx_latewarp.dll` can run on a GTX 1050 Ti (Pascal) |
+| `reflex2-amd-optiscaler-research.md` | Reflex 2 / Frame Warp in AMDNR, an OptiScaler fork |
+
+## Build and test
+
+Requirements: Windows 10/11 x64; Visual Studio 2022 or newer (or its Build Tools) with "Desktop development
+with C++"; Git with Git LFS; Python 3 on PATH for the tests; .NET 10 SDK only for the installer.
+
+| Command | Result |
+|---|---|
+| `build.bat` | `build\FrameWarp.addon64` - the main add-on (calls `scripts\fetch-deps.bat`) |
+| `build.bat --ngx-compat` | `build\00-FrameWarp-NGX-Compat.addon64` - the separate small workaround add-on |
+| `python tests\shaderwarp_math_check.py` | Offline maths check of the software warp's gather loop; pure Python, no compiler; also the first CI step |
+| `tests\run.bat` | Runs `tests\prepare.py` (writes `build\test_addon.cpp` from `src\framewarp.cpp`), builds `build\camera_test.exe` and runs it. Success: exit code 0 and every check PASS |
+| `tools\build.bat` | `build\hud_rebuild_test.exe`; run it with a folder holding `dxcompiler.dll` (or `-` for the Windows SDK's) and one of the game's shader blobs |
+| `dotnet publish installer -c Release -o build/publish` | The setup executable |
+| `dotnet run -c Release --project tests/setup` | Installer logic tests |
+
+## Third-party dependencies
+
+`scripts/fetch-deps.bat` (called by `build.bat` and `tests\run.bat`) fills `deps/`, which is git-ignored:
+
+| Folder | What | Fetched from |
+|---|---|---|
+| `deps/reshade` | ReShade v6.8.0 add-on headers, `include/` only (BSD 3-Clause) | `crosire/reshade` (sparse clone) |
+| `deps/imgui` | Dear ImGui 1.92.5 (docking), commit `3912b3d9a9c1b3f17431aebafd86d2f40ee6e59c` (MIT); ReShade 6.8.0's headers refuse any other version | `ocornut/imgui` |
+| `deps/Streamline` | NVIDIA Streamline v2.12.0, `external/ngx-sdk` only: NGX headers and `nvsdk_ngx_d.lib` (stored with Git LFS) | `NVIDIA-RTX/Streamline` (sparse clone) |
+
+**Bundled in this repository:** `third_party/detours/` - Microsoft Detours 4.0.1 (MIT, Copyright (c)
+Microsoft Corporation; licence text in `third_party/detours/LICENSE.md`): `detours.cpp`, `detours.h`,
+`disasm.cpp`, `modules.cpp`. `build.bat` adds `third_party\detours` to the include path and compiles
+`detours.cpp`, `disasm.cpp` and `modules.cpp` for `src/sl1hook.cpp`. It is kept in the repository rather
+than fetched into `deps/`, so a fresh clone needs only the downloads `scripts\fetch-deps.bat` makes.
+
+## Files the add-on needs at run time (never committed)
+
+- `FrameWarp.addon64` - built output; goes next to ReShade's `dxgi.dll` in the game folder
+  (`docs/manual-install.md`).
+- `nvngx_latewarp.dll` - NVIDIA's Frame Warp runtime, not redistributed here. `scripts\get-frame-warp-file.cmd`
+  fetches it from Steam's content servers with DepotDownloader.
+- `dxcompiler.dll` and `dxil.dll` - Microsoft's shader compiler, needed only for the HUD rebuild;
+  `scripts\get-shader-compiler.cmd` fetches them.
+
+## Conventions and rules of the project
+
+- C++20, MSVC (`/std:c++20 /W3 /permissive-`). Source is plain ASCII; comments are short and factual. Keep
+  comments that explain non-obvious behaviour. `.bat` / `.cmd` files use CRLF (`.gitattributes`).
+- `src/framewarp.cpp` is one very large file: make small, targeted edits, and re-read the surrounding code
+  before changing anything.
+- Tests are offline and deterministic; they pull pure logic out of the sources. A passing offline test proves
+  logic, not in-game behaviour. Never claim something works in a game without a real run log showing it.
+- No binaries, DLLs, logs, frame dumps or third-party runtime files in the repository. `.gitignore` already
+  excludes `*.dll`, `*.addon64`, `*.log`, `*.csv`, `*.bmp`, `build/`, `deps/`, `VSS/`, `Git/`,
+  `artifacts/` and object / library files.
+- Scripts and tests must stay relocatable: no absolute paths from a particular machine.
+- Settings live under the `FrameWarp` section of the ReShade config; read them the way the existing code does.

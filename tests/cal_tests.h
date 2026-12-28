@@ -1,0 +1,715 @@
+#pragma once
+// Offline checks on D3D12 WARP for:
+//   - the turn per mouse count measured from the picture (the luma pass, the fit, the ring and what is accepted),
+//   - the rewritten software warp: a pure turn mapped in one step (no depth) and the bicubic resample.
+// Nothing here runs the add-on's present path; the pieces are called the way it calls them.
+
+struct CalGpu
+{
+	ComPtr<ID3D12Device> device;
+	ComPtr<ID3D12CommandQueue> queue;
+	ComPtr<ID3D12Fence> fence;
+	ComPtr<ID3D12CommandAllocator> alloc;
+	ComPtr<ID3D12GraphicsCommandList> list;
+	HANDLE done = nullptr;
+	uint64_t tick = 0;
+
+	CalGpu()
+	{
+		ComPtr<IDXGIFactory4> factory;
+		ComPtr<IDXGIAdapter> adapter;
+		assert(SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))));
+		assert(SUCCEEDED(factory->EnumWarpAdapter(IID_PPV_ARGS(&adapter))));
+		assert(SUCCEEDED(D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device))));
+		D3D12_COMMAND_QUEUE_DESC q = {};
+		assert(SUCCEEDED(device->CreateCommandQueue(&q, IID_PPV_ARGS(&queue))));
+		assert(SUCCEEDED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence))));
+		assert(SUCCEEDED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&alloc))));
+		assert(SUCCEEDED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc.Get(), nullptr, IID_PPV_ARGS(&list))));
+		done = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+		assert(done != nullptr);
+	}
+	~CalGpu()
+	{
+		if (done != nullptr)
+			CloseHandle(done);
+	}
+	// Hands the recorded list to the card; the fence value it is done at.
+	uint64_t submit()
+	{
+		const HRESULT closed = list->Close();
+		if (FAILED(closed))
+			printf("  command list close failed: 0x%08X\n", static_cast<unsigned>(closed)), fflush(stdout);
+		assert(SUCCEEDED(closed));
+		ID3D12CommandList *lists[] = {list.Get()};
+		queue->ExecuteCommandLists(1, lists);
+		assert(SUCCEEDED(queue->Signal(fence.Get(), ++tick)));
+		return tick;
+	}
+	void wait(uint64_t value)
+	{
+		assert(SUCCEEDED(fence->SetEventOnCompletion(value, done)));
+		assert(WaitForSingleObject(done, 120000) == WAIT_OBJECT_0);
+	}
+	void reset()
+	{
+		assert(SUCCEEDED(alloc->Reset()));
+		assert(SUCCEEDED(list->Reset(alloc.Get(), nullptr)));
+	}
+	void finish()
+	{
+		wait(submit());
+		reset();
+	}
+};
+
+// `row_bytes` of each row of `rows` into `tex` (made by texture() in the rest state) through a staging buffer.
+static void cal_upload(CalGpu &gpu, ID3D12Resource *tex, const void *rows, uint32_t row_bytes, uint32_t texels, uint32_t pitch, uint32_t height, DXGI_FORMAT format)
+{
+	D3D12_HEAP_PROPERTIES heap = {};
+	heap.Type = D3D12_HEAP_TYPE_UPLOAD;
+	D3D12_RESOURCE_DESC buffer = {};
+	buffer.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+	buffer.Width = static_cast<uint64_t>(pitch) * height;
+	buffer.Height = buffer.DepthOrArraySize = buffer.MipLevels = buffer.SampleDesc.Count = 1;
+	buffer.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+	ComPtr<ID3D12Resource> staging;
+	assert(SUCCEEDED(gpu.device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &buffer, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&staging))));
+	uint8_t *p = nullptr;
+	assert(SUCCEEDED(staging->Map(0, nullptr, reinterpret_cast<void **>(&p))));
+	for (uint32_t y = 0; y < height; y++)
+		memcpy(p + static_cast<size_t>(y) * pitch, static_cast<const uint8_t *>(rows) + static_cast<size_t>(y) * row_bytes, row_bytes);
+	staging->Unmap(0, nullptr);
+	D3D12_RESOURCE_BARRIER barrier = transition(tex, REST, D3D12_RESOURCE_STATE_COPY_DEST);
+	gpu.list->ResourceBarrier(1, &barrier);
+	D3D12_TEXTURE_COPY_LOCATION to = {}, from = {};
+	to.pResource = tex;
+	to.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+	to.SubresourceIndex = 0;
+	from.pResource = staging.Get();
+	from.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+	from.PlacedFootprint = {0, {format, texels, height, 1, pitch}};
+	gpu.list->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
+	barrier = transition(tex, D3D12_RESOURCE_STATE_COPY_DEST, REST);
+	gpu.list->ResourceBarrier(1, &barrier);
+	gpu.finish();
+}
+
+// --- The parts of the measurement on their own ---------------------------------
+
+static void test_cal_parts()
+{
+	// Normalising: a flat grid has nothing to match.
+	float grid[CAL_CELLS], out[CAL_CELLS];
+	for (uint32_t i = 0; i < CAL_CELLS; i++)
+		grid[i] = 0.4f;
+	assert(!cal_normalise(grid, out));
+	for (uint32_t y = 0; y < CAL_GY; y++)
+		for (uint32_t x = 0; x < CAL_GX; x++)
+			grid[y * CAL_GX + x] = static_cast<float>(0.3 + 0.2 * std::sin(x * 0.2) * std::cos(y * 0.15));
+	assert(cal_normalise(grid, out));
+	double mean = 0, spread = 0;
+	for (uint32_t i = 0; i < CAL_CELLS; i++)
+		mean += out[i];
+	mean /= CAL_CELLS;
+	for (uint32_t i = 0; i < CAL_CELLS; i++)
+		spread += (out[i] - mean) * (out[i] - mean);
+	spread = std::sqrt(spread / CAL_CELLS);
+	assert(std::fabs(mean) < 1e-4 && std::fabs(spread - 1.0) < 1e-3);
+
+	// A turn of nothing, a pair with no mouse counts, a flat picture and the same picture twice give nothing.
+	const double counts[2] = {40, -15};
+	assert(cal_turn_of(grid, grid, counts, 90.0f, 320, 180) == 0.0);  // (no turn explains it better than none)
+	const double none[2] = {0, 0};
+	assert(cal_turn_of(grid, grid, none, 90.0f, 320, 180) == 0.0);
+	float flat[CAL_CELLS];
+	for (uint32_t i = 0; i < CAL_CELLS; i++)
+		flat[i] = 0.5f;
+	assert(cal_turn_of(flat, flat, counts, 90.0f, 320, 180) == 0.0);
+
+	// The ring: nothing until it is full; then the weighted middle when the middle half is tight.
+	g_cal.est_have = 0;
+	g_cal.est_at = 0;
+	const double want = 0.035;
+	for (int i = 0; i < CAL_MANY; i++)  // (the CAL_MANY values that fill it: still nothing)
+		assert(cal_ring(want * (1.0 + 0.004 * std::sin(i * 1.7)),  // (within 0.4% of the truth)
+			400.0 + 200.0 * (i % 10) + (i % 7 == 0 ? 2000.0 : 0.0)) == 0.0);
+	double low = 0, high = 0;
+	const double got = cal_ring(want * 1.004, 1000.0, &low, &high);
+	printf("  ring full: p25 %.5f middle %.5f p75 %.5f (want %.5f)\n", low, got, high, want);
+	fflush(stdout);
+	assert(std::fabs(got - want) < 0.0002 && high - low < 0.3 * want);
+	// One wild value of little weight does not move it.
+	assert(std::fabs(cal_ring(0.5, 50.0, &low, &high) - want) < 0.0002 && high - low < 0.3 * want);
+	// Two camps far apart: no middle to trust.
+	g_cal.est_have = 0;
+	g_cal.est_at = 0;
+	double camp = 0;
+	for (int i = 0; i <= CAL_MANY; i++)
+		camp = cal_ring(i < CAL_MANY * 3 / 5 ? 0.02 : 0.05, 1000.0);
+	assert(camp == 0.0);
+	// A ring of zeros has no middle above zero: refused.
+	g_cal.est_have = 0;
+	g_cal.est_at = 0;
+	double zero = 0;
+	for (int i = 0; i <= CAL_MANY; i++)
+		zero = cal_ring(0.0, 1000.0);
+	assert(zero == 0.0);
+	g_cal.est_have = 0;
+	g_cal.est_at = 0;
+	puts("PASS turn-per-count parts: normalising, refusals, weighted middle of the ring and its spread checks");
+}
+
+// --- The measurement from two pictures -----------------------------------------
+
+// A fixed scene over the directions a camera can look: brightness from the two angles (around the rest camera's
+// up, and above its horizon). Features of about 15 to 40 degrees: a turn of a degree or two moves them a few cells.
+static double cal_scene(double x, double y, double z)
+{
+	// (World: x right, y forward, z up: the rest camera looks along -y, so its right is +x and its up is +z.)
+	const double az = std::atan2(x, -y), el = std::asin(std::clamp(z / std::sqrt(x * x + y * y + z * z), -1.0, 1.0));
+	double v = 0.5;
+	v += 0.16 * std::sin(7.0 * az + 0.4) * std::cos(4.0 * el + 0.2);
+	v += 0.14 * std::sin(11.0 * az - 1.1) * std::sin(6.0 * el + 0.7);
+	v += 0.11 * std::sin(15.0 * az + 2.0 + 3.0 * el);
+	v += 0.09 * std::cos(5.0 * az - 0.3) * std::sin(9.0 * el - 0.9);
+	v += 0.07 * std::sin(22.0 * az + 0.5 * el + 1.3);
+	return std::clamp(v, 0.0, 1.0);
+}
+
+// A picture 320 by 180 as seen by `camera` (in the axes of the fallback: x right, z up, looking towards -y at
+// rest) with the clip matrix of the fallback at vertical FOV 90 degrees (clip[5] = 1, focal 90 pixels).
+static void cal_picture(std::vector<uint8_t> &rgba, uint32_t width, uint32_t height, const Axes &camera)
+{
+	const double focal = 0.5 * width * (double(height) / width);  // 0.5 * height, square pixels (clip[5] = 1)
+	rgba.resize(static_cast<size_t>(width) * height * 4);
+	for (uint32_t y = 0; y < height; y++)
+		for (uint32_t x = 0; x < width; x++)
+		{
+			const double nx = (x + 0.5) / width * 2.0 - 1.0, ny = 1.0 - (y + 0.5) / height * 2.0;
+			// (View ray: right = ndc.x * width / (2 focal), up = ndc.y * height / (2 focal), forward = 1.)
+			const double vx = nx * 0.5 * width / focal, vy = ny * 0.5 * height / focal, vz = 1.0;
+			const double wx = vx * camera.right.x + vy * camera.up.x + vz * camera.fwd.x;
+			const double wy = vx * camera.right.y + vy * camera.up.y + vz * camera.fwd.y;
+			const double wz = vx * camera.right.z + vy * camera.up.z + vz * camera.fwd.z;
+			const uint8_t value = static_cast<uint8_t>(std::lround(cal_scene(wx, wy, wz) * 255.0));
+			uint8_t *const p = &rgba[(static_cast<size_t>(y) * width + x) * 4];
+			p[0] = p[1] = p[2] = value;
+			p[3] = 255;
+		}
+}
+
+#if 0  // (The old one-frame-pair test; superseded by the multi-frame baseline test below.)
+static void test_cal_from_picture()
+{
+	CalGpu gpu;
+	g_list_device = gpu.device;
+	g_device = gpu.device.Get();
+	g_fence = gpu.fence;
+	cal_forget_all();
+
+	const uint32_t W = 320, H = 180;
+	const Axes rest = {Vec3{1, 0, 0}, Vec3{0, 0, 1}, Vec3{0, -1, 0}};
+	// Counts (right 40, up 15: down is positive for the mouse, so the view rises) at a true turn of 0.04 degrees a count.
+	const double truth = 0.04, deg = 3.14159265358979323846 / 180.0;
+	const double counts[2] = {40, -15};
+	const float focal = 0.5f * H;  // (clip[5] = 1)
+	// A picture as the camera sees it after mouse counts (right, up) at that true turn.
+	const auto picture = [&](double right, double up) {
+		std::vector<uint8_t> rgba;
+		cal_picture(rgba, W, H, turned(rest, truth * deg * right, -truth * deg * up));
+		ComPtr<ID3D12Resource> tex = texture(DXGI_FORMAT_R8G8B8A8_UNORM, W, H, D3D12_RESOURCE_FLAG_NONE);
+		assert(tex != nullptr);
+		cal_upload(gpu, tex.Get(), rgba.data(), W * 4, W, W * 4, H, DXGI_FORMAT_R8G8B8A8_UNORM);
+		return tex;
+	};
+	// One present: capture the picture with those counts at the mouse, hand the list over, wait, poll.
+	const auto send_frame = [&](ID3D12Resource *tex, const double press[2], uint64_t index) {
+		const int slot = cal_capture(gpu.list.Get(), tex, W, H, press, focal, index);
+		assert(slot >= 0);
+		const uint64_t at = gpu.submit();
+		cal_signalled(slot, at);
+		gpu.wait(at);
+		gpu.reset();
+		cal_poll();
+	};
+	const double later[2] = {0, 0};
+	ComPtr<ID3D12Resource> a = picture(0, 0), b = picture(counts[0], counts[1]);
+
+	// Frame 100 being presented with those counts at the mouse, then frame 101 (drawn from the camera those counts
+	// turned to): read back the way the add-on does it.
+	send_frame(a.Get(), counts, 100);
+	assert(g_cal.pairs == 0 && g_cal.prev_have && g_cal.prev_index == 100);
+	send_frame(b.Get(), later, 101);
+	assert(g_cal.pairs == 1 && g_cal.rejected == 0 && g_cal.est_have == 1);
+	const double measured = g_cal.est[0];
+	printf("  measured %.5f degrees per count for a 1.6 by 0.6 degree turn, truth %.5f (%.2f%% off)\n", measured, truth, (measured / truth - 1.0) * 100.0);
+	fflush(stdout);
+	// (A turn this large at a 90 degree field of view is a little past where rays move in step with the angle, and
+	// the fit reads small by a few percent; it errs on the side of not running ahead of the game.)
+	assert(measured > 0.90 * truth && measured < 1.03 * truth);
+	// The menu's value is not moved by one pair (the ring takes many).
+	assert(std::fabs(g_generic_turn.load() - 0.03f) < 1e-6f);
+
+	// A cut (a frame out of order) is not paired; the pair after it is.
+	send_frame(a.Get(), counts, 105);
+	assert(g_cal.pairs == 1 && g_cal.rejected == 0);
+	send_frame(b.Get(), later, 106);
+	assert(g_cal.pairs == 2 && g_cal.rejected == 0 && g_cal.est_have == 2);
+	assert(std::fabs(g_cal.est[1] - measured) < 1e-3);
+
+	// The same picture twice (no turn to see) and a pair with no mouse counts at the earlier present are refused.
+	send_frame(b.Get(), counts, 107);
+	assert(g_cal.pairs == 3 && g_cal.est_have == 2 && g_cal.rejected == 1);
+	// A present with no counts at the mouse leaves the next frame nothing to be measured against, even though the
+	// two pictures differ (frame 109 is the camera turned by counts again).
+	ComPtr<ID3D12Resource> again = picture(2 * counts[0], 2 * counts[1]);
+	send_frame(b.Get(), later, 108);  // (107 -> 108: b again, refused)
+	send_frame(again.Get(), later, 109);
+	assert(g_cal.pairs == 5 && g_cal.est_have == 2 && g_cal.rejected == 3);
+
+	// A small turn (0.4 by 0.16 degrees), where rays and angles move together: the fit is within a couple of percent.
+	ComPtr<ID3D12Resource> c = picture(10, -4), d = picture(20, -8);
+	const double gentle[2] = {10, -4};
+	send_frame(c.Get(), gentle, 200);
+	send_frame(d.Get(), later, 201);
+	assert(g_cal.pairs == 6 && g_cal.rejected == 3 && g_cal.est_have == 3);  // (200 jumps past 109, so only 200 -> 201 pairs)
+	printf("  small turn (0.4 by 0.16 degrees): %.5f, truth %.5f (%.2f%% off)\n", g_cal.est[2], truth, (g_cal.est[2] / truth - 1.0) * 100.0);
+	fflush(stdout);
+	assert(std::fabs(g_cal.est[2] - truth) < 0.03 * truth);
+	puts("PASS turn per mouse count measured from synthetic pictures on the card: pairs, cuts, a still frame and the fit");
+
+	// (The captures are left on the calibration state; test_hud starts from its own device and does not use it.)
+	g_cal.pending_n = 0;
+	g_cal.prev_have = false;
+	g_fence.Reset();
+	g_list_device.Reset();
+	g_device = nullptr;
+}
+#endif
+
+// The multi-frame baseline calibration on synthetic 30 fps pictures: a turn per frame too small for a one-frame
+// pair to see (6 by -1.2 counts, truth 0.045 degrees per count, about 0.28 degrees a frame), convergence from the
+// menu's default, recovery from a guess twice the truth, refusals, and the small-turn fit.
+static void test_cal_from_picture()
+{
+	CalGpu gpu;
+	g_list_device = gpu.device;
+	g_device = gpu.device.Get();
+	g_fence = gpu.fence;
+	cal_forget_all();
+	g_generic_auto.store(true);
+	g_generic_turn.store(0.03f);
+
+	const uint32_t W = 320, H = 180;
+	const Axes rest = {Vec3{1, 0, 0}, Vec3{0, 0, 1}, Vec3{0, -1, 0}};
+	const double truth = 0.045, deg = 3.14159265358979323846 / 180.0;
+	const float focal = 0.5f * H;  // (clip[5] = 1)
+	double totals[2] = {};
+	uint64_t clock_us = 1000000;
+
+	// A picture as the camera sees it after the mouse totals (right, up) at the true turn.
+	const auto make = [&](double right, double up) {
+		std::vector<uint8_t> rgba;
+		cal_picture(rgba, W, H, turned(rest, truth * deg * right, -truth * deg * up));
+		ComPtr<ID3D12Resource> tex = texture(DXGI_FORMAT_R8G8B8A8_UNORM, W, H, D3D12_RESOURCE_FLAG_NONE);
+		assert(tex != nullptr);
+		cal_upload(gpu, tex.Get(), rgba.data(), W * 4, W, W * 4, H, DXGI_FORMAT_R8G8B8A8_UNORM);
+		return tex;
+	};
+	// One present of `tex` (drawn from the current totals), then the mouse moves by `press` counts.
+	const auto send = [&](ID3D12Resource *tex, const double press[2], uint64_t index) {
+		const int slot = cal_capture(gpu.list.Get(), tex, W, H, totals, focal, index, clock_us);
+		assert(slot >= 0);
+		const uint64_t at = gpu.submit();
+		cal_signalled(slot, at);
+		gpu.wait(at);
+		gpu.reset();
+		totals[0] += press[0];
+		totals[1] += press[1];
+		clock_us += 33333;
+		cal_poll();
+	};
+	const auto reset_window = [&]() {
+		g_cal.win_n = g_cal.win_at = 0;
+		g_cal.first_us = clock_us;
+		g_cal.heartbeat_us = clock_us;
+	};
+	const double later[2] = {0, 0};
+
+	// 1. A baseline chosen by mouse totals, not frame adjacency.
+	const double counts[2] = {40, -15};
+	ComPtr<ID3D12Resource> a = make(0, 0);
+	send(a.Get(), counts, 100);  // (base 0, then mouse totals become counts)
+	ComPtr<ID3D12Resource> b = make(totals[0], totals[1]);
+	send(b.Get(), later, 101);   // (base counts, picture seen from counts)
+	assert(g_cal.captures == 2 && g_cal.win_n == 2 && g_cal.pairs == 1 && g_cal.rejected == 0 && g_cal.est_have == 1);
+	const double measured = g_cal.est[0];
+	printf("  measured %.5f degrees per count from a 1.7 degree turn, truth %.5f (%.2f%% off)\n", measured, truth, (measured / truth - 1.0) * 100.0);
+	fflush(stdout);
+	assert(measured > 0.88 * truth && measured < 1.03 * truth);
+	assert(!g_cal.good && std::fabs(g_generic_turn.load() - 0.03f) < 1e-6f);
+
+	// 2. Mouse counts moved but the picture did not (a still frame or a cut): refused.
+	reset_window();
+	const int pairs_before = static_cast<int>(g_cal.pairs), est_before = g_cal.est_have;
+	send(a.Get(), counts, 200);
+	send(a.Get(), later, 201);
+	assert(g_cal.pairs == pairs_before + 1 && g_cal.rejected == 1 && g_cal.est_have == est_before);
+
+	// 3. A small turn (10 by -4 counts, about 0.5 by 0.2 degrees): measured within a few percent.
+	reset_window();
+	const double gentle[2] = {10, -4};
+	totals[0] = totals[1] = 0;  // (a fresh run of the scene, so the pictures match these totals)
+	reset_window();
+	ComPtr<ID3D12Resource> c = make(0, 0);
+	send(c.Get(), gentle, 300);
+	ComPtr<ID3D12Resource> d = make(totals[0], totals[1]);
+	send(d.Get(), later, 301);
+	assert(g_cal.win_n == 2 && g_cal.est_have == est_before + 1 && g_cal.rejected == 1);
+	printf("  small turn: %.5f degrees per count, truth %.5f (%.2f%% off)\n", g_cal.est[(g_cal.est_at + CAL_MANY - 1) % CAL_MANY], truth,
+		(g_cal.est[(g_cal.est_at + CAL_MANY - 1) % CAL_MANY] / truth - 1.0) * 100.0);
+	fflush(stdout);
+	assert(std::fabs(g_cal.est[(g_cal.est_at + CAL_MANY - 1) % CAL_MANY] - truth) < 0.04 * truth);
+
+	// 4. Convergence from the menu's default at 30 fps with ordinary small turns.
+	const auto run_30fps = [&](int frames, float start, double move_x, double move_y) {
+		cal_forget_all();
+		g_generic_turn.store(start);
+		totals[0] = totals[1] = 0;
+		clock_us = 5000000;
+		const double step[2] = {move_x, move_y};
+		int settled_at = -1, trusted_at = -1;
+		double first_good = 0;
+		for (int i = 0; i < frames; i++)
+		{
+			ComPtr<ID3D12Resource> pic = make(totals[0], totals[1]);
+			send(pic.Get(), step, 1000 + static_cast<uint64_t>(i));
+			if (g_cal.good && settled_at < 0)
+			{
+				settled_at = i;
+				first_good = g_generic_turn.load();
+			}
+			if (i != settled_at && trusted_at < 0 && cal_trusted())
+				trusted_at = i;
+		}
+		return std::tuple<int, double, int>(settled_at, first_good, trusted_at);
+	};
+	const auto normal = run_30fps(110, 0.03f, 6.0, -1.2);
+	const float got = g_generic_turn.load();
+	printf("  default %.3f -> %.5f after 110 frames at 30 fps (truth %.5f, %.2f%% off; ring settled at frame %d with %.5f, trusted from frame %d)\n",
+		0.03, static_cast<double>(got), truth, (got / truth - 1.0) * 100.0, std::get<0>(normal), std::get<1>(normal), std::get<2>(normal));
+	fflush(stdout);
+	assert(g_cal.good && g_cal.est_have == CAL_MANY && std::get<0>(normal) >= 0 && std::get<0>(normal) < 80);
+	assert(std::get<2>(normal) > std::get<0>(normal) && std::get<2>(normal) < std::get<0>(normal) + 6);
+	assert(cal_trusted());
+	assert(std::fabs(got - truth) < 0.03 * truth);
+
+	// 5. Recovery from a guess twice the truth.
+	const auto wrong = run_30fps(120, 0.09f, 6.0, -1.2);
+	const float recovered = g_generic_turn.load();
+	printf("  wrong guess %.3f -> %.5f after 120 frames at 30 fps (%.2f%% off; ring settled at frame %d with %.5f, trusted from frame %d)\n",
+		0.09, static_cast<double>(recovered), (recovered / truth - 1.0) * 100.0, std::get<0>(wrong), std::get<1>(wrong), std::get<2>(wrong));
+	fflush(stdout);
+	assert(g_cal.good && std::get<0>(wrong) >= 0 && std::get<0>(wrong) < 90 && std::get<2>(wrong) >= 0);
+	assert(cal_trusted());
+	assert(std::fabs(recovered - truth) < 0.04 * truth);
+
+	// 6. A game without Streamline presents every frame with the same index (0xFFFFFFFF): the pairing must not need
+	//    the index to go up, or no pair is ever tried and the calibration (and the HUD hold that waits for it) never runs.
+	cal_forget_all();
+	g_generic_turn.store(0.03f);
+	totals[0] = totals[1] = 0;
+	clock_us = 5000000;
+	const double steady[2] = {6.0, -1.2};
+	int same_pairs = 0, same_est = 0;
+	for (int i = 0; i < 110; i++)
+	{
+		ComPtr<ID3D12Resource> pic = make(totals[0], totals[1]);
+		send(pic.Get(), steady, 0xFFFFFFFFull);
+		if (i == 1)
+		{
+			same_pairs = static_cast<int>(g_cal.pairs);
+			same_est = g_cal.est_have;
+		}
+	}
+	const float same_got = g_generic_turn.load();
+	printf("  same index on every frame: %d pair(s) tried, %d measurement(s) in the first 2 frames; %.3f -> %.5f after 110 frames (%.2f%% off, trusted %s)\n",
+		same_pairs, same_est, 0.03, static_cast<double>(same_got), (same_got / truth - 1.0) * 100.0, cal_trusted() ? "yes" : "no");
+	fflush(stdout);
+	assert(same_pairs >= 1 && same_est >= 1);
+	assert(g_cal.good && cal_trusted() && std::fabs(same_got - truth) < 0.03 * truth);
+
+	puts("PASS multi-frame turn-per-count calibration: tiny 30 fps turns, refusals, convergence, recovery and a constant frame index");
+	g_generic_turn.store(0.03f);
+	g_cal.pending_n = 0;
+	g_fence.Reset();
+	g_list_device.Reset();
+	g_device = nullptr;
+}
+
+// --- The rewritten software warp -------------------------------------------------
+
+// Catmull-Rom on the 16 texels around `uv`, texels outside the picture repeating its edge, in the same arithmetic
+// order as the shader's bicubic().
+static void cal_bicubic(const double *tex, uint32_t W, uint32_t H, double u, double v, double out[4])
+{
+	u = std::clamp(u, 0.5 / W, 1.0 - 0.5 / W);
+	v = std::clamp(v, 0.5 / H, 1.0 - 0.5 / H);
+	const double p = u * W - 0.5, q = v * H - 0.5;
+	const double cx = std::floor(p), cy = std::floor(q);
+	const double fx = p - cx, fy = q - cy;
+	const double fx2 = fx * fx, fx3 = fx2 * fx, fy2 = fy * fy, fy3 = fy2 * fy;
+	const double wx[4] = {-0.5 * fx3 + fx2 - 0.5 * fx, 1.5 * fx3 - 2.5 * fx2 + 1.0, -1.5 * fx3 + 2.0 * fx2 + 0.5 * fx, 0.5 * fx3 - 0.5 * fx2};
+	const double wy[4] = {-0.5 * fy3 + fy2 - 0.5 * fy, 1.5 * fy3 - 2.5 * fy2 + 1.0, -1.5 * fy3 + 2.0 * fy2 + 0.5 * fy, 0.5 * fy3 - 0.5 * fy2};
+	const int bx = static_cast<int>(cx), by = static_cast<int>(cy);
+	for (int c = 0; c < 4; c++)
+		out[c] = 0;
+	for (int j = 0; j < 4; j++)
+	{
+		const int y = std::clamp(by + j - 1, 0, static_cast<int>(H) - 1);
+		for (int i = 0; i < 4; i++)
+		{
+			const int x = std::clamp(bx + i - 1, 0, static_cast<int>(W) - 1);
+			for (int c = 0; c < 4; c++)
+				out[c] += tex[(static_cast<size_t>(y) * W + x) * 4 + c] * wx[i] * wy[j];
+		}
+	}
+}
+
+// Runs the shader warp once on the WARP device: `colour` (RGBA8 W by H) seen by `from`, warped to `to` (same
+// projection `clip`, cameras at one place), with the depth texture filled by `depth_value`. Returns the result as
+// floats, 4 per pixel.
+static std::vector<float> cal_run_warp(CalGpu &gpu, ShaderWarp &sw, const std::vector<uint8_t> &colour, uint32_t W, uint32_t H,
+	const Axes &from, const Axes &to, const float clip[16], float depth_value, bool rotation_only)
+{
+	ComPtr<ID3D12Resource> picture = texture(DXGI_FORMAT_R8G8B8A8_UNORM, W, H, D3D12_RESOURCE_FLAG_NONE);
+	ComPtr<ID3D12Resource> depth = texture(DXGI_FORMAT_R32_FLOAT, W, H, D3D12_RESOURCE_FLAG_NONE);
+	ComPtr<ID3D12Resource> result = texture(DXGI_FORMAT_R32G32B32A32_FLOAT, W, H, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+	assert(picture && depth && result);
+	cal_upload(gpu, picture.Get(), colour.data(), W * 4, W, W * 4, H, DXGI_FORMAT_R8G8B8A8_UNORM);
+	std::vector<float> d(static_cast<size_t>(W) * H, depth_value);
+	cal_upload(gpu, depth.Get(), d.data(), W * 4, W, W * 4, H, DXGI_FORMAT_R32_FLOAT);
+
+	float view_from[16], view_to[16];
+	world_to_view(from, view_from);
+	world_to_view(to, view_to);
+	WarpInputs in;
+	in.colour = picture.Get();
+	in.depth = depth.Get();
+	in.output = result.Get();
+	in.width = W;
+	in.height = H;
+	in.depthWidth = W;
+	in.depthHeight = H;
+	in.depthInverted = false;
+	in.renderedWorldToView = view_from;
+	in.renderedViewToClip = clip;
+	in.targetWorldToView = view_to;
+	in.targetViewToClip = clip;
+	in.rotationOnly = rotation_only;
+
+	D3D12_RESOURCE_BARRIER barrier = transition(result.Get(), REST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+	gpu.list->ResourceBarrier(1, &barrier);
+	const bool ok = sw.evaluate(gpu.list.Get(), in);
+	assert(ok);
+	barrier = transition(result.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+	gpu.list->ResourceBarrier(1, &barrier);
+
+	const uint32_t pitch = W * 16;  // (multiple of 256 for the sizes used here)
+	D3D12_HEAP_PROPERTIES heap = {};
+	heap.Type = D3D12_HEAP_TYPE_READBACK;
+	D3D12_RESOURCE_DESC buffer = {};
+	buffer.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+	buffer.Width = static_cast<uint64_t>(pitch) * H;
+	buffer.Height = buffer.DepthOrArraySize = buffer.MipLevels = buffer.SampleDesc.Count = 1;
+	buffer.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+	ComPtr<ID3D12Resource> readback;
+	assert(SUCCEEDED(gpu.device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &buffer, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&readback))));
+	D3D12_TEXTURE_COPY_LOCATION tex = {}, buf = {};
+	tex.pResource = result.Get();
+	tex.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+	tex.SubresourceIndex = 0;
+	buf.pResource = readback.Get();
+	buf.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+	buf.PlacedFootprint = {0, {DXGI_FORMAT_R32G32B32A32_FLOAT, W, H, 1, pitch}};
+	gpu.list->CopyTextureRegion(&buf, 0, 0, 0, &tex, nullptr);
+	gpu.finish();
+
+	void *mapped = nullptr;
+	assert(SUCCEEDED(readback->Map(0, nullptr, &mapped)));
+	const float *const p = static_cast<const float *>(mapped);
+	std::vector<float> out(static_cast<size_t>(W) * H * 4);
+	for (uint32_t y = 0; y < H; y++)
+		memcpy(&out[static_cast<size_t>(y) * W * 4], reinterpret_cast<const uint8_t *>(p) + static_cast<size_t>(y) * pitch, W * 16);
+	readback->Unmap(0, nullptr);
+	return out;
+}
+
+static void test_shader_warp()
+{
+	CalGpu gpu;
+	g_device = gpu.device.Get();
+	ShaderWarp sw;
+	const bool ready = sw.init(gpu.device.Get(), L"");
+	if (!ready)
+		printf("  shader warp init failed: %s\n", sw.status().c_str());
+	fflush(stdout);
+	assert(ready);
+
+	const uint32_t W = 64, H = 36;
+	const Axes rendered = {Vec3{1, 0, 0}, Vec3{0, 1, 0}, Vec3{0, 0, 1}};
+	const float f = 1.5f, near_z = 0.1f, far_z = 100.0f;
+	float clip[16] = {};
+	clip[0] = f * static_cast<float>(H) / W;
+	clip[5] = f;
+	clip[10] = far_z / (far_z - near_z);
+	clip[11] = 1.0f;
+	clip[14] = -near_z * far_z / (far_z - near_z);
+
+	// The picture: R is the pixel's x position, G its y position, B a pattern with more in it than a bilinear
+	// resample keeps, A one. Kept as floats too (the 8-bit values the card sees), for the reference resample.
+	std::vector<uint8_t> colour(static_cast<size_t>(W) * H * 4);
+	std::vector<double> tex(static_cast<size_t>(W) * H * 4);
+	for (uint32_t y = 0; y < H; y++)
+		for (uint32_t x = 0; x < W; x++)
+		{
+			const double v[4] = {(x + 0.5) / W, (y + 0.5) / H, 0.5 + 0.45 * std::sin(x * 0.83 + y * 1.71), 1.0};
+			for (int c = 0; c < 4; c++)
+			{
+				const uint8_t b = static_cast<uint8_t>(std::lround(std::clamp(v[c], 0.0, 1.0) * 255.0));
+				colour[(static_cast<size_t>(y) * W + x) * 4 + c] = b;
+				tex[(static_cast<size_t>(y) * W + x) * 4 + c] = b / 255.0;
+			}
+		}
+
+	// What each pixel of the target camera should show when the warp reaches it: the direction it looks in is the
+	// direction the rendered camera sees at `uv` (clamped to the middle of the edge texels, so the bicubic footprint
+	// stays in the picture). Directions outside the rendered picture are holes: see `check` below.
+	const auto expected = [&](const Axes &target, uint32_t x, uint32_t y, double out[4]) {
+		const double nx = (x + 0.5) / W * 2.0 - 1.0, ny = 1.0 - (y + 0.5) / H * 2.0;
+		const double vx = nx / clip[0], vy = ny / clip[5], vz = 1.0;
+		const double wx = vx * target.right.x + vy * target.up.x + vz * target.fwd.x;
+		const double wy = vx * target.right.y + vy * target.up.y + vz * target.fwd.y;
+		const double wz = vx * target.right.z + vy * target.up.z + vz * target.fwd.z;
+		const double rx = wx * rendered.right.x + wy * rendered.right.y + wz * rendered.right.z;
+		const double ry = wx * rendered.up.x + wy * rendered.up.y + wz * rendered.up.z;
+		const double rz = wx * rendered.fwd.x + wy * rendered.fwd.y + wz * rendered.fwd.z;
+		assert(rz > 0);
+		const double sx = rx * clip[0] / rz, sy = ry * clip[5] / rz;
+		cal_bicubic(tex.data(), W, H, sx * 0.5 + 0.5, 0.5 - sy * 0.5, out);
+	};
+
+	const double deg = 3.14159265358979323846 / 180.0;
+	const Axes target = turned(rendered, 2.0 * deg, 0.7 * deg);
+	// (A pure turn, no depth read: depth is set to something wrong on purpose to show it is not used.)
+	const std::vector<float> turned_out = cal_run_warp(gpu, sw, colour, W, H, rendered, target, clip, 0.123f, true);
+
+	// Where each pixel of the target camera looks in the rendered camera: outside the rendered picture it is a hole.
+	const auto look = [&](uint32_t x, uint32_t y, double &u, double &v) {
+		const double nx = (x + 0.5) / W * 2.0 - 1.0, ny = 1.0 - (y + 0.5) / H * 2.0;
+		const double vx = nx / clip[0], vy = ny / clip[5], vz = 1.0;
+		const double wx = vx * target.right.x + vy * target.up.x + vz * target.fwd.x;
+		const double wy = vx * target.right.y + vy * target.up.y + vz * target.fwd.y;
+		const double wz = vx * target.right.z + vy * target.up.z + vz * target.fwd.z;
+		const double rx = wx * rendered.right.x + wy * rendered.right.y + wz * rendered.right.z;
+		const double ry = wx * rendered.up.x + wy * rendered.up.y + wz * rendered.up.z;
+		const double rz = wx * rendered.fwd.x + wy * rendered.fwd.y + wz * rendered.fwd.z;
+		u = (rx * clip[0] / rz) * 0.5 + 0.5;
+		v = 0.5 - (ry * clip[5] / rz) * 0.5;
+	};
+	const auto is_hole = [&](uint32_t x, uint32_t y) {
+		double u, v;
+		look(x, y, u, v);
+		return u < 0 || u > 1 || v < 0 || v > 1;
+	};
+	uint32_t holes = 0;
+	for (uint32_t y = 0; y < H; y++)
+		for (uint32_t x = 0; x < W; x++)
+			if (is_hole(x, y))
+				holes++;
+	// (The shader's dither probes reach max(1, W * 32 / 2160) pixels; rounded up here for the probe's own rounding.
+	// A pixel farther than this from every hole can never fall back to its own pixel.)
+	const double reach_px = std::max(1.0, W * 32.0 / 2160.0) + 1.0;
+	std::vector<double> nearest(static_cast<size_t>(W) * H, 1e9);
+	for (uint32_t y = 0; y < H; y++)
+		for (uint32_t x = 0; x < W; x++)
+			if (!is_hole(x, y))
+				for (uint32_t hy = 0; hy < H; hy++)
+					for (uint32_t hx = 0; hx < W; hx++)
+						if (is_hole(hx, hy))
+							nearest[static_cast<size_t>(y) * W + x] = std::min(nearest[static_cast<size_t>(y) * W + x],
+								std::hypot(static_cast<double>(hx) - x, static_cast<double>(hy) - y));
+	// What the shader must give: a hole keeps the picture's own pixel at its own place (not the edge of the old
+	// picture); a pixel next to a hole (within the reach) either does too (dithered fallback) or is the bicubic
+	// resample; anything else is the resample. Returns the number of pixels that took the dithered fallback.
+	auto check = [&](const std::vector<float> &out, const char *what) {
+		double worst = 0, worst_hole = 0;
+		int dithered = 0;
+		for (uint32_t y = 0; y < H; y++)
+			for (uint32_t x = 0; x < W; x++)
+			{
+				const float *const got = &out[(static_cast<size_t>(y) * W + x) * 4];
+				const double *const own = &tex[(static_cast<size_t>(y) * W + x) * 4];
+				if (is_hole(x, y))
+				{
+					for (int c = 0; c < 4; c++)
+						worst_hole = std::max(worst_hole, static_cast<double>(std::fabs(got[c] - own[c])));
+					continue;
+				}
+				double want[4];
+				expected(target, x, y, want);
+				double err = 0, err_own = 0;
+				for (int c = 0; c < 4; c++)
+				{
+					err = std::max(err, static_cast<double>(std::fabs(got[c] - want[c])));
+					err_own = std::max(err_own, static_cast<double>(std::fabs(got[c] - own[c])));
+				}
+				if (nearest[static_cast<size_t>(y) * W + x] > reach_px)
+					worst = std::max(worst, err);
+				else if (err_own < 1e-5)
+					dithered++;
+				else
+					worst = std::max(worst, err);
+			}
+		printf("  shader warp, %s: worst error %.5f away from holes, %.5f on hole pixels; %d pixels next to a hole fell back to their own pixel\n",
+			what, worst, worst_hole, dithered);
+		fflush(stdout);
+		assert(worst < 4e-3);
+		assert(worst_hole < 4e-3);
+		return dithered;
+	};
+	printf("  shader warp, pure turn: 2.0, 0.7 deg, %u pixels outside the old picture\n", holes);
+	fflush(stdout);
+	assert(holes > 20);
+	// (The first run's seed is fixed, so of the pixels next to the hole something must fall back: the dither runs.)
+	assert(check(turned_out, "pure turn") > 0);
+
+	// The same turn through the depth loop (rotationOnly false) with a flat depth: the cameras stand at one place,
+	// so every depth on the ray gives the same pixel; this shows the loop still runs and lands in the same place
+	// (away from the holes, where both runs are the plain resample).
+	const std::vector<float> loop_out = cal_run_warp(gpu, sw, colour, W, H, rendered, target, clip, 0.8f, false);
+	check(loop_out, "pure turn through the depth loop");
+	double apart = 0;
+	for (uint32_t y = 0; y < H; y++)
+		for (uint32_t x = 0; x < W; x++)
+			if (!is_hole(x, y) && nearest[static_cast<size_t>(y) * W + x] > reach_px)
+				for (int c = 0; c < 4; c++)
+				{
+					const size_t i = (static_cast<size_t>(y) * W + x) * 4 + c;
+					apart = std::max(apart, static_cast<double>(std::fabs(loop_out[i] - turned_out[i])));
+				}
+	printf("  same turn through the depth loop, away from holes: worst difference %.5f\n", apart);
+	assert(apart < 4e-3);
+
+	// No turn at all: every pixel is itself (through the resample), and there are no holes to fall back on.
+	const std::vector<float> still_out = cal_run_warp(gpu, sw, colour, W, H, rendered, rendered, clip, 0.5f, true);
+	double still_worst = 0;
+	for (size_t i = 0; i < still_out.size(); i++)
+		still_worst = std::max(still_worst, static_cast<double>(std::fabs(still_out[i] - tex[i])));
+	printf("  no turn: worst error %.5f\n", still_worst);
+	assert(still_worst < 4e-3);
+
+	g_device = nullptr;
+	puts("PASS shader warp on WARP: one-step pure turn, bicubic resample against a CPU reference, holes keep their own pixel, dithered fallback next to holes, the depth loop still agrees");
+}

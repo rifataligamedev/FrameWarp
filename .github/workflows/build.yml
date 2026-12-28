@@ -1,0 +1,38 @@
+name: Build add-on
+
+# Builds FrameWarp.addon64 on a GitHub-hosted Windows runner (Visual Studio is preinstalled there) and runs the
+# offline tests. Nothing needs to be installed on your own PC: download the built add-on from the run's Artifacts.
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  windows-build:
+    runs-on: windows-latest
+    steps:
+      - name: Get the source
+        uses: actions/checkout@v4
+
+      - name: Get Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Software warp maths check (no compiler needed)
+        run: python tests/shaderwarp_math_check.py
+
+      - name: Build build\FrameWarp.addon64
+        shell: cmd
+        run: build.bat
+
+      - name: Offline tests (camera, Draw Ahead, HUD, limiter, latency)
+        shell: cmd
+        run: tests\run.bat
+
+      - name: Upload the built add-on
+        uses: actions/upload-artifact@v4
+        with:
+          name: FrameWarp-addon64
+          path: build/FrameWarp.addon64
+          if-no-files-found: error
