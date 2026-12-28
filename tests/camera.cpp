@@ -300,6 +300,7 @@ int main(int argc, char **argv)
 	test_cal_parts();
 	test_cal_from_picture();
 	test_shader_warp();
+	test_shader_warp_translation();
 	test_hold_hud();
 	test_sl1_hud_and_gun_parts();
 	test_sl1_hud_and_gun_warp();

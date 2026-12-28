@@ -546,6 +546,83 @@ static std::vector<float> cal_run_warp(CalGpu &gpu, ShaderWarp &sw, const std::v
 	return out;
 }
 
+// Runs the shader warp once on the WARP device with the cameras and the depth texture given in full: `colour`
+// (RGBA8 W by H) seen by the camera `view_from`/`clip_from`, warped to the camera `view_to`/`clip_to`. `depth`
+// holds one float per pixel; empty means no depth texture at all. Returns the result as floats, 4 per pixel (empty
+// when evaluate refused); `ok` receives what evaluate returned.
+static std::vector<float> cal_run_warp_views(CalGpu &gpu, ShaderWarp &sw, const std::vector<uint8_t> &colour, uint32_t W, uint32_t H,
+	const float view_from[16], const float clip_from[16], const float view_to[16], const float clip_to[16],
+	const std::vector<float> &depth, bool rotation_only, bool &ok)
+{
+	ComPtr<ID3D12Resource> picture = texture(DXGI_FORMAT_R8G8B8A8_UNORM, W, H, D3D12_RESOURCE_FLAG_NONE);
+	ComPtr<ID3D12Resource> depth_texture;
+	if (!depth.empty())
+	{
+		depth_texture = texture(DXGI_FORMAT_R32_FLOAT, W, H, D3D12_RESOURCE_FLAG_NONE);
+		assert(depth_texture);
+		cal_upload(gpu, depth_texture.Get(), depth.data(), W * 4, W, W * 4, H, DXGI_FORMAT_R32_FLOAT);
+	}
+	ComPtr<ID3D12Resource> result = texture(DXGI_FORMAT_R32G32B32A32_FLOAT, W, H, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+	assert(picture && result);
+	cal_upload(gpu, picture.Get(), colour.data(), W * 4, W, W * 4, H, DXGI_FORMAT_R8G8B8A8_UNORM);
+
+	WarpInputs in;
+	in.colour = picture.Get();
+	in.depth = depth_texture.Get();
+	in.output = result.Get();
+	in.width = W;
+	in.height = H;
+	in.depthWidth = W;
+	in.depthHeight = H;
+	in.depthInverted = false;
+	in.renderedWorldToView = view_from;
+	in.renderedViewToClip = clip_from;
+	in.targetWorldToView = view_to;
+	in.targetViewToClip = clip_to;
+	in.rotationOnly = rotation_only;
+
+	D3D12_RESOURCE_BARRIER barrier = transition(result.Get(), REST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+	gpu.list->ResourceBarrier(1, &barrier);
+	ok = sw.evaluate(gpu.list.Get(), in);
+	if (!ok)
+	{
+		// (The list still holds the result texture: let the card finish with it before it is released.)
+		gpu.finish();
+		return {};
+	}
+	barrier = transition(result.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+	gpu.list->ResourceBarrier(1, &barrier);
+
+	const uint32_t pitch = W * 16;  // (multiple of 256 for the sizes used here)
+	D3D12_HEAP_PROPERTIES heap = {};
+	heap.Type = D3D12_HEAP_TYPE_READBACK;
+	D3D12_RESOURCE_DESC buffer = {};
+	buffer.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+	buffer.Width = static_cast<uint64_t>(pitch) * H;
+	buffer.Height = buffer.DepthOrArraySize = buffer.MipLevels = buffer.SampleDesc.Count = 1;
+	buffer.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+	ComPtr<ID3D12Resource> readback;
+	assert(SUCCEEDED(gpu.device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &buffer, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&readback))));
+	D3D12_TEXTURE_COPY_LOCATION tex = {}, buf = {};
+	tex.pResource = result.Get();
+	tex.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+	tex.SubresourceIndex = 0;
+	buf.pResource = readback.Get();
+	buf.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+	buf.PlacedFootprint = {0, {DXGI_FORMAT_R32G32B32A32_FLOAT, W, H, 1, pitch}};
+	gpu.list->CopyTextureRegion(&buf, 0, 0, 0, &tex, nullptr);
+	gpu.finish();
+
+	void *mapped = nullptr;
+	assert(SUCCEEDED(readback->Map(0, nullptr, &mapped)));
+	const float *const p = static_cast<const float *>(mapped);
+	std::vector<float> out(static_cast<size_t>(W) * H * 4);
+	for (uint32_t y = 0; y < H; y++)
+		memcpy(&out[static_cast<size_t>(y) * W * 4], reinterpret_cast<const uint8_t *>(p) + static_cast<size_t>(y) * pitch, W * 16);
+	readback->Unmap(0, nullptr);
+	return out;
+}
+
 static void test_shader_warp()
 {
 	CalGpu gpu;
@@ -712,4 +789,277 @@ static void test_shader_warp()
 
 	g_device = nullptr;
 	puts("PASS shader warp on WARP: one-step pure turn, bicubic resample against a CPU reference, holes keep their own pixel, dithered fallback next to holes, the depth loop still agrees");
+}
+
+static void test_shader_warp_translation()
+{
+	CalGpu gpu;
+	g_device = gpu.device.Get();
+	ShaderWarp sw;
+	const bool ready = sw.init(gpu.device.Get(), L"");
+	if (!ready)
+		printf("  shader warp init failed: %s\n", sw.status().c_str());
+	fflush(stdout);
+	assert(ready);
+
+	const uint32_t W = 64, H = 36;
+	const Axes axes = {Vec3{1, 0, 0}, Vec3{0, 1, 0}, Vec3{0, 0, 1}};
+	const float f = 1.5f, near_z = 0.1f, far_z = 100.0f;
+	float clip[16] = {};
+	clip[0] = f * static_cast<float>(H) / W;
+	clip[5] = f;
+	clip[10] = far_z / (far_z - near_z);
+	clip[11] = 1.0f;
+	clip[14] = -near_z * far_z / (far_z - near_z);
+
+	// The picture: R is the pixel's x position, G its y position, B a pattern with more in it than a bilinear
+	// resample keeps, A one. Kept as floats too (the 8-bit values the card sees), for the reference resample.
+	std::vector<uint8_t> colour(static_cast<size_t>(W) * H * 4);
+	std::vector<double> tex(static_cast<size_t>(W) * H * 4);
+	for (uint32_t y = 0; y < H; y++)
+		for (uint32_t x = 0; x < W; x++)
+		{
+			const double v[4] = {(x + 0.5) / W, (y + 0.5) / H, 0.5 + 0.45 * std::sin(x * 0.83 + y * 1.71), 1.0};
+			for (int c = 0; c < 4; c++)
+			{
+				const uint8_t b = static_cast<uint8_t>(std::lround(std::clamp(v[c], 0.0, 1.0) * 255.0));
+				colour[(static_cast<size_t>(y) * W + x) * 4 + c] = b;
+				tex[(static_cast<size_t>(y) * W + x) * 4 + c] = b / 255.0;
+			}
+		}
+
+	const auto ndc_of = [&](uint32_t x, uint32_t y, double &nx, double &ny) {
+		nx = (x + 0.5) / W * 2.0 - 1.0;
+		ny = 1.0 - (y + 0.5) / H * 2.0;
+	};
+	// The world, in the rendered camera's view coordinates (it stands at the origin, axes right/up/forward):
+	// a slanted plane at z = 3.0 - 0.35 x + 0.2 y. Each rendered pixel's depth is where its ray meets it.
+	const double plane_d = 3.0, plane_x = -0.35, plane_y = 0.2;
+	std::vector<float> depth(static_cast<size_t>(W) * H);
+	for (uint32_t y = 0; y < H; y++)
+		for (uint32_t x = 0; x < W; x++)
+		{
+			double nx, ny;
+			ndc_of(x, y, nx, ny);
+			const double vx = nx / clip[0], vy = ny / clip[5];
+			const double t = plane_d / (1.0 - plane_x * vx - plane_y * vy);
+			depth[static_cast<size_t>(y) * W + x] = static_cast<float>(clip[10] + clip[14] / t);
+		}
+
+	// The rendered camera stands at the origin; the target camera is the same camera moved right, down and back
+	// (0.25 right, 0.08 down, 0.15 back — a big step next to the 0.1 near plane: the first probe of the old depth
+	// loop, a fixed target depth of 0.5, 0.2 in front of the camera, fell outside the rendered picture for almost
+	// every pixel).
+	const double from_at[3] = {0.0, 0.0, 0.0}, to_at[3] = {0.25, -0.08, -0.15};
+	float view_from[16], view_to[16];
+	world_to_view_at(axes, from_at, view_from);
+	world_to_view_at(axes, to_at, view_to);
+
+	// Where a target pixel's ray meets the plane, as rendered screen uv; false when the plane is behind a camera
+	// or the meeting point lies outside the rendered picture.
+	const auto seen_in_rendered = [&](uint32_t x, uint32_t y, double &u, double &v) {
+		double nx, ny;
+		ndc_of(x, y, nx, ny);
+		const double dx = nx / clip[0], dy = ny / clip[5];
+		const double t = (plane_d + plane_x * to_at[0] + plane_y * to_at[1] - to_at[2]) / (1.0 - plane_x * dx - plane_y * dy);
+		const double px = to_at[0] + t * dx, py = to_at[1] + t * dy, pz = to_at[2] + t;
+		if (t <= 0.0 || pz <= 1e-6)
+			return false;
+		u = (px / pz * clip[0]) * 0.5 + 0.5;
+		v = 0.5 - (py / pz * clip[5]) * 0.5;
+		return u >= 0.0 && u <= 1.0 && v >= 0.0 && v <= 1.0;
+	};
+
+	// The shader's depth loop in double, with the same matrices the shader is given: nearest depth texel at each
+	// probe, three steps from the depth at the pixel's own screen position, the same test for a hole on the last
+	// step. True when it reaches the pixel; `u`/`v` are where it says the pixel's source is.
+	float mats[32];
+	Latewarp::buildMatrixBuffer(mats, view_to, clip, view_from, clip);
+	const float *const M = mats, *const inverseM = mats + 16;
+	const auto clip_mul = [](const float *m, double a, double b, double c, double d, double out[4]) {
+		for (int j = 0; j < 4; j++)
+			out[j] = a * m[j] + b * m[4 + j] + c * m[8 + j] + d * m[12 + j];
+	};
+	const auto reaches = [&](uint32_t x, uint32_t y, double &u, double &v) {
+		double nx, ny;
+		ndc_of(x, y, nx, ny);
+		u = (x + 0.5) / W;
+		v = (y + 0.5) / H;
+		const auto depth_at = [&](double su, double sv) {
+			const uint32_t px = std::min(static_cast<uint32_t>(su * W), W - 1), py = std::min(static_cast<uint32_t>(sv * H), H - 1);
+			return static_cast<double>(depth[static_cast<size_t>(py) * W + px]);
+		};
+		double c0[4];
+		clip_mul(inverseM, nx, ny, depth_at(u, v), 1.0, c0);
+		if (c0[3] <= 1e-7)
+			return false;
+		double z = c0[2] / c0[3];
+		for (int i = 0; i < 3; i++)
+		{
+			double cr[4];
+			clip_mul(M, nx, ny, z, 1.0, cr);
+			if (cr[3] <= 1e-7)
+				return false;
+			const double su = cr[0] / cr[3] * 0.5 + 0.5, sv = 0.5 - cr[1] / cr[3] * 0.5;
+			u = su;
+			v = sv;
+			if (su < 0.0 || su > 1.0 || sv < 0.0 || sv > 1.0)
+				return false;
+			double ct[4];
+			clip_mul(inverseM, su * 2.0 - 1.0, 1.0 - sv * 2.0, depth_at(su, sv), 1.0, ct);
+			if (ct[3] <= 1e-7)
+				return false;
+			const double zt = ct[2] / ct[3];
+			if (i == 2 && std::fabs(zt - z) > 0.02 * std::max(std::fabs(zt), std::fabs(z)) + 0.01)
+				return false;
+			z = zt;
+		}
+		return true;
+	};
+
+	// Which pixels the loop reaches, and whether the rendered picture really shows what they look at (the
+	// geometric answer: the plane's meeting point with the pixel's ray, projected into the rendered camera).
+	std::vector<uint8_t> hole(static_cast<size_t>(W) * H, 0);
+	uint32_t reached = 0, reached_outside = 0, holes_outside = 0, holes_inside = 0, truth_pixels = 0;
+	for (uint32_t y = 0; y < H; y++)
+		for (uint32_t x = 0; x < W; x++)
+		{
+			double u, v, tu, tv;
+			const bool r = reaches(x, y, u, v);
+			const bool tr = seen_in_rendered(x, y, tu, tv);
+			hole[static_cast<size_t>(y) * W + x] = r ? 0 : 1;
+			if (r)
+			{
+				reached++;
+				if (!tr)
+					reached_outside++;
+			}
+			else
+			{
+				if (tr)
+					holes_inside++;
+				else
+					holes_outside++;
+			}
+			if (r && tr)
+				truth_pixels++;
+		}
+	uint32_t holes = 0;
+	for (const uint8_t h : hole)
+		holes += h;
+	printf("  shader warp, translation: %u pixels reached (%u of them the old picture does not show), %u holes (%u truly outside the old picture, %u on a surface it shows)\n",
+		reached, reached_outside, holes, holes_outside, holes_inside);
+	fflush(stdout);
+	// (A step this size must be followed nearly everywhere: the depth the loop starts from is the depth at the
+	// pixel's own place, so the first probe no longer flies off. Before, 2250 of 2304 pixels were holes here.)
+	assert(reached >= 2000 && truth_pixels >= 2000 && holes_inside == 0);
+
+	bool ok = false;
+	const std::vector<float> out = cal_run_warp_views(gpu, sw, colour, W, H, view_from, clip, view_to, clip, depth, false, ok);
+	assert(ok && out.size() == static_cast<size_t>(W) * H * 4);
+
+	// (The shader's dither probes reach max(1, W * 32 / 2160) pixels; rounded up here for the probe's own rounding.
+	// A pixel farther than this from every hole can never fall back to its own pixel.)
+	const double reach_px = std::max(1.0, W * 32.0 / 2160.0) + 1.0;
+	std::vector<double> nearest(static_cast<size_t>(W) * H, 1e9);
+	for (uint32_t y = 0; y < H; y++)
+		for (uint32_t x = 0; x < W; x++)
+			if (!hole[static_cast<size_t>(y) * W + x])
+				for (uint32_t hy = 0; hy < H; hy++)
+					for (uint32_t hx = 0; hx < W; hx++)
+						if (hole[static_cast<size_t>(hy) * W + hx])
+							nearest[static_cast<size_t>(y) * W + x] = std::min(nearest[static_cast<size_t>(y) * W + x],
+								std::hypot(static_cast<double>(hx) - x, static_cast<double>(hy) - y));
+
+	// What the shader must give: a hole keeps its own pixel; a pixel next to a hole either does too (dithered
+	// fallback) or is the bicubic resample at the place the loop lands; anything else is the resample. The depth
+	// is read at the nearest texel, so the loop lands on the rendered surface a fraction of a texel off the exact
+	// meeting point: the reference resample is taken at the loop's own landing place, which is checked against the
+	// plane's geometry separately.
+	double worst = 0, worst_hole = 0, worst_own_away = 0, worst_geometry_px = 0;
+	int dithered = 0, away = 0, away_moved = 0;
+	for (uint32_t y = 0; y < H; y++)
+		for (uint32_t x = 0; x < W; x++)
+		{
+			const float *const got = &out[(static_cast<size_t>(y) * W + x) * 4];
+			const double *const own = &tex[(static_cast<size_t>(y) * W + x) * 4];
+			if (hole[static_cast<size_t>(y) * W + x])
+			{
+				for (int c = 0; c < 4; c++)
+					worst_hole = std::max(worst_hole, static_cast<double>(std::fabs(got[c] - own[c])));
+				continue;
+			}
+			double u, v, tu, tv, want[4];
+			assert(reaches(x, y, u, v));
+			if (seen_in_rendered(x, y, tu, tv))
+				worst_geometry_px = std::max(worst_geometry_px, std::max(std::fabs(u - tu) * W, std::fabs(v - tv) * H));
+			cal_bicubic(tex.data(), W, H, u, v, want);
+			double err = 0, err_own = 0, move = 0;
+			for (int c = 0; c < 4; c++)
+			{
+				err = std::max(err, static_cast<double>(std::fabs(got[c] - want[c])));
+				err_own = std::max(err_own, static_cast<double>(std::fabs(got[c] - own[c])));
+				move = std::max(move, static_cast<double>(std::fabs(got[c] - own[c])));
+			}
+			if (nearest[static_cast<size_t>(y) * W + x] > reach_px)
+			{
+				worst = std::max(worst, err);
+				worst_own_away = std::max(worst_own_away, err_own);
+				away++;
+				if (move > 0.02)
+					away_moved++;
+			}
+			else if (err_own < 1e-5)
+				dithered++;
+			else
+				worst = std::max(worst, err);
+		}
+	printf("  shader warp, translation: worst error %.5f away from holes, %.5f on hole pixels; the loop's landing place is within %.3f px of the plane's geometry; %d of %d pixels away from holes differ from their own pixel; %d pixels next to a hole fell back to their own pixel\n",
+		worst, worst_hole, worst_geometry_px, away_moved, away, dithered);
+	fflush(stdout);
+	assert(worst < 4e-3);
+	assert(worst_hole < 4e-3);
+	assert(worst_geometry_px < 0.15);
+	// (The translation really moved the picture: most pixels away from holes are not their own pixel, and many
+	// differ a lot from it.)
+	assert(away_moved > away * 3 / 4 && worst_own_away > 0.3);
+
+	// A pure turn with no depth texture at all goes through the one-step path (flags.z reads no depth): the same
+	// result as with a depth texture, and the shader warp accepts it. Without rotationOnly a missing depth is
+	// refused.
+	const double deg = 3.14159265358979323846 / 180.0;
+	const Axes turned_to = turned(axes, 2.0 * deg, 0.7 * deg);
+	float view_turned[16];
+	world_to_view_at(turned_to, from_at, view_turned);
+	bool ok_depth = false, ok_bare = false, ok_refused = false;
+	const std::vector<float> turn_depth = cal_run_warp_views(gpu, sw, colour, W, H, view_from, clip, view_turned, clip, depth, true, ok_depth);
+	const std::vector<float> turn_bare = cal_run_warp_views(gpu, sw, colour, W, H, view_from, clip, view_turned, clip, {}, true, ok_bare);
+	const std::vector<float> refused = cal_run_warp_views(gpu, sw, colour, W, H, view_from, clip, view_turned, clip, {}, false, ok_refused);
+	assert(ok_depth && ok_bare && !ok_refused && refused.empty());
+	assert(turn_depth.size() == turn_bare.size() && turn_bare.size() == static_cast<size_t>(W) * H * 4);
+	// (The two runs have different dither seeds, so a pixel next to a hole may fall back to its own pixel in one
+	// and not the other: compared where neither took that fallback, the two are the same.)
+	double apart = 0;
+	uint32_t compared = 0;
+	for (size_t i = 0; i < static_cast<size_t>(W) * H; i++)
+	{
+		bool own_a = true, own_b = true;
+		for (int c = 0; c < 4; c++)
+		{
+			own_a = own_a && std::fabs(turn_depth[i * 4 + c] - tex[i * 4 + c]) < 1e-5;
+			own_b = own_b && std::fabs(turn_bare[i * 4 + c] - tex[i * 4 + c]) < 1e-5;
+		}
+		if (own_a || own_b)
+			continue;
+		compared++;
+		for (int c = 0; c < 4; c++)
+			apart = std::max(apart, static_cast<double>(std::fabs(turn_depth[i * 4 + c] - turn_bare[i * 4 + c])));
+	}
+	printf("  pure turn with no depth texture at all: %u warped pixels compared, worst difference from the same turn with depth %.6f; without rotationOnly: refused\n", compared, apart);
+	fflush(stdout);
+	assert(compared > 1800);
+	assert(apart < 1e-6);
+
+	g_device = nullptr;
+	puts("PASS shader warp on WARP, translation: a moved camera is followed through the depth loop (bicubic resample against the plane's geometry, holes keep their own pixel), and a pure turn runs with no depth texture at all");
 }

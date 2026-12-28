@@ -81,7 +81,11 @@ def gather(px, py):
     """Mirror of the shader's loop for output pixel (px, py). Returns the source uv as a float pair."""
     ndc = ((px + 0.5) / W * 2 - 1, 1 - (py + 0.5) / H * 2)
     from_uv = ((px + 0.5) / W, (py + 0.5) / H)
-    z = 0.5
+    # Start at the same screen position: the rendered depth there, seen by the target camera, is the first guess.
+    ct = vecmul([ndc[0], ndc[1], rendered_depth(from_uv), 1.0], Q)
+    if ct[3] <= 1e-7:
+        return from_uv
+    z = ct[2] / ct[3]
     for _ in range(3):
         cr = vecmul([ndc[0], ndc[1], z, 1.0], M)
         suv = (cr[0] / cr[3] * 0.5 + 0.5, 0.5 - cr[1] / cr[3] * 0.5)
