@@ -45,7 +45,15 @@ No RTX card and no Streamline are needed.
 - **Extra frames** (`ExtraFps`): extra frames are the game's newest frame shown again, aimed where the mouse points
   between presents. They warp that same frame with the same HUD and the same mark, so the HUD stays still and no
   second HUD picture is made. In the fallback they wait for the same trusted measurement as the warp itself; a
-  frozen frame or the menu's look is not held back.
+  frozen frame or the menu's look is not held back. The layer paces itself to the screen: it reads the desktop
+  compositor's timing (`DwmGetCompositionTimingInfo`: `qpcRefreshPeriod`, `qpcVBlank`) and hands each picture
+  over just after a refresh boundary, a whole number of refreshes after the one before (the Extra frames value
+  rounded up to whole refreshes, a shortfall of at most half a millisecond or an eighth of a refresh counting as
+  rounding). If the compositor gives no usable timing, the layer keeps its free-running timer. Every 5 s the log's
+  `Frame Warp slots:` line gives the refresh period, the pacing, how far after its boundary each picture was
+  handed over (least, average, most), how many were a refresh or more late, how often the layer's thread was held
+  up past its boundary, and how far after a refresh boundary the game's own presents come. The pacing arithmetic
+  is checked offline (`tests/refresh_slot_tests.h`); its timing in a real game has not been measured yet.
 
 ## Taking the mouse's raw input over (games that read it in batches)
 
@@ -97,10 +105,16 @@ the frame, and so how far to warp it.
   **Edge blur** is set. Moving objects ghost, as they do with NVIDIA's runtime.
 - The fallback needs the game to turn the view with the mouse and draws the HUD in the same place from frame to
   frame (ULTRAKILL's HUD does; a HUD that slides in or bounces does not hold).
-- The warp is only written for swap chains in `R8G8B8A8` (UNORM or sRGB), `R10G10B10A2` or `R16G16B16A16_FLOAT`.
-  A BGRA swap chain is not warped: the frame is shown as it is, and `Frame Warp: the swap chain's format <n> is
-  not one the warp is written to here; no warp` is logged once. (The shader warp writes through a compute shader,
-  which cannot write BGRA.)
+- The warp is only written for swap chains in `R8G8B8A8` (UNORM or sRGB), `B8G8R8A8` (UNORM or sRGB), `R10G10B10A2`
+  or `R16G16B16A16_FLOAT`. Another format is not warped: the frame is shown as it is, and `Frame Warp: the swap
+  chain's format <n> is not one the warp is written to here; no warp` is logged once.
+- A `B8G8R8A8` (BGRA) swap chain is not written by the warp's compute passes directly (they hold RGBA pictures):
+  two small bridge passes carry the buffer's texels into and out of the add-on's RGBA pictures, texel for texel
+  (a compute pass that reads the buffer, a graphics pass that draws the picture into it). Their views are made as
+  plain UNORM, so an sRGB buffer's stored values pass through unchanged. This has been tested on WARP offline only
+  (`test_bgra_back_buffer` in `tests/cal_tests.h`); it has not yet been seen in a real game. If the bridge passes
+  cannot be made, `Frame Warp: no warp: the passes that carry a BGRA back buffer across to our pictures could not
+  be made` is logged once and the frame is shown as it is.
 
 ## Checking the build
 

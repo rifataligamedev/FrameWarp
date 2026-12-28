@@ -18,6 +18,7 @@ static bool test_get_timing(int &value)
 #include "test_addon.cpp"
 #include "hud.h"
 #include "base_cap_tests.h"
+#include "refresh_slot_tests.h"
 #include "spaced_2x_tests.h"
 #include "cal_tests.h"
 #include "hold.h"
@@ -298,9 +299,13 @@ int main(int argc, char **argv)
 	}
 	puts("PASS late matrix update preserves off-centre anchor");
 	test_cal_parts();
+	test_cal_state();
 	test_cal_from_picture();
 	test_shader_warp();
 	test_shader_warp_translation();
+	test_bgra_back_buffer();
+	test_picture_outputs();
+	refresh_slot_tests::run();
 	test_hold_hud();
 	test_sl1_hud_and_gun_parts();
 	test_sl1_hud_and_gun_warp();

@@ -1,4 +1,5 @@
 #pragma once
+#include <d3d12sdklayers.h>
 // Offline checks on D3D12 WARP for:
 //   - the turn per mouse count measured from the picture (the luma pass, the fit, the ring and what is accepted),
 //   - the rewritten software warp: a pure turn mapped in one step (no depth) and the bicubic resample.
@@ -1063,3 +1064,368 @@ static void test_shader_warp_translation()
 	g_device = nullptr;
 	puts("PASS shader warp on WARP, translation: a moved camera is followed through the depth loop (bicubic resample against the plane's geometry, holes keep their own pixel), and a pure turn runs with no depth texture at all");
 }
+
+// Debug layer messages stored on `device` (if it has an info queue): printed and cleared.
+static void cal_show_messages(ID3D12Device *device)
+{
+	ComPtr<ID3D12InfoQueue> queue;
+	if (device == nullptr || FAILED(device->QueryInterface(IID_PPV_ARGS(&queue))))
+		return;
+	const UINT64 count = queue->GetNumStoredMessages();
+	for (UINT64 i = 0; i < count; i++)
+	{
+		SIZE_T size = 0;
+		if (FAILED(queue->GetMessage(i, nullptr, &size)) || size == 0)
+			continue;
+		std::vector<uint8_t> room(size);
+		D3D12_MESSAGE *const message = reinterpret_cast<D3D12_MESSAGE *>(room.data());
+		if (SUCCEEDED(queue->GetMessage(i, message, &size)))
+			printf("  debug layer [%d]: %s\n", static_cast<int>(message->Severity), message->pDescription);
+	}
+	fflush(stdout);
+	queue->ClearStoredMessages();
+}
+
+// Raw bytes of an 8-bit texture of size W by H (rows of W * 4 bytes, the texture's own channel order), through a
+// readback buffer on `gpu`'s list. The texture must be in a state a copy can read it from; the list is submitted
+// and reset before this returns.
+static std::vector<uint8_t> cal_read_bytes(CalGpu &gpu, ID3D12Resource *tex, DXGI_FORMAT format, uint32_t W, uint32_t H)
+{
+	const uint32_t pitch = W * 4;
+	D3D12_HEAP_PROPERTIES heap = {};
+	heap.Type = D3D12_HEAP_TYPE_READBACK;
+	D3D12_RESOURCE_DESC buffer = {};
+	buffer.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+	buffer.Width = static_cast<uint64_t>(pitch) * H;
+	buffer.Height = buffer.DepthOrArraySize = buffer.MipLevels = buffer.SampleDesc.Count = 1;
+	buffer.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+	ComPtr<ID3D12Resource> readback;
+	const HRESULT made = gpu.device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &buffer, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&readback));
+	if (FAILED(made))
+		printf("  readback texture could not be made: 0x%08X (device removed reason 0x%08X)\n", static_cast<unsigned>(made),
+			static_cast<unsigned>(gpu.device->GetDeviceRemovedReason())), fflush(stdout);
+	assert(SUCCEEDED(made));
+	D3D12_TEXTURE_COPY_LOCATION to = {}, from = {};
+	to.pResource = readback.Get();
+	to.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+	to.PlacedFootprint = {0, {format, W, H, 1, pitch}};
+	from.pResource = tex;
+	from.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+	from.SubresourceIndex = 0;
+	gpu.list->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
+	gpu.finish();
+	void *mapped = nullptr;
+	assert(SUCCEEDED(readback->Map(0, nullptr, &mapped)));
+	std::vector<uint8_t> out(static_cast<size_t>(pitch) * H);
+	memcpy(out.data(), mapped, out.size());
+	readback->Unmap(0, nullptr);
+	return out;
+}
+
+// The BGRA back buffer bridge, on WARP with the debug layer when it is there: a BGRA_UNORM and a BGRA_SRGB buffer
+// are read into an RGBA picture (back_to_colour) and written back from it (put_on_back), texel for texel, the
+// stored values unchanged (an sRGB buffer's sRGB-encoded bytes are not decoded on the way through).
+static void test_bgra_back_buffer()
+{
+	CalGpu gpu;
+	g_device = gpu.device.Get();
+	g_list_device = gpu.device.Get();
+	if (!back_objects())
+		printf("  back bridge objects could not be made\n"), fflush(stdout);
+	assert(back_objects());
+
+	cal_show_messages(gpu.device.Get());
+	const uint32_t W = 64, H = 36;
+	const uint32_t pitch = W * 4;
+	// (Memory order of a BGRA buffer: B, G, R, A; every byte value pattern differs per channel and pixel.)
+	std::vector<uint8_t> bytes(static_cast<size_t>(pitch) * H);
+	for (uint32_t y = 0; y < H; y++)
+		for (uint32_t x = 0; x < W; x++)
+		{
+			uint8_t *const p = &bytes[static_cast<size_t>(y) * pitch + x * 4];
+			p[0] = static_cast<uint8_t>((x * 37 + y * 11 + 5) & 255);
+			p[1] = static_cast<uint8_t>((x * 13 + y * 29 + 67) & 255);
+			p[2] = static_cast<uint8_t>((x * 7 + y * 53 + 129) & 255);
+			p[3] = static_cast<uint8_t>((x * 3 + y * 5 + 191) & 255);
+		}
+	// The same texels as our RGBA picture holds them: R, G, B, A.
+	std::vector<uint8_t> rgba(static_cast<size_t>(pitch) * H);
+	for (size_t i = 0; i < static_cast<size_t>(W) * H; i++)
+	{
+		rgba[i * 4 + 0] = bytes[i * 4 + 2];
+		rgba[i * 4 + 1] = bytes[i * 4 + 1];
+		rgba[i * 4 + 2] = bytes[i * 4 + 0];
+		rgba[i * 4 + 3] = bytes[i * 4 + 3];
+	}
+
+	const DXGI_FORMAT formats[2] = {DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB};
+	for (int which = 0; which < 2; which++)
+	{
+		const DXGI_FORMAT fmt = formats[which];
+		const char *const name = which ? "B8G8R8A8_UNORM_SRGB" : "B8G8R8A8_UNORM";
+		// (As a swap chain's buffer: a render target as well as a copy source and destination.)
+		ComPtr<ID3D12Resource> back = texture(fmt, W, H, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+		assert(back);
+		cal_upload(gpu, back.Get(), bytes.data(), pitch, W, pitch, H, fmt);  // (leaves it in REST)
+		// (The buffer stands as the game leaves it at a present.)
+		D3D12_RESOURCE_BARRIER barrier = transition(back.Get(), REST, D3D12_RESOURCE_STATE_PRESENT);
+		gpu.list->ResourceBarrier(1, &barrier);
+		gpu.finish();
+
+		ComPtr<ID3D12Resource> colour = texture(DXGI_FORMAT_R8G8B8A8_UNORM, W, H, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+		assert(colour);
+
+		// Read the BGRA buffer into the RGBA picture, then the picture out to bytes.
+		back_to_colour(gpu.list.Get(), g_back_bridge.views[0].Get(), colour.Get(), back.Get(), W, H, D3D12_RESOURCE_STATE_PRESENT);
+		barrier = transition(colour.Get(), REST, D3D12_RESOURCE_STATE_COPY_SOURCE);
+		gpu.list->ResourceBarrier(1, &barrier);
+		cal_show_messages(gpu.device.Get());
+		const std::vector<uint8_t> got_colour = cal_read_bytes(gpu, colour.Get(), DXGI_FORMAT_R8G8B8A8_UNORM, W, H);
+		uint32_t wrong_read = 0;
+		for (size_t i = 0; i < rgba.size(); i++)
+			if (got_colour[i] != rgba[i])
+				wrong_read++;
+		printf("  bridge read (%s): %u of %zu bytes differ from the buffer's texels as RGBA\n", name, wrong_read, rgba.size());
+		fflush(stdout);
+		assert(wrong_read == 0);
+
+		// Write it back through put_on_back: the picture is in COPY_SOURCE and the buffer in RENDER_TARGET before,
+		// the picture is in COPY_SOURCE again after (the debug layer would report a barrier the wrong way).
+		barrier = transition(back.Get(), D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET);
+		gpu.list->ResourceBarrier(1, &barrier);
+		put_on_back(gpu.list.Get(), static_cast<uint32_t>(which), colour.Get(), back.Get(), W, H, true);
+		cal_show_messages(gpu.device.Get());
+		barrier = transition(colour.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, REST);
+		gpu.list->ResourceBarrier(1, &barrier);
+		barrier = transition(back.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
+		gpu.list->ResourceBarrier(1, &barrier);
+		const std::vector<uint8_t> got_back = cal_read_bytes(gpu, back.Get(), fmt, W, H);
+		uint32_t wrong_write = 0;
+		for (size_t i = 0; i < bytes.size(); i++)
+			if (got_back[i] != bytes[i])
+				wrong_write++;
+		printf("  bridge write (%s): %u of %zu bytes differ from the picture (stored values, sRGB not decoded)\n", name, wrong_write, bytes.size());
+		fflush(stdout);
+		assert(wrong_write == 0);
+	}
+
+	// The plain copy into a back buffer that already has the picture's format is unchanged.
+	{
+		ComPtr<ID3D12Resource> back = texture(DXGI_FORMAT_R8G8B8A8_UNORM, W, H, D3D12_RESOURCE_FLAG_NONE);
+		ComPtr<ID3D12Resource> picture = texture(DXGI_FORMAT_R8G8B8A8_UNORM, W, H, D3D12_RESOURCE_FLAG_NONE);
+		assert(back && picture);
+		cal_upload(gpu, picture.Get(), rgba.data(), pitch, W, pitch, H, DXGI_FORMAT_R8G8B8A8_UNORM);
+		D3D12_RESOURCE_BARRIER barrier = transition(picture.Get(), REST, D3D12_RESOURCE_STATE_COPY_SOURCE);
+		gpu.list->ResourceBarrier(1, &barrier);
+		barrier = transition(back.Get(), REST, D3D12_RESOURCE_STATE_COPY_DEST);
+		gpu.list->ResourceBarrier(1, &barrier);
+		put_on_back(gpu.list.Get(), 0, picture.Get(), back.Get(), W, H, false);
+		barrier = transition(picture.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, REST);
+		gpu.list->ResourceBarrier(1, &barrier);
+		barrier = transition(back.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
+		gpu.list->ResourceBarrier(1, &barrier);
+		const std::vector<uint8_t> got = cal_read_bytes(gpu, back.Get(), DXGI_FORMAT_R8G8B8A8_UNORM, W, H);
+		assert(got == rgba);
+	}
+
+	g_back_bridge = BackBridge{};
+	g_list_device.Reset();
+	g_device = nullptr;
+	puts("PASS BGRA back buffer bridge on WARP: a BGRA_UNORM and a BGRA_SRGB buffer are read into an RGBA picture and written back texel for texel, stored values unchanged");
+}
+
+// --- The measure's state between frames: a view that turns (a scope), settling, trust ------------------------
+
+static void test_cal_state()
+{
+	// (The state is put back as it was: the checks after this one call the add-on with g_axis set.)
+	const Axis was_axis[2] = {g_axis[0], g_axis[1]};
+	const Checks was_checks[2] = {g_checks[0], g_checks[1]};
+	const uint64_t was_samples[2] = {g_cal_samples[0], g_cal_samples[1]};
+	const bool was_look = g_look_hooked;
+	g_look_hooked = false;
+	g_axis[0] = Axis{};
+	g_axis[1] = Axis{};
+	g_checks[0] = Checks{};
+	g_checks[1] = Checks{};
+	Axis &a = g_axis[0];
+	const double rad = 57.29577951308232;
+
+	// 1. Learn the rate at a field of view of 90: 0.0885 degrees a count, a whole turn each frame.
+	const double base = 0.0885 / rad, scoped = 0.0523 / rad;
+	for (int i = 0; i < 14; i++)
+	{
+		const double counts = i % 2 ? -200.0 : 200.0;
+		measured(0, counts, base * counts, 90.0);
+	}
+	assert(a.known && std::fabs(a.per_count - base) < 1e-12);
+	assert(a.fov == 90.0 && a.count == 14 && a.settle == 0 && a.bad == 0);
+	const int trust_before = a.trust;
+	assert(trust_before == 6);  // (six foretold frames after the window first agreed)
+	assert(g_checks[0].missed == 0);
+
+	// 2. The view narrows to 57 (a scope): the rate is guessed by the ratio of the views (0.0885 * 57 / 90, not the
+	//    0.0523 the scope really turns), the window starts again, the axis settles for FOV_SETTLE samples and trust
+	//    is kept and not cut while it settles.
+	const uint64_t open_before = g_checks[0].open;
+	measured(0, 150, scoped * 150, 57.0);
+	assert(a.fov == 57.0 && a.settle == FOV_SETTLE - 1);
+	assert(std::fabs(a.per_count - base * 57.0 / 90.0) < 1e-12);
+	assert(a.count == 1 && a.said_count == 1 && a.bad == 0 && a.trust == trust_before);
+	assert(g_checks[0].open == open_before + 1 && g_checks[0].missed == 0);
+	for (int i = 1; i < FOV_SETTLE; i++)
+	{
+		const double counts = i % 2 ? -150.0 : 150.0;
+		measured(0, counts, scoped * counts, 57.0);
+	}
+	assert(a.settle == 0 && a.count == FOV_SETTLE && a.trust == trust_before && a.bad == 0);
+	assert(g_checks[0].open == open_before + FOV_SETTLE && g_checks[0].missed == 0);
+	//    The eight samples at the new view are enough for the window to agree on the scope's own rate.
+	assert(a.known && std::fabs(a.per_count - scoped) < 1e-12);
+	printf("  view 90 -> 57: first guess %.5f, measured %.5f (true %.5f) degrees a count after %d settling samples; trust kept at %d\n",
+		base * 57.0 / 90.0 * rad, a.per_count * rad, 0.0523, FOV_SETTLE, a.trust);
+
+	// 3. Settled: a frame at the scope's rate is foretold and trust rises one (to its most).
+	for (int i = 0; i < 20; i++)
+		measured(0, 150, scoped * 150, 57.0);
+	assert(a.trust == TRUST_MOST && a.bad == 0);
+	assert(g_checks[0].missed == 0);
+
+	// 4. Trust is cut on two misses in a row, not on one, and a foretold frame clears the row.
+	measured(0, 150, -scoped * 150, 57.0);
+	assert(a.trust == TRUST_MOST && a.bad == 1);
+	assert(g_checks[0].missed == 1);
+	measured(0, 150, -scoped * 150, 57.0);
+	assert(a.trust == TRUST_MOST - TRUST_CUT && a.bad == 0);
+	assert(g_checks[0].missed == 2);
+	measured(0, 150, scoped * 150, 57.0);
+	assert(a.trust == TRUST_MOST - TRUST_CUT + 1 && a.bad == 0);
+	measured(0, 150, -scoped * 150, 57.0);
+	assert(a.trust == TRUST_MOST - TRUST_CUT + 1 && a.bad == 1);
+	measured(0, 150, scoped * 150, 57.0);
+	assert(a.bad == 0 && a.trust == TRUST_MOST - TRUST_CUT + 2);
+	assert(std::fabs(a.per_count - scoped) < 1e-12);
+
+	// 5. A count too small to measure with is counted as missed, but neither cuts trust nor starts a row of misses.
+	const int trust_tiny = a.trust;
+	const uint64_t missed_before = g_checks[0].missed;
+	for (int i = 0; i < 3; i++)
+		measured(0, 3, -scoped * 60, 57.0);
+	assert(a.trust == trust_tiny && a.bad == 0 && a.count == 15);
+	assert(g_checks[0].missed == missed_before + 3);
+	assert(std::fabs(a.per_count - scoped) < 1e-12);
+
+	// 6. A change of the field of view under 2% is only followed: no new window, no settling.
+	measured(0, 150, scoped * 150, 57.6);
+	assert(a.fov == 57.6 && a.settle == 0 && a.count == 15 && a.bad == 0);
+	assert(a.trust == trust_tiny + 1);
+	assert(std::fabs(a.per_count - scoped) < 1e-12);
+
+	// 7. Back to 90: a new guess by the ratio of the views (from the followed 57.6, not the measured 57) and a new settling.
+	measured(0, 150, base * 150, 90.0);
+	assert(a.fov == 90.0 && a.settle == FOV_SETTLE - 1 && a.count == 1 && a.said_count == 1);
+	assert(a.trust == trust_tiny + 1);
+	assert(std::fabs(a.per_count - scoped * 90.0 / 57.6) < 1e-12);
+
+	// 8. A frame turned with no mouse count is not the mouse's: trust is cut, and the row of misses cleared.
+	assert(a.said_count == 1);
+	measured(0, 0, -0.5, 90.0);
+	assert(a.trust == std::max(0, trust_tiny + 1 - TRUST_CUT) && a.bad == 0);
+
+	// 9. Short and long frames. A clean axis again at a field of view of 90: 32 foretold frames take trust to its most.
+	const auto learn = [&]() {
+		a = Axis{};
+		g_checks[0] = Checks{};
+		for (int i = 0; i < 32; i++)
+			measured(0, i % 2 ? -200.0 : 200.0, base * (i % 2 ? -200.0 : 200.0), 90.0);
+	};
+	learn();
+	assert(a.known && a.trust == TRUST_MOST && a.bad == 0 && std::fabs(a.per_count - base) < 1e-12);
+	//    A fast turn the camera made 0.80 of, as Bright Memory: Infinite does on fast turns: short, left open, trust
+	//    kept, not counted as a miss. (The ninth fills the window with the short rate; the six after are foretold.)
+	for (int i = 0; i < 15; i++)
+	{
+		const double counts = i % 2 ? -200.0 : 200.0;
+		measured(0, counts, 0.8 * base * counts, 90.0);
+	}
+	assert(a.trust == TRUST_MOST && a.bad == 0 && g_checks[0].missed == 0 && g_checks[0].short_of == 9 && g_checks[0].long_of == 0);
+	//    Every sample in the window short by the same 0.80 is a rate of its own: the window followed it, and a frame
+	//    at the first rate is long now, left open too.
+	assert(std::fabs(a.per_count - 0.8 * base) < 1e-12);
+	const int long_before = static_cast<int>(g_checks[0].long_of);
+	for (int i = 0; i < 3; i++)
+		measured(0, 200, base * 200, 90.0);
+	assert(a.trust == TRUST_MOST && a.bad == 0 && g_checks[0].missed == 0 && g_checks[0].long_of == long_before + 3);
+
+	// 10. A frame the camera turned the opposite way, or not at all, is still a miss, and two in a row still cut trust.
+	learn();
+	measured(0, 150, -base * 150, 90.0);
+	assert(a.trust == TRUST_MOST && a.bad == 1 && g_checks[0].missed == 1 && g_checks[0].short_of + g_checks[0].long_of == 0);
+	measured(0, 150, -base * 150, 90.0);
+	assert(a.trust == TRUST_MOST - TRUST_CUT && a.bad == 0 && g_checks[0].missed == 2);
+	learn();
+	measured(0, 150, 0.0, 90.0);
+	measured(0, 150, 0.0, 90.0);
+	assert(a.trust == TRUST_MOST - TRUST_CUT && a.bad == 0 && g_checks[0].missed == 2);
+
+	// 11. Sway is left open as before. But a camera that turned both ways round the counts foretold (5 counts, the sway
+	//     only) is not following the mouse: the fit is 0. Every frame of 6 counts or more within the sway band is then
+	//     held against the mouse even if it turned the same way, short or long; two in a row cut trust.
+	learn();
+	const double band10 = 1.5 * base + 0.1 * base * 10.0;
+	measured(0, 10, base * 10.0 + band10 + 0.5 * SWAY, 90.0);
+	assert(a.trust == TRUST_MOST && a.bad == 0 && g_checks[0].open == 1 && g_checks[0].missed == 0 && g_checks[0].short_of == 0);
+	a.said_count = a.said_next = 0;
+	for (int i = 0; i < 20; i++)
+		measured(0, 5, i % 2 ? -0.0015 : 0.0015, 90.0);
+	assert(a.bad == 0 && a.trust == TRUST_MOST && a.count == 15 && std::fabs(a.per_count - base) < 1e-12);
+	const int missed_ring = static_cast<int>(g_checks[0].missed);
+	const uint64_t short_ring = g_checks[0].short_of, long_ring = g_checks[0].long_of, open_ring = g_checks[0].open;
+	const double band6 = 1.5 * base + 0.1 * base * 6.0;
+	for (int i = 0; i < 2; i++)
+		measured(0, 6, base * 6.0 + band6 + 0.5 * SWAY, 90.0);
+	assert(a.trust == TRUST_MOST - TRUST_CUT && a.bad == 0 && g_checks[0].missed == missed_ring + 2);
+	assert(g_checks[0].short_of == short_ring && g_checks[0].long_of == long_ring && g_checks[0].open == open_ring);
+	puts("PASS calibration state: a view change starts the window again and settles (8 samples open, trust kept), the scope rate is measured again, two misses in a row cut trust, a small count never does, a change under 2% only follows, a turn short or long of what the counts foretold is left open unless the camera is not following the mouse");
+
+	g_axis[0] = was_axis[0];
+	g_axis[1] = was_axis[1];
+	g_checks[0] = was_checks[0];
+	g_checks[1] = was_checks[1];
+	g_cal_samples[0] = was_samples[0];
+	g_cal_samples[1] = was_samples[1];
+	g_look_hooked = was_look;
+}
+
+// --- The add-on's picture formats and what the screens say ------------------------------------------------------
+
+static void test_picture_outputs()
+{
+	// The add-on's own pictures take RGBA for any 8-bit back buffer (a BGRA one across the bridge's passes), their own
+	// format for 10-bit and half-float, nothing for any other; the layer's swap chain is made in this same format, so a
+	// BGRA game needs nothing of its own on the layer.
+	assert(picture_format(DXGI_FORMAT_R8G8B8A8_UNORM) == DXGI_FORMAT_R8G8B8A8_UNORM);
+	assert(picture_format(DXGI_FORMAT_R8G8B8A8_UNORM_SRGB) == DXGI_FORMAT_R8G8B8A8_UNORM);
+	assert(picture_format(DXGI_FORMAT_B8G8R8A8_UNORM) == DXGI_FORMAT_R8G8B8A8_UNORM);
+	assert(picture_format(DXGI_FORMAT_B8G8R8A8_UNORM_SRGB) == DXGI_FORMAT_R8G8B8A8_UNORM);
+	assert(bgra_format(DXGI_FORMAT_B8G8R8A8_UNORM) && bgra_format(DXGI_FORMAT_B8G8R8A8_UNORM_SRGB));
+	assert(!bgra_format(DXGI_FORMAT_R8G8B8A8_UNORM) && !bgra_format(DXGI_FORMAT_R10G10B10A2_UNORM));
+	assert(picture_format(DXGI_FORMAT_R10G10B10A2_UNORM) == DXGI_FORMAT_R10G10B10A2_UNORM);
+	assert(picture_format(DXGI_FORMAT_R16G16B16A16_FLOAT) == DXGI_FORMAT_R16G16B16A16_FLOAT);
+	assert(picture_format(DXGI_FORMAT_NV12) == DXGI_FORMAT_UNKNOWN && picture_format(DXGI_FORMAT_R16G16B16A16_UNORM) == DXGI_FORMAT_UNKNOWN);
+	// What the layer takes (screen_make): the picture formats above, never a BGRA one directly.
+	for (DXGI_FORMAT back : {DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB,
+		DXGI_FORMAT_R10G10B10A2_UNORM})
+	{
+		const DXGI_FORMAT picture = picture_format(back);
+		assert(picture == DXGI_FORMAT_R8G8B8A8_UNORM || picture == DXGI_FORMAT_R10G10B10A2_UNORM);
+	}
+	// (The output report reads the monitors and the swap chain; with neither it still says its line without failing.)
+	assert(output_of(nullptr).got == false && output_of(nullptr).monitor == nullptr);
+	assert(colour_space_name(0) != nullptr && colour_space_name(12) != nullptr && colour_space_name(999) != nullptr);
+	say_outputs(nullptr, nullptr);
+	say_outputs(nullptr, nullptr);  // (the same again: nothing to say the second time)
+	puts("PASS picture formats: a BGRA back buffer's pictures (and so the layer's) are RGBA, 10-bit and half-float stay as they are, any other refused; the output report runs with no monitor or swap chain");
+}
+
+

@@ -32,7 +32,10 @@ cards (developed on a GeForce GTX 1050 Ti) and in games the NVIDIA runtime canno
   by what stayed put while the view turned, plus a one-pixel margin. Marked pixels keep the game's own pixel, and
   the bicubic resample leaves them out instead of sampling HUD colour.
 - **Extra frames** - between real game frames, warped copies of the game's newest frame aimed where the mouse
-  points at that moment. In this fork the Extra frames setting defaults to 60 (0 turns it off).
+  points at that moment. In this fork the Extra frames setting defaults to 60 (0 turns it off). Each picture is
+  handed over just after a screen refresh, a whole number of refreshes apart, so the turn updates at a steady
+  interval rather than in bursts; the setting is the upper limit (on a 144 Hz screen, 60 comes to every third
+  refresh, 48 a second). The pacing is checked offline only; its in-game timing has not been measured yet.
 - **Raw mouse input takeover** - for games that read the mouse in batches through `GetRawInputBuffer` (Unity
   games such as ULTRAKILL): the add-on hooks `GetRawInputData`, `GetRawInputBuffer` and
   `RegisterRawInputDevices`, keeps the reports, and hands them back to the game in the same order it reads them,
@@ -43,11 +46,12 @@ cards (developed on a GeForce GTX 1050 Ti) and in games the NVIDIA runtime canno
   essential one (`slSetConstants`, `slSetTag`, `slEvaluateFeature`) is missing, the game is treated as one
   without Streamline and the missing ones are tried again about once a second.
 
-The software warp's limits are stated plainly in the docs: a BGRA swap chain is not warped (the frame is shown as
-it is and the log says so once), HUD parts that are see-through or anti-aliased over a moving scene are not held,
-pixels revealed at the screen edge keep the nearest edge colour (or smear with **Edge blur**), moving objects
-ghost, and the fallback needs a game that turns the view with the mouse and draws its HUD in the same place from
-frame to frame.
+The software warp's limits are stated plainly in the docs: HUD parts that are see-through or anti-aliased over a
+moving scene are not held, pixels revealed at the screen edge keep the nearest edge colour (or smear with **Edge
+blur**), moving objects ghost, and the fallback needs a game that turns the view with the mouse and draws its HUD
+in the same place from frame to frame. A BGRA swap chain (`B8G8R8A8_UNORM` or `_SRGB`) is warped too: two
+small bridge passes carry the buffer's texels into and out of the add-on's RGBA pictures, with sRGB values left
+as stored; that path has been tested on WARP only, not yet in a game.
 
 ### Where to read more
 
@@ -63,9 +67,10 @@ frame to frame.
 
 ## Getting this fork
 
-This fork has **no releases of its own yet**. The download links in [the upstream README](#upstream-readme-cyberpunk-2077-and-nvidia-reflex-2-v060)
-below point to the upstream v0.6.0 downloads (Cyberpunk 2077 / RTX) and do **not** include this fork's
-software-warp or Streamline 1.x work.
+This fork has **no releases of its own yet**. Its builds are numbered from 0.5: the tree tagged `v0.5` is
+the 0.5 build (source only, no add-on binary attached). The download links in
+[the upstream README](#upstream-readme-cyberpunk-2077-and-nvidia-reflex-2-v060) below point to the upstream
+v0.6.0 downloads (Cyberpunk 2077 / RTX) and do **not** include this fork's software-warp or Streamline 1.x work.
 
 - **Prebuilt add-on:** GitHub Actions runs `.github/workflows/build.yml` on every push (software warp maths
   check, `build.bat`, offline tests). On GitHub open **Actions -> Build add-on**, pick the latest successful
