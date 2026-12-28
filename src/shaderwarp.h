@@ -22,14 +22,21 @@ class ShaderWarp {
 public:
     ShaderWarp();
     ~ShaderWarp();
+    // Makes the pipeline ready for `device`. Called again after releaseFeature (same device) or with another
+    // device, it builds again; a device that failed once is not tried again until releaseFeature.
     bool init(ID3D12Device* device, const std::wstring& logDir);
     bool evaluate(ID3D12GraphicsCommandList* list, const WarpInputs& in);
+    // Drops the pipeline, descriptor heap and camera buffers (the caller must make sure the GPU is idle). They are
+    // built again by the next evaluate, or by init, for the same device; also called by Latewarp::releaseFeature.
     void releaseFeature();
+    // Drops them and forgets the device: called when the device is being destroyed.
+    void releaseDevice();
     bool ready() const { return ready_; }
     const std::string& status() const { return status_; }
 
 private:
     bool build();
+    void drop();
     ID3D12Device* device_ = nullptr;
     Microsoft::WRL::ComPtr<ID3D12RootSignature> signature_;
     Microsoft::WRL::ComPtr<ID3D12PipelineState> pipeline_;

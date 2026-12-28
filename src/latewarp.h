@@ -45,8 +45,9 @@ struct WarpInputs {
     const float* targetViewToClip = nullptr;
     // True when the target camera is the rendered camera turned on the spot (both at the same place, as in the
     // fallback for games without Streamline): the software warp then maps each pixel's direction in one step and
-    // needs no depth. (NVIDIA's runtime is not told; it is never the one that runs for that fallback.) Both
-    // projections must be the usual perspective with clip[11] = 1 (as the fallback's are).
+    // needs no depth (it may be null). NVIDIA's runtime is not told: a rotation-only warp without depth always goes
+    // to the software warp, even when the runtime is available. Both projections must be the usual perspective
+    // with clip[11] = 1 (as the fallback's are).
     bool rotationOnly = false;
     // Optional: a 128-byte buffer (Latewarp.MatrixBuffer) the card reads the two cameras from when it runs the warp,
     // in place of the four pointers above: write it with buildMatrixBuffer(), as late as you like.
@@ -60,6 +61,9 @@ public:
     // Records one evaluation into `list`. NGX replaces the descriptor heaps on the command list.
     bool evaluate(ID3D12GraphicsCommandList* list, const WarpInputs& in);
     void releaseFeature();  // caller must make sure the GPU is idle
+    // Lets go of everything made on the device (NVIDIA's feature and the shader warp's pipeline) and forgets it:
+    // call when the device is being destroyed. init() with a new device does the same by itself.
+    void releaseDevice();
     // The 32 floats of Latewarp.MatrixBuffer: [0..15] M = target clip -> rendered clip, [16..31] inverse(M).
     static void buildMatrixBuffer(float out[32], const float* targetWorldToView, const float* targetViewToClip,
                                   const float* renderedWorldToView, const float* renderedViewToClip);
@@ -80,7 +84,7 @@ private:
     NVSDK_NGX_Parameter* params_ = nullptr;
     NVSDK_NGX_Handle* feature_ = nullptr;
     uint32_t width_ = 0, height_ = 0, frameId_ = 0, lastResult_ = 0;
-    bool tried_ = false, supported_ = false;
+    bool tried_ = false, supported_ = false, said_unusable_ = false;
     float mats_[4][16] = {};
     std::string status_ = "not initialised";
 };

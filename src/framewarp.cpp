@@ -4850,14 +4850,14 @@ static int g_failures = 0;
 static bool g_said_format = false, g_said_first = false;
 // (Once each: a step before the warp that let the present go by without a word.)
 static bool g_said_back = false, g_said_queue = false, g_said_own = false, g_said_output = false, g_said_frozen = false, g_said_colour = false,
-	g_said_reset = false, g_said_close = false;
+	g_said_reset = false, g_said_wait = false, g_said_close = false;
 
 // Since the last line in the log.
 struct Stats
 {
 	uint64_t warped = 0, still = 0, off = 0, untold = 0, no_camera = 0, no_depth = 0, cut = 0, failed = 0, fresh = 0, fresh_reports = 0, hud = 0;
 	uint64_t walked = 0, masked = 0, led = 0, turn_only = 0;
-	uint64_t no_back = 0, no_queue = 0, no_own = 0, no_output = 0, no_frozen = 0, no_colour = 0, no_reset = 0, no_close = 0, remakes = 0;
+	uint64_t no_back = 0, no_queue = 0, no_own = 0, no_output = 0, no_frozen = 0, no_colour = 0, no_reset = 0, no_wait = 0, no_close = 0, remakes = 0;
 	// (The game's own next camera as the target: of the warped frames, and the presents that waited at the gate for one.)
 	uint64_t nxt = 0, nxt_wait = 0;
 	double lead_sum = 0;
@@ -7558,12 +7558,17 @@ static void open_stale_gates(uint64_t now)
 		break;
 	}
 }
-static void wait_for(uint64_t value)
+// Waits until the card has finished the work marked `value` on g_fence. True when it has (or nothing is pending);
+// false when the wait could not be set up, timed out, or the fence does not show the work done yet. A false answer
+// means the slot may still be read by the card: do not reset its allocator or list, or overwrite its pictures.
+static bool wait_for(uint64_t value)
 {
 	if (g_fence == nullptr || g_fence->GetCompletedValue() >= value)
-		return;
-	if (SUCCEEDED(g_fence->SetEventOnCompletion(value, g_done)))
-		WaitForSingleObject(g_done, 2000);
+		return true;
+	if (g_done == nullptr || FAILED(g_fence->SetEventOnCompletion(value, g_done)))
+		return false;
+	const DWORD waited = WaitForSingleObject(g_done, 2000);
+	return (waited == WAIT_OBJECT_0 || waited == WAIT_ABANDONED) && g_fence->GetCompletedValue() >= value;
 }
 
 // --- Frames of the add-on's own, between the game's -----------------------------
@@ -8892,7 +8897,7 @@ static void line(uint64_t presents)
 			"%.1f ms from simulation, %.1f ms from late aim; aimed again when the card got to the warp for %llu of them, %.1f ms after the "
 			"hand-over (%llu gates opened late); the HUD was left out of the warp for %llu (%llu copies of the game's layers); skipped before the warp: "
 			"%llu no back buffer, %llu no queue, %llu own objects not made, %llu no picture texture, %llu frozen frame not kept, %llu no colour texture, "
-			"%llu list reset refused, %llu list close refused; the add-on remade its card objects %llu times",
+			"%llu list reset refused, %llu list wait failed, %llu list close refused; the add-on remade its card objects %llu times",
 			g_gave_up.load() ? "gave up" : (g_on.load() ? "on" : "off"), (presents - g_last_presents) / seconds, s.warped,
 			s.warped != 0 ? s.angle_sum / s.warped * deg : 0.0, s.angle_most * deg, s.warped != 0 ? s.age_sum_ms / s.warped : 0.0, s.still, s.untold,
 			s.no_camera, s.no_depth, s.cut, s.failed, s.off, axis[0].per_count * deg, axis[0].known ? "measured" : "not known yet", axis[0].trust,
@@ -8904,7 +8909,7 @@ static void line(uint64_t presents)
 			s.fresh, s.fresh != 0 ? static_cast<double>(s.fresh_reports) / s.fresh : 0.0, g_passed_on.exchange(0), g_kept_back.exchange(0),
 			g_taken.load() ? "arriving at the add-on first" : "as the game reads it", g_osd_game_ms.load(), g_osd_warp_ms.load(), late_count,
 			late_count != 0 ? late_sum / 1e3 / late_count : 0.0, g_gates_forced.exchange(0), s.hud, g_layer_copies.exchange(0), s.no_back, s.no_queue,
-			s.no_own, s.no_output, s.no_frozen, s.no_colour, s.no_reset, s.no_close, s.remakes);
+			s.no_own, s.no_output, s.no_frozen, s.no_colour, s.no_reset, s.no_wait, s.no_close, s.remakes);
 	{
 		DelayStat delay_now;
 		NextStat next_now;
@@ -9956,8 +9961,13 @@ static void warp_at_present(reshade::api::command_queue *queue, reshade::api::sw
 		}
 		return;
 	}
-	if (!g_warp.tried())
+	// (Not made yet, or let go of since (a picture changed, the device was made again): made ready here. The lock
+	// keeps the add-on's own layer, which warps on another thread, from using it half built.)
+	if (!g_warp.ready())
+	{
+		std::lock_guard<std::mutex> hold(g_ngx_lock);
 		g_warp.init(g_list_device.Get(), beside(L""), beside(L"framewarp-ngx-logs"));
+	}
 	if (!g_warp.ready())
 	{
 		if (!g_gave_up.exchange(true))
@@ -10033,7 +10043,21 @@ static void warp_at_present(reshade::api::command_queue *queue, reshade::api::sw
 
 	const uint8_t slot = static_cast<uint8_t>(g_warps % 4);
 	Own &own = g_own[slot];
-	wait_for(own.sent);
+	// (The card must be done with the slot before its allocator, list or pictures are touched again. If the wait
+	// fails or times out, nothing is reset or remade here: this frame is shown as it is and the next frame on this
+	// slot waits again. Resetting an allocator the card may still be reading was what made a slow card fail.)
+	if (!wait_for(own.sent))
+	{
+		g_stats.no_wait++;
+		if (!g_said_wait)
+		{
+			g_said_wait = true;
+			say("Frame Warp: no warp: the card did not finish with the add-on's slot %u within 2 s (sent %llu, completed %llu); the slot is left as it is and waited for again",
+				static_cast<unsigned>(slot), static_cast<unsigned long long>(own.sent),
+				static_cast<unsigned long long>(g_fence != nullptr ? g_fence->GetCompletedValue() : 0));
+		}
+		return;
+	}
 	const HRESULT allocator_reset = own.allocator->Reset();
 	HRESULT list_reset = S_OK;
 	if (SUCCEEDED(allocator_reset))
@@ -10056,12 +10080,19 @@ static void warp_at_present(reshade::api::command_queue *queue, reshade::api::sw
 	}
 	ID3D12GraphicsCommandList *list = g_list.Get();
 
+	// (The software warp maps each pixel's ray in one step, with no depth read at all, when the target camera
+	// stands exactly where the picture's camera stands: a game without Streamline turns its camera on the spot, and
+	// a Streamline 1.x frame turned by the mouse keeps the picture's place too. Not for a frozen frame or when the
+	// camera may be on the move, nor for a frame aimed at a next camera that stands somewhere else. See pure_turn;
+	// the gate keeps to cameras that stay in that place (Own::rotation_only).)
+	const bool rotation_only = !looking && pure_turn(generic, sl1_here, frozen, moved, walking, next_here, frame.has_pos, next.has_pos, frame.pos, next.pos);
 	// A frame whose depth Streamline did not hand over (a game that does not go through Streamline has none): the
 	// game's own depth buffer is copied into one of ours, on this list, for this warp to read. The copy's direction
-	// is the one the game clears the depth buffer with; the menu may set it by hand instead.
+	// is the one the game clears the depth buffer with; the menu may set it by hand instead. (Not needed for a pure
+	// turn, where the shader reads no depth: the game's depth buffer is then left alone.)
 	bool own_depth = false, own_inverted = false;
 	uint32_t own_w = 0, own_h = 0;
-	if (depth == nullptr && !frozen)
+	if (depth == nullptr && !frozen && !rotation_only)
 	{
 		bool clear_known = false;
 		ID3D12Resource *const copied = game_depth_copy_for(list, &own_w, &own_h, &own_inverted, &clear_known);
@@ -10109,12 +10140,7 @@ static void warp_at_present(reshade::api::command_queue *queue, reshade::api::sw
 	in.renderedViewToClip = clip_drawn;
 	in.targetWorldToView = aimed;
 	in.targetViewToClip = clip_aimed;
-	// (The software warp maps each pixel's ray in one step, with no depth read at all, when the target camera
-	// stands exactly where the picture's camera stands: a game without Streamline turns its camera on the spot, and
-	// a Streamline 1.x frame turned by the mouse keeps the picture's place too. Not for a frozen frame or when the
-	// camera may be on the move, nor for a frame aimed at a next camera that stands somewhere else. See pure_turn;
-	// the gate keeps to cameras that stay in that place (Own::rotation_only).)
-	in.rotationOnly = pure_turn(generic, sl1_here, frozen, moved, walking, next_here, frame.has_pos, next.has_pos, frame.pos, next.pos);
+	in.rotationOnly = rotation_only;
 	// The cameras as they are now, in the buffer the card reads them from when it runs the warp.
 	float both[32];
 	Latewarp::buildMatrixBuffer(both, aimed, clip_aimed, rendered, clip_drawn);
@@ -10415,7 +10441,7 @@ static void warp_at_present(reshade::api::command_queue *queue, reshade::api::sw
 		hold_hud_frame(list, own, raw_step, static_cast<uint32_t>(desc.Width), desc.Height, written, now, &hold_mask);
 	// What the camera holds (the gun, the arms) is left where it is: NVIDIA's mask, filled from the depth.
 	const float gun = g_gun_metres.load(std::memory_order_relaxed);
-	if (gun_mask_wanted(generic, frame.profile.mode, frozen, gun, frame.view_to_clip) &&
+	if (depth != nullptr && gun_mask_wanted(generic, frame.profile.mode, frozen, gun, frame.view_to_clip) &&
 		work_out_mask(list, own, depth.Get(), frame.view_to_clip[10] + frame.view_to_clip[14] / gun, frame.depth_inverted))
 	{
 		in.noWarpMask = g_mask.Get();
@@ -12272,6 +12298,17 @@ static reshade::api::resource_view g_big_view = {};
 
 static void on_destroy_device(reshade::api::device *device)
 {
+	// (Everything of the add-on's on this device is let go of: the pictures, the warp's own feature and pipeline,
+	// and the record of the device so that the next one makes them again. forget_picture waits for the card to be
+	// done with them first.)
+	forget_picture();
+	{
+		std::lock_guard<std::mutex> hold(g_ngx_lock);
+		g_warp.releaseDevice();
+	}
+	// (A new device gets a fresh try with the warp, even if this one gave up on it.)
+	g_failures = 0;
+	g_gave_up.store(false);
 	// (Its textures go with it.)
 	if (device == g_big_device)
 	{

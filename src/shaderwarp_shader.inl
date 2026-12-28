@@ -108,8 +108,13 @@ bool reach(uint2 p, out float2 uv)
 		return all(uv >= 0.0) && all(uv <= 1.0);
 	}
 	// Find the rendered pixel that shows the world point the target camera sees at this pixel: start at the same
-	// screen position, then refine the target depth from the rendered depth.
-	float z = 0.5;
+	// screen position (the target depth there, read off the rendered depth as the target camera sees it), then
+	// refine from the rendered depth at the place each guess lands.
+	float d0 = depth[scaled(p, size, depth_size)];
+	float4 c0 = mul(float4(ndc, d0, 1.0), inverseM);
+	if (c0.w <= 1e-7)
+		return false;
+	float z = c0.z / c0.w;
 	for (int i = 0; i < 3; i++)
 	{
 		float4 cr = mul(float4(ndc, z, 1.0), M);  // rendered clip of the world point on this ray

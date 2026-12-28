@@ -129,37 +129,90 @@ bool ShaderWarp::build()
     return true;
 }
 
+// Lets go of everything made on the device (not the device itself or the record of whether it was tried).
+void ShaderWarp::drop()
+{
+    if (upload_ != nullptr && upload_map_ != nullptr)
+        upload_->Unmap(0, nullptr);
+    upload_map_ = nullptr;
+    upload_.Reset();
+    heap_.Reset();
+    pipeline_.Reset();
+    signature_.Reset();
+    slot_ = 0;
+    ready_ = false;
+}
+
 bool ShaderWarp::init(ID3D12Device* device, const std::wstring& logDir)
 {
     (void)logDir;
-    if (tried_)
-        return ready_;
-    tried_ = true;
-    device_ = device;
     if (device == nullptr)
     {
+        drop();
+        device_ = nullptr;
+        tried_ = false;
         status_ = "no device";
         return false;
     }
+    if (device != device_)
+    {
+        // (Another device: whatever was made belongs to the one before, and goes with it.)
+        drop();
+        device_ = device;
+        tried_ = false;
+    }
+    if (ready_ || tried_)
+        return ready_;
+    tried_ = true;
     ready_ = build();
     if (ready_)
     {
         status_ = "ready";
         logf("Frame Warp: shader warp ready (compute shader; no NVIDIA runtime needed)");
     }
+    else
+        drop();
     return ready_;
 }
 
 void ShaderWarp::releaseFeature()
 {
-    // Nothing is kept per size or per frame; the pipeline stays for the next evaluation.
+    // (The pipeline is not kept for the next evaluation: it is built again when one comes, or by init. Nothing is
+    // kept per size or per frame either.)
+    drop();
+    tried_ = false;
+    status_ = "released";
+}
+
+void ShaderWarp::releaseDevice()
+{
+    drop();
+    device_ = nullptr;
+    tried_ = false;
+    status_ = "no device";
 }
 
 bool ShaderWarp::evaluate(ID3D12GraphicsCommandList* list, const WarpInputs& in)
 {
     if (!ready_)
-        return false;
-    if (in.colour == nullptr || in.depth == nullptr || in.output == nullptr || in.renderedWorldToView == nullptr ||
+    {
+        // (Let go of by releaseFeature since the last evaluation: build again for the device this object knows, once.)
+        if (device_ == nullptr || tried_ || list == nullptr)
+            return false;
+        tried_ = true;
+        ready_ = build();
+        if (!ready_)
+        {
+            drop();
+            return false;
+        }
+        status_ = "ready";
+        logf("Frame Warp: shader warp ready (compute shader; no NVIDIA runtime needed)");
+    }
+    // A pure turn reads no depth at all (flags.z): the depth may be null, and the shader is given the colour texture
+    // in its place (it never samples it on that path).
+    const bool no_depth = in.rotationOnly && in.depth == nullptr;
+    if (in.colour == nullptr || (in.depth == nullptr && !no_depth) || in.output == nullptr || in.renderedWorldToView == nullptr ||
         in.renderedViewToClip == nullptr || in.targetWorldToView == nullptr || in.targetViewToClip == nullptr || in.width == 0 || in.height == 0)
     {
         status_ = "missing inputs";
@@ -178,9 +231,11 @@ bool ShaderWarp::evaluate(ID3D12GraphicsCommandList* list, const WarpInputs& in)
     const uint32_t step = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
     const bool hud = in.backbuffer != nullptr && in.uiColorAlpha != nullptr;
     const bool masked = in.noWarpMask != nullptr;
-    // Never leave a descriptor empty: unused slots read a texture that is bound anyway.
-    ID3D12Resource* const reads[5] = {in.colour, in.depth, hud ? in.backbuffer : in.colour, hud ? in.uiColorAlpha : in.colour,
-                                      masked ? in.noWarpMask : in.depth};
+    // Never leave a descriptor empty: unused slots read a texture that is bound anyway. (With no depth on a pure
+    // turn, the depth slot reads the colour texture too; the shader does not sample it then.)
+    ID3D12Resource* const depth_texture = in.depth != nullptr ? in.depth : in.colour;
+    ID3D12Resource* const reads[5] = {in.colour, depth_texture, hud ? in.backbuffer : in.colour, hud ? in.uiColorAlpha : in.colour,
+                                      masked ? in.noWarpMask : depth_texture};
     D3D12_CPU_DESCRIPTOR_HANDLE at = heap_->GetCPUDescriptorHandleForHeapStart();
     at.ptr += static_cast<SIZE_T>(slot) * 6 * step;
     for (ID3D12Resource* one : reads)

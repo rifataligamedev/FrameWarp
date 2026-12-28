@@ -30,15 +30,37 @@ bool Latewarp::check(uint32_t result, const char* what) {
 }
 
 bool Latewarp::init(ID3D12Device* device, const std::wstring& featureDir, const std::wstring& logDir) {
-    if (tried_) return ready();
-    tried_ = true;
-    device_ = device;
-    initNgx(featureDir, logDir);
+    if (device == nullptr) {
+        if (device_ != nullptr) releaseDevice();
+        status_ = "no device";
+        return false;
+    }
+    if (device != device_) {
+        // Another device (the game made one again): what was made for the old one is not usable on this one.
+        if (feature_) {
+            NVSDK_NGX_D3D12_ReleaseFeature(feature_);
+            feature_ = nullptr;
+        }
+        width_ = height_ = 0;
+        supported_ = false;
+        tried_ = false;
+        params_ = nullptr;
+        device_ = device;
+        status_ = "not initialised";
+        software_.releaseDevice();
+    }
+    if (!tried_) {
+        tried_ = true;
+        initNgx(featureDir, logDir);
+    }
     // NVIDIA's Frame Warp needs an RTX card. Without it (or without its runtime), the same warp runs as a compute
     // shader on the same inputs: see shaderwarp.h. It is made ready either way: NGX can initialise for the add-on
-    // and still refuse the feature on this card, and then the shader warp is what runs.
-    if (!software_.init(device, logDir) && !supported_)
+    // and still refuse the feature on this card, and then the shader warp is what runs. (Asked for again after a
+    // releaseFeature, which lets the shader warp's pipeline go.)
+    if (!software_.init(device, logDir) && !supported_ && !said_unusable_) {
+        said_unusable_ = true;
         logf("Frame Warp: neither NVIDIA's runtime nor the shader warp is usable here: %s", software_.status().c_str());
+    }
     return ready();
 }
 
@@ -75,6 +97,17 @@ void Latewarp::releaseFeature() {
     software_.releaseFeature();
 }
 
+void Latewarp::releaseDevice() {
+    releaseFeature();
+    software_.releaseDevice();
+    device_ = nullptr;
+    params_ = nullptr;
+    supported_ = false;
+    tried_ = false;
+    width_ = height_ = 0;
+    status_ = "not initialised";
+}
+
 void Latewarp::buildMatrixBuffer(float out[32], const float* targetWorldToView, const float* targetViewToClip, const float* renderedWorldToView,
                                  const float* renderedViewToClip) {
     using namespace DirectX;
@@ -89,7 +122,9 @@ void Latewarp::buildMatrixBuffer(float out[32], const float* targetWorldToView, 
 }
 
 bool Latewarp::evaluate(ID3D12GraphicsCommandList* list, const WarpInputs& in) {
-    if (!supported_) return software_.evaluate(list, in);  // no NVIDIA runtime here: the shader warp does the same job
+    // No NVIDIA runtime here, or a pure turn with no depth at all (only the shader warp maps a ray without depth):
+    // the shader warp does the same job.
+    if (!supported_ || (in.rotationOnly && in.depth == nullptr)) return software_.evaluate(list, in);
     if (!in.colour || !in.depth || !in.output || !in.renderedWorldToView || !in.renderedViewToClip || !in.targetWorldToView || !in.targetViewToClip) {
         status_ = "missing inputs";
         return false;
