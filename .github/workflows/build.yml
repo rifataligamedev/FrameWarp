@@ -28,7 +28,17 @@ jobs:
 
       - name: Offline tests (camera, Draw Ahead, HUD, limiter, latency)
         shell: cmd
-        run: tests\run.bat
+        run: tests\run.bat > build\offline-tests.log 2>&1
+
+      # A crash in the test program can end the step without any output in the log viewer. Repeat the last
+      # lines as error annotations so they show on the run page and in the Checks API.
+      - name: Surface the offline test output on failure
+        if: failure()
+        shell: pwsh
+        run: |
+          if (Test-Path build/offline-tests.log) {
+            Get-Content build/offline-tests.log -Tail 10 | ForEach-Object { Write-Host "::error::$_" }
+          }
 
       - name: Upload the built add-on
         uses: actions/upload-artifact@v4
