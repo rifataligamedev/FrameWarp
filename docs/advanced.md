@@ -2,7 +2,7 @@
 
 [Back to FrameWarp](../README.md) · [Base FPS timing](base-fps.md) · [Build instructions](#building-from-source)
 
-The NVIDIA runtime `nvngx_latewarp.dll` performs the warp. FrameWarp supplies the camera, depth and HUD data and chooses the input sample for each picture. The runtime wrapper comes from [reflex2-warp-lab](https://github.com/chasmlol/reflex2-warp-lab). Cyberpunk supplies the frame generation runtime.
+On RTX cards, in games that use Streamline, the NVIDIA runtime `nvngx_latewarp.dll` performs the warp. FrameWarp supplies the camera, depth and HUD data and chooses the input sample for each picture. The runtime wrapper comes from [reflex2-warp-lab](https://github.com/chasmlol/reflex2-warp-lab). Cyberpunk supplies the frame generation runtime. In games without Streamline, or on GPUs the NVIDIA runtime does not support, the add-on's own compute shader performs the warp instead: see [Software warp](gtx-software-warp.md).
 
 ## Camera prediction
 

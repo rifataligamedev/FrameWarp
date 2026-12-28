@@ -2,6 +2,8 @@
 
 [Back to FrameWarp](../README.md) · [Release downloads](https://github.com/chasmlol/reflex2-framewarp-reshade/releases/tag/v0.6.0)
 
+> This page is the upstream manual install for the **NVIDIA Reflex 2 path in Cyberpunk 2077** on an RTX GPU (upstream v0.6.0 downloads). The software warp for games without Streamline and GPUs without Reflex 2 does not need `nvngx_latewarp.dll`; see [Software warp](gtx-software-warp.md) and the [README](../README.md).
+
 **Updating an existing installation?** Close the game and replace `FrameWarp.addon64` in `Cyberpunk 2077\bin\x64`. Keep your existing runtime, ReShade, compiler files and settings. If the dependencies are missing, follow the steps below.
 
 ## 1. Install ReShade
@@ -12,7 +14,7 @@ Install [ReShade with full add-on support](https://reshade.me/) for `Cyberpunk 2
 
 ## 2. Get NVIDIA's Frame Warp runtime
 
-Use `nvngx_latewarp.dll` from your own Steam copy of [THE FINALS](https://store.steampowered.com/app/2073850/). FrameWarp only runs in Cyberpunk.
+Use `nvngx_latewarp.dll` from your own Steam copy of [THE FINALS](https://store.steampowered.com/app/2073850/). This runtime path only runs in Cyberpunk; the [software warp](gtx-software-warp.md) path does not use it.
 
 **If THE FINALS is installed**, copy the file from this location under its game directory.
 

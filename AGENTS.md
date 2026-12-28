@@ -48,7 +48,7 @@ several ways of doing the warp:
 
 | File | Contents |
 |---|---|
-| `README.md` | Install, settings, troubleshooting (Cyberpunk 2077) |
+| `README.md` | Fork overview (software warp, Streamline 1.x, getting a build), then the upstream install, settings and troubleshooting text (Cyberpunk 2077) |
 | `docs/advanced.md` | Settings and technical notes, latency measurement |
 | `docs/base-fps.md` | How the Base FPS cap works |
 | `docs/gtx-software-warp.md` | Software warp: games without Streamline, GPUs without Reflex 2 |
