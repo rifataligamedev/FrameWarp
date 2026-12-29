@@ -7,7 +7,7 @@ s = s.replace(read_move, 'test_get_movement(move)')
 read_timing = 'reshade::get_config_value(nullptr, "FrameWarp", "FrameGenTiming", timing)'
 assert s.count(read_timing) == 1
 s = s.replace(read_timing, 'test_get_timing(timing)')
-s=s.replace('reshade::log::message(reshade::log::level::info, text);','(void)text;')
+s=s.replace('reshade::log::message(reshade::log::level::info, text);','test_say(text);')
 # Saving a setting in the test program is just noted, never written (there is no ReShade host to call).
 save = 'reshade::set_config_value('
 assert s.count(save) >= 1

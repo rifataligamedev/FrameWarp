@@ -1212,6 +1212,28 @@ static bool g_look_hooked = false;
 static const uint64_t CAL_LINES_FIRST = 60, CAL_LINES_EVERY = 40;
 static uint64_t g_cal_samples[2] = {};
 
+// (7 of the newest 8 samples agree on a rate of their own: the newest 7 in the window ring and this frame's ratio,
+// within 15% of their middle one, of the same sign as the rate in use and far from nothing. `middle` is that middle
+// ratio, radians a count, and `agreed` how many of the 8 are within 15% of it. Taken before the ring is written; the
+// verdict and the window update both use it.)
+static bool steady_recent(const Axis &axis, double ratio, double &middle, int &agreed)
+{
+	agreed = 0;
+	if (axis.count < 7)
+		return false;
+	double sorted[8];
+	sorted[0] = ratio;
+	for (int i = 0; i < 7; i++)
+		sorted[i + 1] = axis.window[(axis.next - 1 - i + 15) % 15];
+	std::sort(sorted, sorted + 8);
+	middle = sorted[4];
+	if (std::fabs(middle) <= 2e-5 || (middle > 0) != (axis.per_count > 0))
+		return false;
+	for (int i = 0; i < 8; i++)
+		agreed += std::fabs(sorted[i] - middle) <= 0.15 * std::fabs(middle) ? 1 : 0;
+	return agreed >= 7;
+}
+
 static void measured(int which, double counts, double angle, double fov)
 {
 	Axis &axis = g_axis[which];
@@ -1230,6 +1252,7 @@ static void measured(int which, double counts, double angle, double fov)
 		return;
 	}
 	const char *name = which == 0 ? "sideways" : "up and down";
+	constexpr double per_degree = 57.29577951308232;
 	// The game turns the camera by less for a count while the view is narrower (a weapon's sights, a scope): in
 	// Bright Memory: Infinite 0.0885 degrees a count at a field of view of 90 and 0.0523 at 57.2, near 57.2 / 90 of
 	// it but not always exactly. A real change of the field of view therefore starts the window again at the new
@@ -1262,33 +1285,56 @@ static void measured(int which, double counts, double angle, double fov)
 	const bool settling = axis.settle > 0;
 	if (counts == 0)
 	{
-		// Turned by something else (a scene, a pad, a vehicle): not the mouse's to foretell.
+		// Turned by something else (a scene, a pad, a vehicle): not the mouse's to foretell. A turn of the view
+		// while it settles (a new field of view) is not held against the mouse either.
 		axis.bad = 0;
 		if (std::fabs(angle) > 0.01)
-			axis.trust = std::max(0, axis.trust - TRUST_CUT);
+		{
+			const int was = axis.trust;
+			if (settling)
+				say("Frame Warp trust: %s %d, kept, no counts while settling (camera turned %.3f deg with no counts, %d to settle); sample %llu, fov %.1f, rate %.5f deg a count, window %d",
+					name, was, angle * per_degree, axis.settle, static_cast<unsigned long long>(g_cal_samples[which]), fov, axis.per_count * per_degree, axis.count);
+			else
+			{
+				axis.trust = std::max(0, was - TRUST_CUT);
+				if (axis.trust != was)
+					say("Frame Warp trust: %s %d -> %d, cut by no counts (camera turned %.3f deg with no counts, settled, %d to settle); sample %llu, fov %.1f, rate %.5f deg a count, window %d",
+						name, was, axis.trust, angle * per_degree, axis.settle, static_cast<unsigned long long>(g_cal_samples[which]), fov, axis.per_count * per_degree, axis.count);
+			}
+		}
 		return;
 	}
+	const uint64_t nth = ++g_cal_samples[which];
 	const bool in_window = std::fabs(counts) >= 6 && std::fabs(counts) <= 4000;
+	// (A rate of its own that the newest samples hold: see steady_recent.)
+	double steady_middle = 0;
+	int steady_agreed = 0;
+	const bool steady = steady_recent(axis, angle / counts, steady_middle, steady_agreed);
 	// 1: foretold, -1: not, 0: left open (verdict_text says why).
 	int verdict = 0;
 	// (When left open: 0 off by no more than the sway, or still settling; 1 short of the foretold turn; 2 long.)
 	int left = 0;
 	const char *verdict_text = "not known yet";
 	double told = 0, off = 0, within = 0;
+	// (The turn fitted to the counts over the last frames, by least squares, as a share of what the counts foretell,
+	// and how unsure the fit is: see SWAY, SHORT. Only frames the window can measure and of a settled view feed it.)
+	bool fitted = false;
+	double fit = 1, unsure = 0;
+	char fit_said[48] = "not fitted";
 	if (axis.known)
 	{
 		told = axis.per_count * counts;
 		off = std::fabs(angle - told);
 		within = 1.5 * std::fabs(axis.per_count) + 0.1 * std::fabs(told);
-		const int kept = static_cast<int>(sizeof(axis.said) / sizeof(axis.said[0]));
-		axis.said[axis.said_next] = counts;
-		axis.did[axis.said_next] = angle;
-		axis.said_next = (axis.said_next + 1) % kept;
-		axis.said_count = std::min(kept, axis.said_count + 1);
-		// The turn fitted to the counts over the last frames, by least squares, as a share of what the counts
-		// foretell, and how unsure the fit is (see SWAY, SHORT).
-		const bool fitted = axis.said_count >= 8;
-		double fit = 1, unsure = 0;
+		if (in_window && !settling)
+		{
+			const int kept = static_cast<int>(sizeof(axis.said) / sizeof(axis.said[0]));
+			axis.said[axis.said_next] = counts;
+			axis.did[axis.said_next] = angle;
+			axis.said_next = (axis.said_next + 1) % kept;
+			axis.said_count = std::min(kept, axis.said_count + 1);
+		}
+		fitted = axis.said_count >= 8;
 		if (fitted)
 		{
 			double both = 0, square = 0;
@@ -1306,6 +1352,7 @@ static void measured(int which, double counts, double angle, double fov)
 				spread += rest * rest;
 			}
 			unsure = square > 0 ? std::sqrt(spread / ((axis.said_count - 1) * square)) : 0;
+			std::snprintf(fit_said, sizeof(fit_said), "fit %+.2f +/- %.2f of 1", fit, unsure);
 		}
 		// (The camera turned the same way as the counts foretold, and the last frames say it is following the
 		// mouse, by this share or another: see SHORT.)
@@ -1350,9 +1397,10 @@ static void measured(int which, double counts, double angle, double fov)
 				}
 			}
 		}
-		else if (same_way && follows)
+		else if (same_way && (follows || steady))
 		{
-			// (Same way as the mouse, by another share of what the counts foretold: short or long, not a miss.)
+			// (Same way as the mouse, by another share of what the counts foretold: short or long, not a miss. A
+			// steady new rate of its own, 7 of the newest 8 agreeing, is left open too until the window takes it.)
 			verdict = 0;
 			left = share;
 			verdict_text = left == 1 ? "open (short)" : "open (long)";
@@ -1367,15 +1415,23 @@ static void measured(int which, double counts, double angle, double fov)
 		// is still counted as missed below, but never cuts trust.
 		if (verdict > 0)
 		{
+			const int was = axis.trust;
 			axis.trust = std::min(TRUST_MOST, axis.trust + 1);
 			axis.bad = 0;
+			if (axis.trust != was)
+				say("Frame Warp trust: %s %d -> %d, raised by a foretold frame (counts %+.0f, turn %+.4f deg, foretold %+.4f); sample %llu, fov %.1f, rate %.5f deg a count, window %d, %s",
+					name, was, axis.trust, counts, angle * per_degree, told * per_degree, static_cast<unsigned long long>(nth), fov, axis.per_count * per_degree, axis.count, fit_said);
 		}
 		else if (verdict < 0 && in_window)
 		{
 			if (++axis.bad >= 2)
 			{
+				const int was = axis.trust;
 				axis.trust = std::max(0, axis.trust - TRUST_CUT);
 				axis.bad = 0;
+				if (axis.trust != was)
+					say("Frame Warp trust: %s %d -> %d, cut by two misses in a row (counts %+.0f, turn %+.4f deg, foretold %+.4f, %s); sample %llu, fov %.1f, rate %.5f deg a count, window %d, %s",
+						name, was, axis.trust, counts, angle * per_degree, told * per_degree, share == 1 ? "short of it" : "long of it", static_cast<unsigned long long>(nth), fov, axis.per_count * per_degree, axis.count, fit_said);
 			}
 		}
 		Checks &checks = g_checks[which];
@@ -1407,22 +1463,34 @@ static void measured(int which, double counts, double angle, double fov)
 			// (A middle of nothing: the mouse is moving something that is not the camera, a menu's pointer.)
 			if (std::fabs(middle) > 2e-5 && agree * 10 >= axis.count * 6)
 			{
+				const double was = axis.per_count;
+				const bool was_known = axis.known;
 				axis.per_count = middle;
 				axis.known = true;
+				if (was_known && middle != was)
+					say("Frame Warp rate: %s %.5f -> %.5f deg a count, window median (%d of %d agree); %s, window %d, fov %.1f, sample %llu",
+						name, was * per_degree, middle * per_degree, agree, axis.count, fit_said, axis.count, fov, static_cast<unsigned long long>(nth));
 			}
+		}
+		// (A steady new rate far from the one in use takes over the window at once, in addition to the vote above,
+		// which stays and can still change the rate back.)
+		if (axis.known && steady && (std::fabs(steady_middle) > LONG_MOST * std::fabs(axis.per_count) || std::fabs(steady_middle) < SHORT_MOST * std::fabs(axis.per_count)))
+		{
+			const double was = axis.per_count;
+			axis.per_count = steady_middle;
+			say("Frame Warp rate: %s %.5f -> %.5f deg a count, steady recent samples (%d of 8 agree); %s, window %d, fov %.1f, sample %llu",
+				name, was * per_degree, axis.per_count * per_degree, steady_agreed, fit_said, axis.count, fov, static_cast<unsigned long long>(nth));
 		}
 	}
 	// One line per sample for the first CAL_LINES_FIRST of an axis, then one every CAL_LINES_EVERY, and every miss.
-	const uint64_t nth = ++g_cal_samples[which];
 	if (nth <= CAL_LINES_FIRST || nth % CAL_LINES_EVERY == 0 || verdict < 0)
 	{
-		constexpr double per_degree = 57.29577951308232;
 		const uint64_t reported_at = g_last_report_us.load(std::memory_order_relaxed);
 		const double report_ms = reported_at != 0 ? static_cast<double>(now_us() - reported_at) / 1000.0 : 0.0;
-		say("Frame Warp calibration: %s sample %llu, fov %.1f: %+.0f counts -> %+.4f deg, foretold %+.4f, off %.4f of %.4f, %s; %s %.5f deg a count, window %d, trust %d of %d, %d to settle, %s, report %.1f ms old",
+		say("Frame Warp calibration: %s sample %llu, fov %.1f: %+.0f counts -> %+.4f deg, foretold %+.4f, off %.4f of %.4f, %s; %s %.5f deg a count, window %d, trust %d of %d, %d to settle, %s, %s, report %.1f ms old",
 			name, static_cast<unsigned long long>(nth), fov, counts, angle * per_degree, told * per_degree, off * per_degree, within * per_degree, verdict_text,
 			in_window ? "counted" : "left out of the window", axis.per_count * per_degree, axis.count, axis.trust, TRUST_MOST, axis.settle,
-			axis.bad != 0 ? "one miss in a row" : "no miss in a row", report_ms);
+			axis.bad != 0 ? "one miss in a row" : "no miss in a row", fit_said, report_ms);
 	}
 }
 
@@ -4968,6 +5036,12 @@ struct Own
 	bool rotation_only = false;
 	// How far ahead of the game's own camera the frame was drawn.
 	double lead[2] = {};
+	// (The stop log: the camera the latest aim points the picture at, the turn it was made by, and how far ahead of
+	// the game's own camera that is. Written with the aim; not copied by copy_aim.)
+	Axes aim_target = {};
+	double aim_turn[2] = {};
+	double aim_ahead = 0;
+	double aim_shift[3] = {};
 	// One of the add-on's own frames between the game's (not counted with the warps of the game's frames).
 	bool extra = false;
 	// The three pictures of the pass that works out the HUD's cover, as the card is shown them.
@@ -5436,6 +5510,27 @@ static bool one_pass(const char *source, size_t size, const char *name, uint32_t
 	return SUCCEEDED(device->CreateComputePipelineState(&state, IID_PPV_ARGS(&pipeline)));
 }
 
+// The shader-visible descriptor heaps of the add-on's own lists, one for each of the four slots. (Made again when
+// the lists are remade, without touching the passes.)
+static bool pass_heaps()
+{
+	for (Own &own : g_own)
+	{
+		// (Three for the cover's pass, two for the mask's, and three each for the three passes of frame generation's HUD.)
+		D3D12_DESCRIPTOR_HEAP_DESC heap = {};
+		heap.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+		// (And for the black view: three for the picture of places, seven for the picture shown. Then four for the
+		// step that puts the game's frame under the HUD of a made picture, and three for the edge's smear.)
+		// (Then three at 20 for the gate, four at 32 for the gate's cover, four at 36 for the picture to warp, and
+		// five at 40 for the picture to warp with the game's own HUD layer.)
+		heap.NumDescriptors = 48;
+		heap.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+		if (FAILED(g_list_device->CreateDescriptorHeap(&heap, IID_PPV_ARGS(&own.views))))
+			return false;
+	}
+	return true;
+}
+
 static bool pass_objects()
 {
 	if (g_passes_tried)
@@ -5454,20 +5549,8 @@ static bool pass_objects()
 		!one_pass(PQ_SCENE_SOURCE, sizeof(PQ_SCENE_SOURCE) - 1, "PQ scene", 3, false, g_pq_scene_signature, g_pq_scene_pipeline) ||
 		!one_pass(LAST_SOURCE, sizeof(LAST_SOURCE) - 1, "last", 3, false, g_last_signature, g_last_pipeline))
 		return false;
-	for (Own &own : g_own)
-	{
-		// (Three for the cover's pass, two for the mask's, and three each for the three passes of frame generation's HUD.)
-		D3D12_DESCRIPTOR_HEAP_DESC heap = {};
-		heap.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-		// (And for the black view: three for the picture of places, seven for the picture shown. Then four for the
-		// step that puts the game's frame under the HUD of a made picture, and three for the edge's smear.)
-		// (Then three at 20 for the gate, four at 32 for the gate's cover, four at 36 for the picture to warp, and
-		// five at 40 for the picture to warp with the game's own HUD layer.)
-		heap.NumDescriptors = 48;
-		heap.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
-		if (FAILED(g_list_device->CreateDescriptorHeap(&heap, IID_PPV_ARGS(&own.views))))
-			return false;
-	}
+	if (!pass_heaps())
+		return false;
 	g_passes = true;
 	say("Frame Warp: the add-on's own passes (the HUD's cover, the gun's mask) are ready");
 	return true;
@@ -7612,6 +7695,10 @@ static void stretched_dump_write()
 static uint64_t g_present_simulated_us = 0;
 static std::atomic<uint64_t> g_lag_sum_us{0}, g_lag_count{0}, g_lag_most_us{0}, g_behind_sum{0};
 static HANDLE g_sent_event = nullptr;
+// (The card watcher stops when this is set and its event is set; the handle is kept so that it can be joined before
+// anything it reads is let go of.)
+static std::atomic<bool> g_watch_stop{false};
+static HANDLE g_watch_thread = nullptr;
 
 static void open_gate(uint64_t gate)
 {
@@ -7705,6 +7792,12 @@ static bool aim_next_camera(Own &own, uint64_t now)
 	memcpy(own.clip_aimed, next.view_to_clip, sizeof(own.clip_aimed));
 	Latewarp::buildMatrixBuffer(both, aimed, own.clip_aimed, rendered, own.view_to_clip);
 	memcpy(own.map, both, sizeof(both));
+	own.aim_target = next.axes;
+	own.aim_turn[0] = own.aim_turn[1] = 0;
+	own.aim_ahead = between(turned(own.axes, -own.lead[0], -own.lead[1]).fwd, next.axes.fwd);
+	own.aim_shift[0] = moved[0];
+	own.aim_shift[1] = moved[1];
+	own.aim_shift[2] = moved[2];
 	if (next.index != own.next_used)
 	{
 		g_next_stat.newer++;
@@ -7825,6 +7918,13 @@ static bool aim_again(Own &own, uint64_t now, uint64_t *selected = nullptr)
 	Latewarp::buildMatrixBuffer(both, aimed, own.clip_aimed[5] != 0 ? own.clip_aimed : own.view_to_clip, rendered, own.view_to_clip);
 	memcpy(own.map, both, sizeof(both));
 	own.aimed_us = now;
+	own.aim_target = target;
+	own.aim_turn[0] = turn[0];
+	own.aim_turn[1] = turn[1];
+	own.aim_ahead = between(turned(own.axes, -own.lead[0], -own.lead[1]).fwd, target.fwd);
+	own.aim_shift[0] = moved[0];
+	own.aim_shift[1] = moved[1];
+	own.aim_shift[2] = moved[2];
 	if (selected && own.again_mouse)
 		*selected = used;
 	rec("A,%llu,%llu,%llu,%.7f,%.7f,%d\n", now, own.handed, used, turn[0], turn[1], own.extra ? 1 : 0);
@@ -7856,12 +7956,16 @@ static DWORD WINAPI watch_the_card(void *)
 	for (;;)
 	{
 		WaitForSingleObject(g_sent_event, 500);
+		if (g_watch_stop.load())
+			break;
 		const uint64_t sent = g_sent_known.load();
 		ID3D12Fence *fence = g_fence.Get();
 		if (fence == nullptr || finished == nullptr)
 			continue;
 		while (seen < sent)
 		{
+			if (g_watch_stop.load())
+				break;
 			const uint64_t next = seen + 1;
 			// (Found done already, and not the newest: when it was done is not known.)
 			bool timed = true;
@@ -7946,6 +8050,9 @@ static DWORD WINAPI watch_the_card(void *)
 			}
 		}
 	}
+	if (finished != nullptr)
+		CloseHandle(finished);
+	return 0;
 }
 
 // A gate the watching thread has not opened in a quarter of a second is opened here: the card is never left waiting.
@@ -8839,6 +8946,31 @@ static bool screen_make(Screen &screen, const Taken &like, HANDLE done, bool wai
 	return true;
 }
 
+// The stop log: what the layer's pictures are aimed at around the moment the mouse stops, to see where a jump at the
+// stop comes from (read once after a build; the lines are the add-on's own layer's). Opened by a new game frame
+// shown with no mouse report for 15 ms (the mouse stopped); the three pictures shown before it are written out
+// first, then it and each picture shown after it, with how far each moved the aim from the picture before it and
+// how far ahead of the game's camera it is aimed. Ends when the mouse moves again, or after ten pictures, and waits
+// for the mouse to move before it opens again. (The thread that shows the layer's pictures, under g_ngx_lock.)
+struct StopLog
+{
+	struct Line
+	{
+		bool fresh = false;
+		double moved = 0, ahead = 0, turn[2] = {}, lead[2] = {}, counts[2] = {}, quiet = 0;
+		double roll = 0, shift[3] = {};
+	};
+	// (The last four pictures shown, warped to the mouse: written out when the stop is found, so that the pictures
+	// between the mouse's last report and the first one seen with 15 ms of quiet are in the log too.)
+	Line ring[4] = {};
+	int ring_at = 0;
+	bool seen = false, watching = false, parked = false;
+	Axes last = {};
+	uint64_t last_us = 0;
+	int left = 0;
+};
+static StopLog g_stop_log;
+
 // One frame of the add-on's own: the frame taken, warped to where the mouse points now (or as it is), and shown.
 // False if there is nothing new to show. (The add-on's own thread.)
 static bool over_draw(Screen &screen, Taken &taken, bool fresh, uint64_t now, float *last, uint64_t &sent_us, int test, uint64_t slot_at)
@@ -8849,13 +8981,14 @@ static bool over_draw(Screen &screen, Taken &taken, bool fresh, uint64_t now, fl
 	if (taken.epoch != g_epoch.load())
 		return false;
 	Own &own = *g_extra_own;
+	bool reaimed = false;
 	if (taken.warp)
 	{
 		EnterCriticalSection(&g_late_lock);
 		copy_aim(own, taken.aim);
 		own.extra = true;
 		memcpy(own.map, taken.both, sizeof(taken.both));
-		aim_again(own, now);
+		reaimed = aim_again(own, now);
 		float both[32];
 		memcpy(both, own.map, sizeof(both));
 		LeaveCriticalSection(&g_late_lock);
@@ -8989,6 +9122,69 @@ static bool over_draw(Screen &screen, Taken &taken, bool fresh, uint64_t now, fl
 	(fresh ? g_over.fresh_shown : g_over.aim_shown)++;
 	g_over.presents++;
 	(warped ? g_over.warped : g_over.plain)++;
+	// (The stop log: see StopLog.)
+	if (work && warped && reaimed)
+	{
+		const uint64_t reported_at = g_last_report_us.load(std::memory_order_relaxed);
+		const double deg = 57.29577951308232;
+		const uint64_t newest = g_arrived_count.load(std::memory_order_acquire);
+		if (g_stop_log.seen && now - g_stop_log.last_us > 1000000)
+			g_stop_log.seen = false;
+		StopLog::Line line;
+		line.fresh = fresh;
+		line.quiet = reported_at != 0 && now > reported_at ? static_cast<double>(now - reported_at) / 1000.0 : 0.0;
+		line.moved = g_stop_log.seen ? between(g_stop_log.last.fwd, own.aim_target.fwd) : 0.0;
+		line.ahead = own.aim_ahead;
+		line.turn[0] = own.aim_turn[0];
+		line.turn[1] = own.aim_turn[1];
+		line.lead[0] = own.lead[0];
+		line.lead[1] = own.lead[1];
+		line.counts[0] = static_cast<double>(g_arrived[newest % ARRIVED].sum_x - own.base[0]);
+		line.counts[1] = static_cast<double>(g_arrived[newest % ARRIVED].sum_y - own.base[1]);
+		line.roll = g_stop_log.seen ? between(g_stop_log.last.right, own.aim_target.right) : 0.0;
+		line.shift[0] = own.aim_shift[0];
+		line.shift[1] = own.aim_shift[1];
+		line.shift[2] = own.aim_shift[2];
+		const auto write = [&](const char *when, const StopLog::Line &l) {
+			say("Frame Warp extra: mouse stop: %s %s: moved %.3f deg from the picture before it (rolled %.3f deg; the eye walked %.4f, %.4f, %.4f); aimed %.3f deg ahead of the game's camera (turn %.3f, %.3f deg; lead %.3f, %.3f deg; counts %+.0f %+.0f since the frame's own; its last report %.1f ms ago)",
+				when, l.fresh ? "a new game frame" : "the same frame aimed again", l.moved * deg, l.roll * deg, l.shift[0], l.shift[1], l.shift[2],
+				l.ahead * deg, l.turn[0] * deg, l.turn[1] * deg, l.lead[0] * deg, l.lead[1] * deg, l.counts[0], l.counts[1], l.quiet);
+		};
+		if (g_stop_log.watching)
+		{
+			if (line.quiet < 15.0)
+			{
+				say("Frame Warp extra: mouse stop: the mouse is moving again (its last report %.1f ms ago, the picture moved %.3f deg); the log ends", line.quiet, line.moved * deg);
+				g_stop_log.watching = false;
+			}
+			else if (g_stop_log.left > 0)
+			{
+				write("after the stop,", line);
+				if (--g_stop_log.left == 0)
+				{
+					g_stop_log.watching = false;
+					g_stop_log.parked = true;
+				}
+			}
+			else
+				g_stop_log.watching = false;
+		}
+		else if (line.quiet < 15.0)
+			g_stop_log.parked = false;
+		else if (fresh && !g_stop_log.parked)
+		{
+			// (The pictures shown since the mouse's last report or a little before, then the one that opened this.)
+			for (int i = std::max(0, g_stop_log.ring_at - 3); i < g_stop_log.ring_at; i++)
+				write("before the stop,", g_stop_log.ring[i % 4]);
+			write("the mouse has stopped; the next 9 pictures shown are written out too;", line);
+			g_stop_log.watching = true;
+			g_stop_log.left = 9;
+		}
+		g_stop_log.ring[g_stop_log.ring_at++ % 4] = line;
+		g_stop_log.last = own.aim_target;
+		g_stop_log.last_us = now;
+		g_stop_log.seen = true;
+	}
 	if (slot_at != 0)
 	{
 		// (How far after the refresh boundary this picture was for it was handed over; a refresh or more after it, the
@@ -9439,8 +9635,10 @@ static bool own_objects()
 	{
 		g_sent_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
 		if (g_sent_event != nullptr)
-			if (const HANDLE thread = CreateThread(nullptr, 0, watch_the_card, nullptr, 0, nullptr))
-				CloseHandle(thread);
+		{
+			g_watch_stop.store(false);
+			g_watch_thread = CreateThread(nullptr, 0, watch_the_card, nullptr, 0, nullptr);
+		}
 	}
 	return true;
 }
@@ -9465,7 +9663,9 @@ static bool remake_own_objects()
 		own.sent = 0;
 	}
 	LeaveCriticalSection(&g_late_lock);
-	return own_objects();
+	if (!own_objects())
+		return false;
+	return pass_heaps();
 }
 
 static void line(uint64_t presents)
@@ -13171,6 +13371,182 @@ static void on_present_inner(reshade::api::command_queue *queue, reshade::api::s
 		SetEvent(g_sent_event);
 }
 
+// (Everything the add-on made on this card's device is let go of, and every once-only flag cleared, so that the next
+// device starts clean. The card watcher is stopped and joined first: it reads the fence and the slots. A device the
+// add-on does not know is left alone.)
+static bool release_device_objects(ID3D12Device *native)
+{
+	if (native == nullptr || (native != g_list_device.Get() && native != g_game_device.Get() && native != g_device))
+	{
+		say("Frame Warp device: a device was destroyed that the add-on does not know (%p); its objects are left alone", static_cast<const void *>(native));
+		return false;
+	}
+	// (a) The card watcher: stop it and wait for it to finish what it is doing before anything it reads is let go of.
+	g_watch_stop.store(true);
+	if (g_sent_event != nullptr)
+		SetEvent(g_sent_event);
+	if (g_watch_thread != nullptr)
+	{
+		WaitForSingleObject(g_watch_thread, 3000);
+		CloseHandle(g_watch_thread);
+		g_watch_thread = nullptr;
+	}
+	// (b) The picture's textures and the warp's own feature.
+	forget_picture();
+	// (c) The list, the slots, the fences and the rings the watcher reads.
+	if (g_list != nullptr)
+		g_list->Close();
+	EnterCriticalSection(&g_late_lock);
+	g_list.Reset();
+	g_list_inside = nullptr;
+	for (Own &own : g_own)
+	{
+		own.views.Reset();
+		own.buffer.Reset();
+		own.map = nullptr;
+		own.allocator.Reset();
+		own.sent = 0;
+	}
+	g_fence.Reset();
+	g_gate.Reset();
+	LeaveCriticalSection(&g_late_lock);
+	if (g_done != nullptr)
+	{
+		CloseHandle(g_done);
+		g_done = nullptr;
+	}
+	if (g_sent_event != nullptr)
+	{
+		CloseHandle(g_sent_event);
+		g_sent_event = nullptr;
+	}
+	g_sent = 0;
+	g_sent_known.store(0);
+	g_gates = 0;
+	memset(g_gate_at_us, 0, sizeof(g_gate_at_us));
+	for (int i = 0; i < 64; i++)
+	{
+		g_sent_at_us[i].store(0);
+		g_sent_simulated_us[i].store(0);
+		g_sent_gate[i].store(0);
+		g_sent_kind[i].store(0);
+		g_sent_slot[i].store(0);
+	}
+	memset(g_completed_us, 0, sizeof(g_completed_us));
+	memset(g_warp_report, 0, sizeof(g_warp_report));
+	g_watch_stop.store(false);
+	// (d) The twelve passes, and the once-only flag that holds them.
+	g_cover_signature.Reset();
+	g_cover_pipeline.Reset();
+	g_mask_signature.Reset();
+	g_mask_pipeline.Reset();
+	g_apart_signature.Reset();
+	g_apart_pipeline.Reset();
+	g_unhud_signature.Reset();
+	g_unhud_pipeline.Reset();
+	g_stretch_signature.Reset();
+	g_stretch_pipeline.Reset();
+	g_gate_signature.Reset();
+	g_gate_pipeline.Reset();
+	g_gate_cover_signature.Reset();
+	g_gate_cover_pipeline.Reset();
+	g_full_scene_signature.Reset();
+	g_full_scene_pipeline.Reset();
+	g_layer_full_scene_signature.Reset();
+	g_layer_full_scene_pipeline.Reset();
+	g_swap_signature.Reset();
+	g_swap_pipeline.Reset();
+	g_pq_scene_signature.Reset();
+	g_pq_scene_pipeline.Reset();
+	g_last_signature.Reset();
+	g_last_pipeline.Reset();
+	g_passes_tried = g_passes = false;
+	// (e) The back bridge.
+	g_back_bridge = BackBridge{};
+	// (f) The edge's smear (its strength setting is not an object).
+	g_smear_signature.Reset();
+	g_smear_pipeline.Reset();
+	g_smeared.Reset();
+	memset(g_smeared_like, 0, sizeof(g_smeared_like));
+	g_smear_tried = false;
+	// (g) The HUD-holding fallback.
+	hold_hud_forget();
+	g_hold_tried = g_hold_ok = false;
+	g_hold_signature.Reset();
+	g_hold_pipeline.Reset();
+	// (h) The plain list and fence, and the extra layer's queue and fence.
+	g_plain_list.Reset();
+	g_plain_inside = nullptr;
+	for (int i = 0; i < 4; i++)
+	{
+		g_plain_allocator[i].Reset();
+		g_plain_views[i].Reset();
+		g_plain_sent_of[i] = 0;
+	}
+	g_plain_fence.Reset();
+	g_plain_sent = g_plains = 0;
+	g_over_queue.Reset();
+	g_over_fence.Reset();
+	g_over_sent.store(0);
+	// (i) The bare-HUD experiment.
+	g_bare_list.Reset();
+	g_bare_inside = nullptr;
+	for (int i = 0; i < 8; i++)
+	{
+		g_bare_allocator[i].Reset();
+		g_bare_views[i].Reset();
+		g_bare_sent_of[i] = 0;
+	}
+	g_bare_sent = g_bare_lists = 0;
+	g_bare_fence.Reset();
+	if (g_bare_done != nullptr)
+	{
+		CloseHandle(g_bare_done);
+		g_bare_done = nullptr;
+	}
+	g_bare_in.Reset();
+	g_bare_out.Reset();
+	memset(g_bare_like, 0, sizeof(g_bare_like));
+	g_bare_failed = false;
+	// (j) The HUD debug experiment.
+	g_hud_list.Reset();
+	for (int i = 0; i < 4; i++)
+	{
+		g_hud_allocator[i].Reset();
+		g_hud_views[i].Reset();
+		g_hud_sent_of[i] = 0;
+	}
+	g_hud_sent = g_hud_dbg_lists = 0;
+	g_hud_fence.Reset();
+	if (g_hud_done != nullptr)
+	{
+		CloseHandle(g_hud_done);
+		g_hud_done = nullptr;
+	}
+	g_hud_in.Reset();
+	g_hud_cand_copy.Reset();
+	g_hud_out.Reset();
+	memset(g_hud_like, 0, sizeof(g_hud_like));
+	g_hud_failed = false;
+	g_hud_signature.Reset();
+	g_hud_pipeline.Reset();
+	{
+		std::lock_guard<std::mutex> hold(g_hudlook_lock);
+		g_hud_pipelines.clear();
+	}
+	// (k) The picture-measured turn.
+	cal_forget_all();
+	// (l) The record of the device itself, when it is this one.
+	if (g_list_device.Get() == native)
+		g_list_device.Reset();
+	if (g_game_device.Get() == native)
+		g_game_device.Reset();
+	if (g_device == native)
+		g_device = nullptr;
+	// (m) One line for the log.
+	say("Frame Warp device: let go of the objects made on this device (own objects, passes, bridge, smear, hold, plain fence, over queue, bare HUD, HUD debug, calibration)");
+	return true;
+}
 // The big counter on the game's own frames: the picture of its pieces as a texture of ReShade's (made once for a
 // device), and a black window of ReShade's in the top left corner with the pieces put in it.
 static reshade::api::device *g_big_device = nullptr;
@@ -13179,6 +13555,10 @@ static reshade::api::resource_view g_big_view = {};
 
 static void on_destroy_device(reshade::api::device *device)
 {
+	// (Everything the add-on made on this device is let go of first, every once-only flag is cleared, and the
+	// record of the device too, so that the next one makes them again.)
+	if (device != nullptr)
+		release_device_objects(reinterpret_cast<ID3D12Device *>(device->get_native()));
 	// (Everything of the add-on's on this device is let go of: the pictures, the warp's own feature and pipeline,
 	// and the record of the device so that the next one makes them again. forget_picture waits for the card to be
 	// done with them first.)

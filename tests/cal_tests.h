@@ -1271,7 +1271,7 @@ static void test_cal_state()
 	measured(0, 150, scoped * 150, 57.0);
 	assert(a.fov == 57.0 && a.settle == FOV_SETTLE - 1);
 	assert(std::fabs(a.per_count - base * 57.0 / 90.0) < 1e-12);
-	assert(a.count == 1 && a.said_count == 1 && a.bad == 0 && a.trust == trust_before);
+	assert(a.count == 1 && a.said_count == 0 && a.bad == 0 && a.trust == trust_before);
 	assert(g_checks[0].open == open_before + 1 && g_checks[0].missed == 0);
 	for (int i = 1; i < FOV_SETTLE; i++)
 	{
@@ -1323,12 +1323,57 @@ static void test_cal_state()
 
 	// 7. Back to 90: a new guess by the ratio of the views (from the followed 57.6, not the measured 57) and a new settling.
 	measured(0, 150, base * 150, 90.0);
-	assert(a.fov == 90.0 && a.settle == FOV_SETTLE - 1 && a.count == 1 && a.said_count == 1);
+	assert(a.fov == 90.0 && a.settle == FOV_SETTLE - 1 && a.count == 1 && a.said_count == 0);
 	assert(a.trust == trust_tiny + 1);
 	assert(std::fabs(a.per_count - scoped * 90.0 / 57.6) < 1e-12);
 
-	// 8. A frame turned with no mouse count is not the mouse's: trust is cut, and the row of misses cleared.
-	assert(a.said_count == 1);
+	// 7b. (P0-1) A view that settles is not cut by turns with no mouse counts: at full trust, a field of view change
+	//     90 -> 57, four zero-count frames with a turn (trust kept, settle still counting), then FOV_SETTLE samples
+	//     at the scope's rate (all open as settling; the window takes the scope's rate). Only once settled does
+	//     a zero-count turn cut; a foretold frame raises trust one; a zero-count turn of 0.01 rad or less cuts nothing.
+	{
+		const Axis keep_a = a;
+		const Checks keep_checks = g_checks[0];
+		const uint64_t keep_samples = g_cal_samples[0];
+		a = Axis{};
+		g_checks[0] = Checks{};
+		for (int i = 0; i < 32; i++)
+			measured(0, i % 2 ? -200.0 : 200.0, base * (i % 2 ? -200.0 : 200.0), 90.0);
+		assert(a.known && a.trust == TRUST_MOST && a.settle == 0 && std::fabs(a.per_count - base) < 1e-12);
+		measured(0, 150, scoped * 150, 57.0);
+		assert(a.fov == 57.0 && a.settle == FOV_SETTLE - 1 && a.trust == TRUST_MOST);
+		for (int i = 0; i < 4; i++)
+			measured(0, 0, -0.5, 57.0);
+		assert(a.trust == TRUST_MOST && a.settle == FOV_SETTLE - 1 && a.bad == 0);
+		const uint64_t open_settle = g_checks[0].open;
+		for (int i = 1; i < FOV_SETTLE; i++)
+		{
+			const double counts = i % 2 ? -150.0 : 150.0;
+			measured(0, counts, scoped * counts, 57.0);
+		}
+		assert(a.settle == 0 && a.trust == TRUST_MOST && a.bad == 0 && a.count == FOV_SETTLE);
+		assert(g_checks[0].open == open_settle + FOV_SETTLE - 1 && g_checks[0].missed == 0);
+		assert(a.known && std::fabs(a.per_count - scoped) < 1e-12 && a.said_count == 0);
+		measured(0, 0, -0.5, 57.0);
+		assert(a.trust == TRUST_MOST - TRUST_CUT && a.bad == 0);
+		measured(0, 150, scoped * 150, 57.0);
+		assert(a.trust == TRUST_MOST - TRUST_CUT + 1 && a.bad == 0);
+		measured(0, 0, 0.005, 57.0);
+		assert(a.trust == TRUST_MOST - TRUST_CUT + 1 && a.bad == 0);
+		a = keep_a;
+		g_checks[0] = keep_checks;
+		g_cal_samples[0] = keep_samples;
+	}
+
+	// 8. A frame turned with no mouse count is not the mouse's: trust is cut, and the row of misses cleared. (The new
+	//    view is first let settle, as P0-1 holds the cut back until then: FOV_SETTLE - 1 more open samples.)
+	assert(a.said_count == 0);
+	for (int i = 1; i < FOV_SETTLE; i++)
+	{
+		const double counts = i % 2 ? -150.0 : 150.0;
+		measured(0, counts, scoped * 90.0 / 57.6 * counts, 90.0);
+	}
+	assert(a.settle == 0 && a.trust == trust_tiny + 1 && a.bad == 0 && a.count == FOV_SETTLE && a.said_count == 0);
 	measured(0, 0, -0.5, 90.0);
 	assert(a.trust == std::max(0, trust_tiny + 1 - TRUST_CUT) && a.bad == 0);
 
@@ -1376,17 +1421,80 @@ static void test_cal_state()
 	measured(0, 10, base * 10.0 + band10 + 0.5 * SWAY, 90.0);
 	assert(a.trust == TRUST_MOST && a.bad == 0 && g_checks[0].open == 1 && g_checks[0].missed == 0 && g_checks[0].short_of == 0);
 	a.said_count = a.said_next = 0;
-	for (int i = 0; i < 20; i++)
-		measured(0, 5, i % 2 ? -0.0015 : 0.0015, 90.0);
-	assert(a.bad == 0 && a.trust == TRUST_MOST && a.count == 15 && std::fabs(a.per_count - base) < 1e-12);
+	// (P0-3: only frames the window can measure feed the fit, so the ring is filled with 8 measurable sway frames of
+	// 6 counts turning both ways round the counts foretold: counts 6, a turn of +-0.0015 rad, inside the sway band
+	// (within + SWAY is 0.0120 rad, the foretold turn 0.0093 rad). Until the ring holds 8 samples the sway-band
+	// guard does not fire; the eighth frame fills it, the fit is 0, and that frame is the first MISSED. A tiny
+	// foretold frame (5 counts, not in the window) then clears the row of misses without feeding the ring.)
+	for (int i = 0; i < 7; i++)
+		measured(0, 6, i % 2 ? -0.0015 : 0.0015, 90.0);
+	assert(a.bad == 0 && a.trust == TRUST_MOST && a.said_count == 7);
+	measured(0, 6, -0.0015, 90.0);
+	assert(a.bad == 1 && a.trust == TRUST_MOST && a.said_count == 8 && g_checks[0].missed == 1);
+	measured(0, 5, base * 5.0, 90.0);
+	assert(a.bad == 0 && a.trust == TRUST_MOST && a.count == 15 && std::fabs(a.per_count - base) < 1e-12 && a.said_count == 8);
 	const int missed_ring = static_cast<int>(g_checks[0].missed);
 	const uint64_t short_ring = g_checks[0].short_of, long_ring = g_checks[0].long_of, open_ring = g_checks[0].open;
 	const double band6 = 1.5 * base + 0.1 * base * 6.0;
+	// (Within the sway band on the short side: the turn is the foretold one less the band and half the sway, so the
+	// frame is still the same way round as the counts foretold and open as to sway; the fit near 0 says it is not
+	// the mouse. With the fit at 0 each of the two is MISSED and the second cuts 6 of trust.)
 	for (int i = 0; i < 2; i++)
-		measured(0, 6, base * 6.0 + band6 + 0.5 * SWAY, 90.0);
+		measured(0, 6, base * 6.0 - band6 - 0.5 * SWAY, 90.0);
 	assert(a.trust == TRUST_MOST - TRUST_CUT && a.bad == 0 && g_checks[0].missed == missed_ring + 2);
 	assert(g_checks[0].short_of == short_ring && g_checks[0].long_of == long_ring && g_checks[0].open == open_ring);
-	puts("PASS calibration state: a view change starts the window again and settles (8 samples open, trust kept), the scope rate is measured again, two misses in a row cut trust, a small count never does, a change under 2% only follows, a turn short or long of what the counts foretold is left open unless the camera is not following the mouse");
+
+	// 12. (P0-3, and P0-2 (b)) The defect B shape: a scope toggle 90 -> 57 -> 90 empties the fit ring; the frames
+	//     of a settling view and tiny frames (counts under 6) no longer feed the fit. After the toggle to 90: one
+	//     settling frame with counts -32 turning the other way (+0.8 deg) and seven more settle samples at the rate
+	//     in use; three tiny opposite frames (counts -2, -3, -2, turns +0.8, +1.2, +0.6 deg; all well outside the
+	//     sway band the other way); then twelve fast same-way frames at 0.38 x base (counts 10..84). said_count
+	//     stays 0 through all the excluded frames; the fast frames are never MISSED, trust stays at its most, the
+	//     fit takes them (said_count 1..12), and none is held against the mouse: the first two are inside the
+	//     sway band and left open as to sway, the next five are short, and from the ninth frame the window votes
+	//     the fast rate (0.38 x base) the old way, so the last three are foretold. Two big opposite-sign frames
+	//     after that are still MISSED; two in a row cut 6.
+	learn();
+	g_checks[0] = Checks{};
+	// (At 57: the guess by the view ratio, settled on samples at that guess; back to 90 the guess is the base again.)
+	measured(0, 150, base * 57.0 / 90.0 * 150, 57.0);
+	for (int i = 1; i < FOV_SETTLE; i++)
+	{
+		const double counts = i % 2 ? -150.0 : 150.0;
+		measured(0, counts, base * 57.0 / 90.0 * counts, 57.0);
+	}
+	assert(a.fov == 57.0 && a.settle == 0 && a.known && std::fabs(a.per_count - base * 57.0 / 90.0) < 1e-12 && a.said_count == 0);
+	// (The settling frame of the record: counts -32, camera +0.8 deg the other way.)
+	measured(0, -32, 0.8 / rad, 90.0);
+	assert(a.fov == 90.0 && a.settle == FOV_SETTLE - 1 && a.trust == TRUST_MOST && a.said_count == 0);
+	for (int i = 1; i < FOV_SETTLE; i++)
+	{
+		const double counts = i % 2 ? -150.0 : 150.0;
+		measured(0, counts, base * counts, 90.0);
+	}
+	assert(a.settle == 0 && a.known && std::fabs(a.per_count - base) < 1e-12 && a.said_count == 0 && a.bad == 0 && a.trust == TRUST_MOST);
+	measured(0, -2, 0.8 / rad, 90.0);
+	measured(0, -3, 1.2 / rad, 90.0);
+	measured(0, -2, 0.6 / rad, 90.0);
+	assert(a.said_count == 0 && a.bad == 0 && a.trust == TRUST_MOST && g_checks[0].missed == 3 && a.count == FOV_SETTLE);
+	const uint64_t missed_b = g_checks[0].missed, short_b = g_checks[0].short_of, long_b = g_checks[0].long_of, open_b = g_checks[0].open;
+	const double fast_counts[12] = {10, 12, 15, 19, 24, 30, 37, 45, 54, 64, 74, 84};
+	for (int i = 0; i < 12; i++)
+	{
+		measured(0, fast_counts[i], 0.38 * base * fast_counts[i], 90.0);
+		assert(a.said_count == i + 1);
+		assert(a.bad == 0 && a.trust == TRUST_MOST && g_checks[0].missed == missed_b && g_checks[0].long_of == long_b);
+		if (i < 8)
+			assert(std::fabs(a.per_count - base) < 1e-12);
+		else
+			assert(std::fabs(a.per_count - 0.38 * base) < 1e-12);
+	}
+	assert(a.said_count == 12 && g_checks[0].short_of == short_b + 7 && g_checks[0].open == open_b + 2 && g_checks[0].missed == missed_b);
+	assert(a.trust == TRUST_MOST && a.bad == 0);
+	for (int i = 0; i < 2; i++)
+		measured(0, 60, -base * 60, 90.0);
+	assert(a.said_count == 14 && a.bad == 0 && a.trust == TRUST_MOST - TRUST_CUT && g_checks[0].missed == missed_b + 2);
+	puts("PASS calibration state: a view change starts the window again and settles (8 samples open, trust kept, no cut from turns with no counts while settling), the scope rate is measured again, two misses in a row cut trust, a small count never does, a change under 2% only follows, a turn short or long of what the counts foretold is left open unless the camera is not following the mouse, settling and tiny frames no longer feed the fit, and a steady fast stretch at 0.38 x base is left open with no trust lost");
 
 	g_axis[0] = was_axis[0];
 	g_axis[1] = was_axis[1];
@@ -1397,6 +1505,136 @@ static void test_cal_state()
 	g_look_hooked = was_look;
 }
 
+
+// --- v1.0: a steady new rate takes over the window ---------------------------------------------
+
+// True when any line the add-on said since `from` holds `part` (the test program keeps every line of say() in
+// test_lines; see test_say in tests/camera.cpp).
+static bool cal_said_since(size_t from, const char *part)
+{
+	for (size_t i = from; i < test_lines.size(); i++)
+		if (test_lines[i].find(part) != std::string::npos)
+			return true;
+	return false;
+}
+
+static void test_cal_rate_change()
+{
+	const bool was_look = g_look_hooked;
+	g_look_hooked = false;
+	const Axis was_axis = g_axis[0];
+	const Checks was_checks = g_checks[0];
+	const uint64_t was_samples = g_cal_samples[0];
+	Axis &a = g_axis[0];
+	const double rad = 57.29577951308232;
+	const double base = 0.0885 / rad;
+	const auto learn = [&]() {
+		a = Axis{};
+		g_checks[0] = Checks{};
+		for (int i = 0; i < 32; i++)
+			measured(0, i % 2 ? -200.0 : 200.0, base * (i % 2 ? -200.0 : 200.0), 90.0);
+	};
+	learn();
+	g_checks[0] = Checks{};
+	assert(a.known && a.trust == TRUST_MOST && std::fabs(a.per_count - base) < 1e-12);
+
+	// (a) The old-rate / new-rate transition after a scope toggle (defect A): at 57 with the guess rate, then to
+	//     90 with the FOV_SETTLE samples of the settling view at 0.4 x base, the short share fast turns take. The
+	//     window votes that slow rate in; trust is kept at its most through the settling (P0-1).
+	measured(0, 150, base * 57.0 / 90.0 * 150.0, 57.0);
+	for (int i = 1; i < FOV_SETTLE; i++)
+	{
+		const double counts = i % 2 ? -150.0 : 150.0;
+		measured(0, counts, base * 57.0 / 90.0 * counts, 57.0);
+	}
+	assert(a.fov == 57.0 && a.settle == 0 && a.known && std::fabs(a.per_count - base * 57.0 / 90.0) < 1e-12);
+	for (int i = 0; i < FOV_SETTLE; i++)
+	{
+		const double counts = i % 2 ? -150.0 : 150.0;
+		measured(0, counts, 0.4 * base * counts, 90.0);
+	}
+	assert(a.fov == 90.0 && a.settle == 0 && a.known && a.trust == TRUST_MOST && a.bad == 0);
+	assert(std::fabs(a.per_count - 0.4 * base) < 1e-12 && a.count == FOV_SETTLE && a.said_count == 0);
+	//     Twelve frames at the true rate, counts -78 to -144. None is MISSED: before the window takes the rate
+	//     they are left open as long, and from the seventh (7 of the newest 8 samples agree on it) the rate is the
+	//     true one and the frames are foretold. The takeover says why and carries the fit, the calibration lines
+	//     carry it too.
+	g_checks[0] = Checks{};
+	const uint64_t long_a = g_checks[0].long_of, short_a = g_checks[0].short_of, open_a = g_checks[0].open;
+	size_t mark = test_lines.size();
+	const double true_counts[12] = {-78, -84, -90, -96, -102, -108, -114, -120, -126, -132, -138, -144};
+	for (int i = 0; i < 12; i++)
+	{
+		measured(0, true_counts[i], base * true_counts[i], 90.0);
+		assert(a.said_count == i + 1);
+		assert(a.trust == TRUST_MOST && a.bad == 0 && g_checks[0].missed == 0);
+		assert(g_checks[0].short_of == short_a && g_checks[0].open == open_a);
+		if (i < 6)
+		{
+			assert(std::fabs(a.per_count - 0.4 * base) < 1e-12);
+			assert(g_checks[0].long_of == long_a + i + 1);
+		}
+		else
+		{
+			assert(std::fabs(a.per_count - base) < 1e-12);
+			assert(g_checks[0].long_of == long_a + 7);
+		}
+	}
+	assert(g_checks[0].told == 12 && g_checks[0].long_of == long_a + 7 && g_checks[0].missed == 0);
+	assert(cal_said_since(mark, "Frame Warp rate: sideways 0.03540 -> 0.08850 deg a count, steady recent samples (7 of 8 agree); not fitted"));
+	assert(cal_said_since(mark, "Frame Warp calibration: sideways") && cal_said_since(mark, ", fit +1.00 +/- 0.00 of 1"));
+
+	// (c) The return: ten frames at the old slow rate (0.4 x base). The window votes the slow rate back the old
+	//     way (9 of 15 agree at the ninth frame), with no trust lost: the frames before are left open as short,
+	//     the one after the vote is foretold.
+	mark = test_lines.size();
+	const uint64_t short_c = g_checks[0].short_of;
+	for (int i = 0; i < 10; i++)
+	{
+		const double counts = i % 2 ? -100.0 : 100.0;
+		measured(0, counts, 0.4 * base * counts, 90.0);
+		if (i < 8)
+			assert(std::fabs(a.per_count - base) < 1e-12);
+		else
+			assert(std::fabs(a.per_count - 0.4 * base) < 1e-12);
+	}
+	assert(a.trust == TRUST_MOST && a.bad == 0 && g_checks[0].missed == 0);
+	assert(g_checks[0].short_of == short_c + 9);
+	assert(cal_said_since(mark, "Frame Warp rate: sideways 0.08850 -> 0.03540 deg a count, window median (9 of 15 agree); fit +"));
+
+	//     An opposite-sign frame inside a steady same-way stretch is still MISSED, and two in a row cut 6 and say so.
+	mark = test_lines.size();
+	measured(0, 60, -base * 60, 90.0);
+	assert(a.trust == TRUST_MOST && a.bad == 1 && g_checks[0].missed == 1 && std::fabs(a.per_count - 0.4 * base) < 1e-12);
+	measured(0, 60, -base * 60, 90.0);
+	assert(a.trust == TRUST_MOST - TRUST_CUT && a.bad == 0 && g_checks[0].missed == 2);
+	assert(cal_said_since(mark, "Frame Warp trust: sideways 24 -> 18, cut by two misses in a row"));
+
+	//     A foretold frame raises trust one and says so.
+	mark = test_lines.size();
+	measured(0, 100, 0.4 * base * 100, 90.0);
+	assert(a.trust == TRUST_MOST - TRUST_CUT + 1 && a.bad == 0 && g_checks[0].missed == 2);
+	assert(cal_said_since(mark, "Frame Warp trust: sideways 18 -> 19, raised by a foretold frame"));
+
+	//     A settled frame turned with no mouse count cuts trust and says so; the same frame while the view
+	//     settles after a field of view change is kept and says why instead (P0-1, P1-1).
+	mark = test_lines.size();
+	measured(0, 0, -0.5, 90.0);
+	assert(a.trust == TRUST_MOST - TRUST_CUT + 1 - TRUST_CUT && a.bad == 0);
+	assert(cal_said_since(mark, "Frame Warp trust: sideways 19 -> 13, cut by no counts"));
+	mark = test_lines.size();
+	measured(0, 150, 0.4 * base * 57.0 / 90.0 * 150.0, 57.0);
+	assert(a.settle == FOV_SETTLE - 1 && a.trust == TRUST_MOST - TRUST_CUT + 1 - TRUST_CUT);
+	measured(0, 0, -0.5, 57.0);
+	assert(a.trust == TRUST_MOST - TRUST_CUT + 1 - TRUST_CUT && a.settle == FOV_SETTLE - 1 && a.bad == 0);
+	assert(cal_said_since(mark, "kept, no counts while settling"));
+	puts("PASS calibration rate change: a steady true rate takes the window over from a slow one at the seventh agreeing sample with no frame missed and no trust lost, the window votes an old slow rate back at the ninth sample, an opposite turn inside a stretch is still missed and two cut 6, and every trust and rate change and the fit say why (steady recent samples, window median, raised by a foretold frame, cut by two misses in a row, cut by no counts, kept, no counts while settling, fit)");
+
+	g_axis[0] = was_axis;
+	g_checks[0] = was_checks;
+	g_cal_samples[0] = was_samples;
+	g_look_hooked = was_look;
+}
 // --- The add-on's picture formats and what the screens say ------------------------------------------------------
 
 static void test_picture_outputs()

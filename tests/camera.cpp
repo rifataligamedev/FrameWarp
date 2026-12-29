@@ -1,6 +1,8 @@
 #include <cassert>
 #include <cstdio>
 #include <filesystem>
+#include <string>
+#include <vector>
 static int test_movement = -1;
 static bool test_get_movement(bool &value)
 {
@@ -15,12 +17,22 @@ static bool test_get_timing(int &value)
 	value = saved_timing;
 	return true;
 }
+// The add-on's say() calls this in the test program: the last line written is kept, and every line, so that the
+// tests can look for what the add-on said (see cal_said_since).
+static std::string test_last_line;
+static std::vector<std::string> test_lines;
+static void test_say(const char *text)
+{
+	test_last_line = text != nullptr ? text : "";
+	test_lines.push_back(test_last_line);
+}
 #include "test_addon.cpp"
 #include "hud.h"
 #include "base_cap_tests.h"
 #include "refresh_slot_tests.h"
 #include "spaced_2x_tests.h"
 #include "cal_tests.h"
+#include "device_lifecycle_tests.h"
 #include "hold.h"
 #include "sl1_next_tests.h"
 #include "sl1_hud_tests.h"
@@ -108,6 +120,7 @@ int main(int argc, char **argv)
 		puts("PASS input delay history: reads, even share between reads, floor clamp, negative totals and ring wrap");
 	}
 	InitializeCriticalSection(&g_lock);
+	InitializeCriticalSection(&g_late_lock);
 	QueryPerformanceFrequency(&g_frequency);
 	QueryPerformanceCounter(&g_started);
 	g_started.QuadPart-=g_frequency.QuadPart;
@@ -300,10 +313,12 @@ int main(int argc, char **argv)
 	puts("PASS late matrix update preserves off-centre anchor");
 	test_cal_parts();
 	test_cal_state();
+	test_cal_rate_change();
 	test_cal_from_picture();
 	test_shader_warp();
 	test_shader_warp_translation();
 	test_bgra_back_buffer();
+	test_device_lifecycle();
 	test_picture_outputs();
 	refresh_slot_tests::run();
 	test_hold_hud();
