@@ -67,8 +67,10 @@ as stored; that path has been tested on WARP only, not yet in a game.
 
 ## Getting this fork
 
-This fork has **no releases of its own yet**. Its builds are numbered from 0.5: the tree tagged `v0.5` is
-the 0.5 build (source only, no add-on binary attached). The download links in
+This fork has **no GitHub Releases of its own yet**. Its builds are numbered from 0.5: the tree tagged
+`v0.5` is the 0.5 build, and the tree tagged `v1.0-beta` is the **1.0 beta** build (source only, no add-on
+binary attached). It is labelled beta, not a final 1.0, because it has not yet passed the gameplay checks in
+[docs/plan-v1.0.md](docs/plan-v1.0.md). The download links in
 [the upstream README](#upstream-readme-cyberpunk-2077-and-nvidia-reflex-2-v060) below point to the upstream
 v0.6.0 downloads (Cyberpunk 2077 / RTX) and do **not** include this fork's software-warp or Streamline 1.x work.
 
