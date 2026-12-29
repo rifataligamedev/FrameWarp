@@ -8399,6 +8399,9 @@ static bool g_over_tried = false;
 // test hands it, with no game window and no game frames, so that its start, stop and making again on a new device
 // can be checked offline. Off in the game.
 static std::atomic<bool> g_over_test{false};
+// Test only: counts the layer's own objects made (1 for the first device, 2 for the second), for names of the
+// test's screen textures and the layer's queue and list that the D3D12 debug layer reports errors with.
+static int g_over_test_gen = 0;
 static std::atomic<bool> g_over_screen_up{false};
 static ComPtr<ID3D12Resource> g_over_test_colour;
 static uint32_t g_over_test_width = 0, g_over_test_height = 0;
@@ -8485,6 +8488,17 @@ static bool over_objects()
 	if (g_extra_inside == nullptr)
 		g_extra_inside = list.Get();
 	g_extra_list = list;
+	if (g_over_test.load(std::memory_order_relaxed))
+	{
+		// (The offline test: names for the debug layer, so that its errors say which object they are about.)
+		const int gen = ++g_over_test_gen;
+		wchar_t name[32];
+		swprintf_s(name, L"layer queue %d", gen);
+		g_over_queue->SetName(name);
+		g_over_fence->SetName(L"layer fence");
+		g_extra_list->SetName(L"layer list");
+		g_extra_own->buffer->SetName(L"layer upload");
+	}
 	say("Frame Warp extra: the add-on has a queue of its own on the card");
 	return true;
 }
@@ -9073,6 +9087,20 @@ static bool screen_make(Screen &screen, const Taken &like, HANDLE done, bool wai
 			screen.label_map = static_cast<uint32_t *>(map);
 		else
 			screen.label.Reset();
+	}
+	if (g_over_test.load(std::memory_order_relaxed))
+	{
+		const int gen = g_over_test_gen;
+		wchar_t name[32];
+		for (UINT i = 0; i < 3; i++)
+		{
+			swprintf_s(name, L"screen buffer %d.%u", gen, i);
+			screen.buffers[i]->SetName(name);
+		}
+		swprintf_s(name, L"screen output %d", gen);
+		screen.output->SetName(name);
+		if (screen.label != nullptr)
+			screen.label->SetName(L"screen label");
 	}
 	screen.width = like.width;
 	screen.height = like.height;

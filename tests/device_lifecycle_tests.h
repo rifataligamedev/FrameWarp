@@ -391,6 +391,7 @@ static void test_device_lifecycle()
 	assert(own_objects());
 	puts("  device lifecycle 5c: own objects made on device 2, making passes");
 	assert(pass_objects());
+	puts("  device lifecycle 5d: passes made on device 2");
 	assert(g_passes_tried && g_passes);
 	assert(g_list != nullptr && lifecycle_on(g_list.Get(), device2.Get()) && g_list_inside != nullptr);
 	for (int i = 0; i < 4; i++)
@@ -412,11 +413,14 @@ static void test_device_lifecycle()
 	assert(g_over_thread != nullptr && !g_over_stop.load());
 	const uint64_t shown2 = g_over.shown.load();
 	assert(lifecycle_wait([&]() { return g_over_screen_up.load() && g_over_test_chain.load() != nullptr && g_over.shown.load() > shown2; }, 10000));
+	puts("  device lifecycle 5e: layer thread showing on device 2");
 	HWND window2 = g_over_window.load();
 	assert(window2 != nullptr && IsWindow(window2));
 	ComPtr<IDXGISwapChain3> chain2 = g_over_test_chain.load();
 	assert(chain2 != nullptr && chain2.Get() != chain1.Get());
+	puts("  device lifecycle 5f: dropping chain 1");
 	chain1.Reset();
+	puts("  device lifecycle 5g: chain 1 dropped");
 	assert(g_extra_list != nullptr && lifecycle_on(g_extra_list.Get(), device2.Get()));
 	assert(g_extra_allocator != nullptr && lifecycle_on(g_extra_allocator.Get(), device2.Get()));
 	assert(g_extra_own != nullptr && lifecycle_on(g_extra_own->buffer.Get(), device2.Get()) && g_extra_own->map != nullptr && g_extra_own->extra);
