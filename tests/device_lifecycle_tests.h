@@ -182,6 +182,7 @@ static void test_device_lifecycle()
 
 	// The state the release routine must leave behind (all objects null, every once-only flag false).
 	const auto check_released = [&]() {
+		assert(!g_release_pending.load() && g_release_device == nullptr);
 		assert(g_list == nullptr && g_list_inside == nullptr && g_list_device == nullptr && g_game_device == nullptr && g_device == nullptr);
 		assert(g_fence == nullptr && g_gate == nullptr && g_done == nullptr && g_sent_event == nullptr && g_watch_thread == nullptr && !g_watch_stop.load());
 		for (int i = 0; i < 4; i++)
@@ -238,9 +239,67 @@ static void test_device_lifecycle()
 				g_sent_simulated_us[i].load() == 0 && g_sent_gate[i].load() == 0 && g_sent_kind[i].load() == 0 && g_sent_slot[i].load() == 0);
 	};
 
-	// 4. Release with device 1 while the layer's thread is showing pictures on it: the thread is stopped and joined
-	//    first, lets go of its window, swap chain and textures as it leaves, and only then is the rest released.
+	// 4. Release with device 1 while the layer's thread is showing pictures on it: the thread is asked to leave and
+	//    joined first. Held at its leaving wait, it has not left in time: nothing is let go of, the release stays
+	//    pending, and no new objects are made for any device until the release has finished.
+	g_over_test_stop_ms.store(200);
+	g_over_test_exit_hold.store(true);
 	size_t mark = test_lines.size();
+	assert(!release_device_objects(device1.Get()));
+	assert(cal_said_since(mark, "Frame Warp device: the add-on's own layer thread has not left; nothing is let go of on this release"));
+	assert(g_release_pending.load() && g_release_device.Get() == device1.Get());
+	assert(g_over_thread != nullptr && g_over_stop.load() && g_over_stop_event != nullptr);
+	assert(g_over_screen_up.load() && g_over_test_chain.load() == chain1.Get() && IsWindow(window1));
+	assert(g_over_queue != nullptr && g_over_fence != nullptr);
+	assert(g_extra_list != nullptr && g_extra_allocator != nullptr && g_extra_own != nullptr && g_extra_inside != nullptr);
+	assert(g_list != nullptr && g_fence != nullptr && g_gate != nullptr && g_watch_thread != nullptr && g_done != nullptr && g_sent_event != nullptr);
+	for (int i = 0; i < 4; i++)
+		assert(g_own[i].views != nullptr && g_own[i].buffer != nullptr && g_own[i].allocator != nullptr && g_own[i].map != nullptr);
+	for (int i = 0; i < 3; i++)
+		assert(g_depth[i] != nullptr);
+	assert(g_depth_like[0] == 64 && g_depth_like[1] == 36 && g_depth_like[2] == static_cast<uint64_t>(DXGI_FORMAT_R32_TYPELESS));
+	assert(g_depth_tag.texture == tagged.Get() && !g_retired.empty());
+	for (const Frame &frame : g_frames)
+		assert(frame.depth == 0);
+	// Making the add-on's objects again while the release is pending changes nothing.
+	assert(!own_objects());
+	assert(g_list_device.Get() == device1.Get() && g_release_pending.load() && g_release_device.Get() == device1.Get());
+	assert(g_over_thread != nullptr && g_over_stop.load() && g_over_screen_up.load() && g_over_test_chain.load() == chain1.Get());
+
+	// The hold is cleared: the thread finishes its drain, lets go of its window, swap chain and textures, and ends.
+	// Its handle stays open (the release that timed out keeps it): the next release reaps the ended thread first.
+	g_over_test_exit_hold.store(false);
+	assert(lifecycle_wait([&]() {
+		return WaitForSingleObject(thread1, 0) == WAIT_OBJECT_0 && g_over_thread != nullptr && g_over_stop.load() &&
+			!g_over_screen_up.load() && g_over_test_chain.load() == nullptr && !IsWindow(window1);
+	}, 10000));
+	// A later release reaps the ended thread, joins the card watcher, and then waits for the card to be done with the
+	// device's work. That wait fails here (forced): still nothing is let go of and the release stays pending.
+	mark = test_lines.size();
+	g_test_wait_fail.store(true);
+	assert(!release_device_objects(device1.Get()));
+	assert(g_over_thread == nullptr && !g_over_stop.load());
+	assert(g_watch_thread == nullptr);
+	assert(cal_said_since(mark, "Frame Warp device: the card has not finished with this device's work; nothing is let go of on this release"));
+	assert(g_release_pending.load() && g_release_device.Get() == device1.Get());
+	assert(g_over_queue != nullptr && g_over_fence != nullptr);
+	assert(g_extra_list != nullptr && g_extra_allocator != nullptr && g_extra_own != nullptr);
+	for (int i = 0; i < 3; i++)
+		assert(g_depth[i] != nullptr);
+	assert(g_depth_like[0] == 64 && g_depth_like[1] == 36 && g_depth_like[2] == static_cast<uint64_t>(DXGI_FORMAT_R32_TYPELESS));
+	assert(g_depth_tag.texture == tagged.Get() && g_depth_tag.state == static_cast<uint32_t>(D3D12_RESOURCE_STATE_DEPTH_WRITE));
+	assert(g_depth_tag.size[0] == 64 && g_depth_tag.size[1] == 36 && !g_retired.empty() && g_retired.back().second != nullptr);
+	for (const Frame &frame : g_frames)
+		assert(frame.depth == 0);
+	assert(g_list != nullptr && g_fence != nullptr && g_gate != nullptr);
+	for (int i = 0; i < 4; i++)
+		assert(g_own[i].views != nullptr && g_own[i].buffer != nullptr && g_own[i].allocator != nullptr && g_own[i].map != nullptr);
+	assert(!own_objects());
+	assert(g_release_pending.load() && g_release_device.Get() == device1.Get());
+
+	// The wait succeeds now: the release finishes, lets go of everything, and leaves the clean state behind.
+	g_test_wait_fail.store(false);
+	mark = test_lines.size();
 	assert(release_device_objects(device1.Get()));
 	assert(cal_said_since(mark, "Frame Warp device: let go of the objects made on this device (own objects, passes, bridge, smear, hold, plain fence, layer thread and its objects, depth copies, bare HUD, HUD debug, calibration)"));
 	// The thread has really ended: the handle the test kept is signalled. Its window is destroyed, and its swap chain
@@ -250,6 +309,8 @@ static void test_device_lifecycle()
 	assert(!IsWindow(window1));
 	assert(g_over_stop_event != nullptr);
 	check_released();
+	// The device 2 release below uses the normal join wait, not the short test one.
+	g_over_test_stop_ms.store(0);
 	// (The test's own copy of the old swap chain is kept until device 2's has been seen to be another object.)
 	assert(chain1.Get() != nullptr);
 	tagged.Reset();
@@ -329,6 +390,9 @@ static void test_device_lifecycle()
 	chain2.Reset();
 	g_over_test_colour.Reset();
 	device2.Reset();
+	g_over_test_stop_ms.store(0);
+	g_over_test_exit_hold.store(false);
+	g_test_wait_fail.store(false);
 	g_over_test.store(false);
-	puts("PASS device lifecycle: own objects and pass heaps are made on WARP, a remake makes the heaps again, a half-made state is released, the layer's thread and its window and swap chain are stopped and released with the device and made again on a second device, the game's depth copies are released with their record, and an unknown device is left alone");
+	puts("PASS device lifecycle: own objects and pass heaps are made on WARP, a remake makes the heaps again, a half-made state is released, the layer's thread and its window and swap chain are stopped and released with the device and made again on a second device, a thread that has not left in time makes the release wait and stay pending without letting anything go of, an ended thread is reaped and a failed card drain still lets nothing go of, the game's depth copies are released with their record, and an unknown device is left alone");
 }

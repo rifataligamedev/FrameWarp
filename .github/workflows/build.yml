@@ -36,9 +36,22 @@ jobs:
         if: failure()
         shell: pwsh
         run: |
-          if (Test-Path build/offline-tests.log) {
-            Get-Content build/offline-tests.log -Tail 10 | ForEach-Object { Write-Host "::error::$_" }
+          $log = 'build/offline-tests.log'
+          if (-not (Test-Path $log)) {
+            Write-Host '::error::build/offline-tests.log was not written'
+            exit 0
           }
+          $lines = @(Get-Content $log)
+          # The lines that say which test started, failed or crashed, as annotations (at most ten are shown).
+          $key = @($lines | Where-Object { $_ -match 'Assertion failed|UNHANDLED EXCEPTION|^FAIL|^RUN |device lifecycle' } | Select-Object -Last 8)
+          foreach ($line in $key) { Write-Host "::error::$line" }
+          if ($key.Count -eq 0 -and $lines.Count -gt 0) { Write-Host "::error::$($lines[-1])" }
+          # The tail goes to the step log and to the run summary, which stays readable when the raw log is not.
+          $lines | Select-Object -Last 40 | ForEach-Object { Write-Host $_ }
+          $tail = ($lines | Select-Object -Last 60) -join "`n"
+          $fence = '```'
+          $summary = "### Offline test failure`n`nLast lines of build/offline-tests.log (key lines are flagged above):`n`n$fence`n$tail`n$fence`n"
+          Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value $summary
 
       - name: Upload the built add-on
         uses: actions/upload-artifact@v4

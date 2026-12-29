@@ -5074,7 +5074,7 @@ static int g_failures = 0;
 static bool g_said_format = false, g_said_first = false;
 // (Once each: a step before the warp that let the present go by without a word.)
 static bool g_said_back = false, g_said_queue = false, g_said_own = false, g_said_output = false, g_said_frozen = false, g_said_colour = false,
-	g_said_reset = false, g_said_wait = false, g_said_close = false, g_said_bridge = false;
+	g_said_reset = false, g_said_wait = false, g_said_close = false, g_said_bridge = false, g_said_plain_wait = false, g_said_forget_wait = false;
 
 // Since the last line in the log.
 struct Stats
@@ -8070,17 +8070,33 @@ static void open_stale_gates(uint64_t now)
 		break;
 	}
 }
+// Test only: makes every fence wait report a failed drain, to check that a release then lets nothing go of.
+static std::atomic<bool> g_test_wait_fail{false};
+
+// Waits until the card has finished the work marked `value` on `fence`, at most `ms`. True when it has (or
+// nothing is pending); false when the wait could not be set up, timed out, or the fence does not show the work done
+// yet. A false answer means resources that work may read must not be reset or let go of.
+static bool fence_wait(ID3D12Fence *fence, uint64_t value, HANDLE done, DWORD ms)
+{
+	if (g_test_wait_fail.load(std::memory_order_relaxed))
+		return false;
+	if (fence == nullptr || fence->GetCompletedValue() >= value)
+		return true;
+	if (done == nullptr)
+		return false;
+	ResetEvent(done);
+	if (FAILED(fence->SetEventOnCompletion(value, done)))
+		return false;
+	const DWORD waited = WaitForSingleObject(done, ms);
+	return (waited == WAIT_OBJECT_0 || waited == WAIT_ABANDONED) && fence->GetCompletedValue() >= value;
+}
+
 // Waits until the card has finished the work marked `value` on g_fence. True when it has (or nothing is pending);
 // false when the wait could not be set up, timed out, or the fence does not show the work done yet. A false answer
 // means the slot may still be read by the card: do not reset its allocator or list, or overwrite its pictures.
 static bool wait_for(uint64_t value)
 {
-	if (g_fence == nullptr || g_fence->GetCompletedValue() >= value)
-		return true;
-	if (g_done == nullptr || FAILED(g_fence->SetEventOnCompletion(value, g_done)))
-		return false;
-	const DWORD waited = WaitForSingleObject(g_done, 2000);
-	return (waited == WAIT_OBJECT_0 || waited == WAIT_ABANDONED) && g_fence->GetCompletedValue() >= value;
+	return fence_wait(g_fence.Get(), value, g_done, 2000);
 }
 
 // --- Frames of the add-on's own, between the game's -----------------------------
@@ -8298,8 +8314,19 @@ static void take_plain(reshade::api::command_queue *queue, reshade::api::swapcha
 	if (g_colour == nullptr && (g_colour = texture(written, desc.Width, desc.Height, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)) == nullptr)
 		return;
 	const int slot = static_cast<int>(g_plains++ % 4);
-	if (g_plain_fence->GetCompletedValue() < g_plain_sent_of[slot] && SUCCEEDED(g_plain_fence->SetEventOnCompletion(g_plain_sent_of[slot], g_done)))
-		WaitForSingleObject(g_done, 2000);
+	// (The card must be done with the slot before its allocator or list is reset. If the wait fails, nothing is
+	// reset or handed over here: the slot is left as it is and waited for again on its next turn.)
+	if (!fence_wait(g_plain_fence.Get(), g_plain_sent_of[slot], g_done, 2000))
+	{
+		if (!g_said_plain_wait)
+		{
+			g_said_plain_wait = true;
+			say("Frame Warp extra: the card did not finish with the plain layer's slot %d within 2 s (sent %llu, completed %llu); the slot is left as it is and waited for again",
+				slot, static_cast<unsigned long long>(g_plain_sent_of[slot]),
+				static_cast<unsigned long long>(g_plain_fence != nullptr ? g_plain_fence->GetCompletedValue() : 0));
+		}
+		return;
+	}
 	if (FAILED(g_plain_allocator[slot]->Reset()) || FAILED(g_plain_list->Reset(g_plain_allocator[slot].Get(), nullptr)))
 		return;
 	ID3D12GraphicsCommandList *list = g_plain_list.Get();
@@ -8354,6 +8381,18 @@ static HANDLE g_over_thread = nullptr, g_over_stop_event = nullptr;
 static std::atomic<bool> g_over_stop{false};
 // (How long a device's release waits for that thread to leave: longer than its longest wait on the card, 2 s.)
 static const DWORD OVER_STOP_MS = 5000;
+// (Set when a device's release could not finish: the layer's thread has not left, the card watcher has not left,
+// or the card has not finished with the device's work. Something of that device is still held then. No new device
+// makes its objects while this is set: the release is tried again first, with the device kept here. A stopped
+// thread that has since ended is reaped by the next try.)
+static std::atomic<bool> g_release_pending{false};
+static ComPtr<ID3D12Device> g_release_device;
+// (Which step last said in the log why the release could not finish: 0 none, 1 the layer's thread, 2 the card
+// watcher, 3 the card's work. One line for each step, reset when a release finishes, so a retry that gets further
+// says what it now waits for.)
+static std::atomic<int> g_release_said_stage{0};
+// (True once the layer's held window and swap chain have been told in the log; reset when its thread starts.)
+static std::atomic<bool> g_over_drain_said{false};
 // (Tried once for each device: over_objects is not tried again after a failure until the device is released.)
 static bool g_over_tried = false;
 // Tests and only tests turn this on (tests/device_lifecycle_tests.h): the layer's thread then shows a picture the
@@ -8365,6 +8404,10 @@ static ComPtr<ID3D12Resource> g_over_test_colour;
 static uint32_t g_over_test_width = 0, g_over_test_height = 0;
 static DXGI_FORMAT g_over_test_format = DXGI_FORMAT_UNKNOWN;
 static std::atomic<IDXGISwapChain3 *> g_over_test_chain{nullptr};
+// Test only: keeps the layer's thread in its leaving wait until cleared, and shortens the release's join wait, so
+// that a timed-out shutdown and its retry can be checked without a five-second pause.
+static std::atomic<bool> g_over_test_exit_hold{false};
+static std::atomic<DWORD> g_over_test_stop_ms{0};
 
 // (Lets go of the layer's own queue, fence, list, allocator and upload buffer, and the state that says they were
 // made. The thread that uses them must have left first, and the card must be done with its last picture.)
@@ -8395,7 +8438,8 @@ static bool over_objects()
 	if (g_extra_list != nullptr)
 		return true;
 	ID3D12Device *device = g_list_device.Get();
-	if (g_over_tried || device == nullptr || g_device == nullptr)
+	// (Nothing new while the layer is being asked to leave, or while an old device's release is unfinished.)
+	if (g_release_pending.load(std::memory_order_relaxed) || g_over_stop.load(std::memory_order_relaxed) || g_over_tried || device == nullptr || g_device == nullptr)
 		return false;
 	g_over_tried = true;
 	g_extra_own = new Own;
@@ -8853,6 +8897,14 @@ static void label_write(Screen &screen, int base, int shown)
 		}
 }
 
+// (True when the card has finished every picture handed over on the layer's own queue, at most `ms`. False when
+// the wait could not be set up, timed out, or the fence does not show the work done yet: the layer's window, swap
+// chain and textures must then be kept.)
+static bool over_queue_drained(HANDLE done, DWORD ms)
+{
+	return fence_wait(g_over_fence.Get(), g_over_sent.load(), done, ms);
+}
+
 // (Lets go of a layer's swap chain, its buffers, its output and label textures, its waitable handle and its
 // window. Used when the chain is made anew and when the layer's thread leaves: the caller waits for the card to be
 // done with the pictures handed over on the chain first.)
@@ -8913,10 +8965,14 @@ static bool screen_make(Screen &screen, const Taken &like, HANDLE done, bool wai
 		screen.failed = true;
 		return false;
 	}
-	// (Nothing of the one before still with the card.)
-	const uint64_t sent = g_over_sent.load();
-	if (g_over_fence->GetCompletedValue() < sent && SUCCEEDED(g_over_fence->SetEventOnCompletion(sent, done)))
-		WaitForSingleObject(done, 2000);
+	// (Nothing of the one before still with the card. If the wait fails, the old chain, its buffers and its window
+	// stay as they are: screen_make returns false and the next turn of the layer's thread waits again.)
+	if (!over_queue_drained(done, 2000))
+	{
+		if (!g_over_drain_said.exchange(true))
+			say("Frame Warp extra: the card has not finished with the layer's pictures; its window and swap chain are kept and the wait is tried again");
+		return false;
+	}
 	screen_release(screen);
 	screen.failed = true;
 	{
@@ -9640,13 +9696,20 @@ static DWORD WINAPI over_thread(void *)
 		sleep_until(timer, slot_next);
 	}
 	// (Leaving: the window, the swap chain and the textures were made for the device that is going away, so they go
-	// first. The card is first waited for to have done with the last picture handed over on the queue.)
+	// first. The card is first waited for to have done with the last picture handed over on the queue. If that
+	// wait fails, nothing of the screen is let go of and the wait is tried again: the thread does not leave while
+	// its swap chain may still be read, so the release that waits for it times out and lets nothing else go of.)
 	hide();
-	if (g_over_fence != nullptr && done != nullptr)
+	while (g_over_test_exit_hold.load(std::memory_order_relaxed) || !over_queue_drained(done, 2000))
 	{
-		const uint64_t sent = g_over_sent.load();
-		if (g_over_fence->GetCompletedValue() < sent && SUCCEEDED(g_over_fence->SetEventOnCompletion(sent, done)))
-			WaitForSingleObject(done, 2000);
+		if (g_over_test_exit_hold.load(std::memory_order_relaxed))
+		{
+			Sleep(10);
+			continue;
+		}
+		if (!g_over_drain_said.exchange(true))
+			say("Frame Warp extra: the card has not finished with the layer's last picture; the layer's window and swap chain are kept until it does");
+		Sleep(10);
 	}
 	screen_release(screen);
 	if (timer != nullptr)
@@ -9657,14 +9720,22 @@ static DWORD WINAPI over_thread(void *)
 }
 
 // (Starts the layer's thread for the device now in use. Does nothing while it is running; its handle is kept for
-// over_thread_stop.)
+// over_thread_stop. Does not start one while a stop is pending (the thread is leaving, or has left and has not been
+// reaped yet) or while an old device's release is unfinished: over_thread_stop reaps the old thread first.)
 static bool over_thread_start()
 {
+	if (g_release_pending.load(std::memory_order_acquire))
+		return false;
 	if (g_over_thread != nullptr)
+	{
+		if (g_over_stop.load(std::memory_order_relaxed) || WaitForSingleObject(g_over_thread, 0) == WAIT_OBJECT_0)
+			return false;
 		return true;
+	}
 	if (g_over_stop_event == nullptr && (g_over_stop_event = CreateEventW(nullptr, TRUE, FALSE, nullptr)) == nullptr)
 		return false;
 	g_over_stop.store(false);
+	g_over_drain_said.store(false);
 	ResetEvent(g_over_stop_event);
 	const HANDLE thread = CreateThread(nullptr, 0, over_thread, nullptr, 0, nullptr);
 	if (thread == nullptr)
@@ -9674,9 +9745,9 @@ static bool over_thread_start()
 }
 
 // (Asks the layer's thread to leave and waits for it to have left, at most `wait_ms`. True when it has: its handle
-// is closed and cleared, and no stop is pending any more. False when it has not left in time: the thread and its
-// handle stay, the stop stays pending, the caller must not let go of anything the thread uses yet, and a later call
-// waits again.)
+// is closed and cleared, and no stop is pending any more. A stop asked for before whose thread has since ended is
+// reaped here (the wait returns at once). False when it has not left in time: the thread and its handle stay, the
+// stop stays pending, the caller must not let go of anything the thread uses yet, and a later call waits again.)
 static bool over_thread_stop(DWORD wait_ms)
 {
 	if (g_over_thread == nullptr)
@@ -9695,24 +9766,37 @@ static bool over_thread_stop(DWORD wait_ms)
 // (Defined with the HUD-holding pass, further down.)
 static void hold_hud_forget();
 
-// Nothing of ours names the swap chain's buffers or the picture's textures any more.
-static void forget_picture()
+// Nothing of ours names the swap chain's buffers or the picture's textures any more. True when the card had finished
+// every list that may name them (the layer's own queue, the plain layer's queue and the add-on's/game's own) and
+// everything was let go of. False when one of the waits failed: nothing is let go of then, and the call is tried
+// again by whoever needs the picture gone (a remake, a new picture's size, a device's release).
+static bool forget_picture()
 {
 	// (None of the add-on's own frames under way, and none more of this picture: NVIDIA's runtime is let go of below.)
 	std::lock_guard<std::mutex> hold(g_ngx_lock);
 	g_epoch++;
+	// (The game's work waiting at the gate is let on first, so that it can finish and the waits below can pass.)
+	open_gate(g_gates);
+	const bool layer_done = fence_wait(g_over_fence.Get(), g_over_sent.load(), g_done, 2000);
+	const bool plain_done = fence_wait(g_plain_fence.Get(), g_plain_sent, g_done, 2000);
+	const bool main_done = wait_for(g_sent);
+	if (!layer_done || !plain_done || !main_done)
+	{
+		if (!g_said_forget_wait)
+		{
+			g_said_forget_wait = true;
+			say("Frame Warp: the card has not finished with the picture (layer %llu of %llu, plain %llu of %llu, main %llu of %llu); nothing is let go of and the wait is tried again",
+				static_cast<unsigned long long>(g_over_fence != nullptr ? g_over_fence->GetCompletedValue() : 0), static_cast<unsigned long long>(g_over_sent.load()),
+				static_cast<unsigned long long>(g_plain_fence != nullptr ? g_plain_fence->GetCompletedValue() : 0), static_cast<unsigned long long>(g_plain_sent),
+				static_cast<unsigned long long>(g_fence != nullptr ? g_fence->GetCompletedValue() : 0), static_cast<unsigned long long>(g_sent));
+		}
+		return false;
+	}
+	g_said_forget_wait = false;
 	{
 		std::lock_guard<std::mutex> also(g_taken_lock);
 		g_queue_of_taken.clear();
 	}
-	if (g_over_fence != nullptr && g_over_fence->GetCompletedValue() < g_over_sent.load() && g_done != nullptr &&
-		SUCCEEDED(g_over_fence->SetEventOnCompletion(g_over_sent.load(), g_done)))
-		WaitForSingleObject(g_done, 2000);
-	if (g_plain_fence != nullptr && g_plain_fence->GetCompletedValue() < g_plain_sent && g_done != nullptr &&
-		SUCCEEDED(g_plain_fence->SetEventOnCompletion(g_plain_sent, g_done)))
-		WaitForSingleObject(g_done, 2000);
-	open_gate(g_gates);
-	wait_for(g_sent);
 	g_warp.releaseFeature();
 	g_colour.Reset();
 	g_output.Reset();
@@ -9743,6 +9827,7 @@ static void forget_picture()
 	memset(g_cover_gate_like, 0, sizeof(g_cover_gate_like));
 	memset(g_full_like, 0, sizeof(g_full_like));
 	memset(g_picture_like, 0, sizeof(g_picture_like));
+	return true;
 }
 
 // ReShade tells of each list made through its device: ours is the one made
@@ -9759,8 +9844,41 @@ static void on_init_command_list(reshade::api::command_list *list)
 		g_bare_inside = reinterpret_cast<ID3D12CommandList *>(list->get_native());
 }
 
+static bool release_device_objects(ID3D12Device *native);
+
+// (Marks this device's release as unfinished: its objects are still held, and no new device may make any until the
+// release has finished. The device is kept alive here for the next try.)
+static void release_mark_pending(ID3D12Device *native)
+{
+	if (native == nullptr)
+		return;
+	if (g_release_device.Get() == nullptr)
+		g_release_device = native;
+	g_release_pending.store(true, std::memory_order_release);
+}
+
+// (Tries again to finish a release that did not finish. True when nothing is pending any more. A thread that has
+// left since the last try is reaped here; one that is still running is not waited for, so a retry from a present
+// does not hold the frame up.)
+static bool finish_release_pending()
+{
+	if (!g_release_pending.load(std::memory_order_acquire))
+		return true;
+	ID3D12Device *const device = g_release_device.Get();
+	if (device == nullptr)
+	{
+		g_release_pending.store(false, std::memory_order_release);
+		return true;
+	}
+	return release_device_objects(device);
+}
+
 static bool own_objects()
 {
+	// (An unfinished release of an earlier device comes first: no object of a new device may be made while the old
+	// device's objects are still held.)
+	if (!finish_release_pending())
+		return false;
 	EnterCriticalSection(&g_lock);
 	g_list_device = g_game_device;
 	LeaveCriticalSection(&g_lock);
@@ -9835,7 +9953,8 @@ static bool own_objects()
 // thread and its event stay, so that what was handed over before is still counted and timed as it was.)
 static bool remake_own_objects()
 {
-	forget_picture();
+	if (!finish_release_pending() || !forget_picture())
+		return false;
 	if (g_list != nullptr)
 		g_list->Close();
 	EnterCriticalSection(&g_late_lock);
@@ -10486,6 +10605,13 @@ static void warp_at_present(reshade::api::command_queue *queue, reshade::api::sw
 		g_stats.off++;
 		return;
 	}
+	// (An old device's release did not finish: try again to let it go of. Until it has, no object of this device is
+	// made or used, so nothing of the old device is handed on to the new one.)
+	if (g_release_pending.load(std::memory_order_acquire) && !finish_release_pending())
+	{
+		g_stats.no_own++;
+		return;
+	}
 	// (The experiment with frame generation: 1, nothing is warped.)
 	const int fg = g_dlssg_asked.load() != 0 ? g_fg_test.load(std::memory_order_relaxed) : 0;
 	if (fg == 1)
@@ -11073,7 +11199,10 @@ static void warp_at_present(reshade::api::command_queue *queue, reshade::api::sw
 	const uint64_t like[3] = {desc.Width, desc.Height, static_cast<uint64_t>(desc.Format)};
 	if (memcmp(like, g_picture_like, sizeof(like)) != 0 || g_output == nullptr)
 	{
-		forget_picture();
+		// (The card must have finished with the old picture first: forget_picture says so, and lets nothing go of
+		// when a wait fails. Then this frame is shown as it is and the next one tries again.)
+		if (!forget_picture())
+			return;
 		g_output = texture(written, desc.Width, desc.Height, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
 		if (g_output == nullptr)
 		{
@@ -13565,17 +13694,32 @@ static void on_present_inner(reshade::api::command_queue *queue, reshade::api::s
 // know is left alone.)
 static bool release_device_objects(ID3D12Device *native)
 {
-	if (native == nullptr || (native != g_list_device.Get() && native != g_game_device.Get() && native != g_device))
+	// (An earlier device's release is unfinished: this other device is left alone until that one is done.)
+	if (g_release_pending.load(std::memory_order_acquire) && native != g_release_device.Get())
+	{
+		say("Frame Warp device: an earlier device is still waiting to be let go of; %p is left alone for now", static_cast<const void *>(native));
+		return false;
+	}
+	if (native == nullptr || (native != g_list_device.Get() && native != g_game_device.Get() && native != g_device && native != g_release_device.Get()))
 	{
 		say("Frame Warp device: a device was destroyed that the add-on does not know (%p); its objects are left alone", static_cast<const void *>(native));
 		return false;
 	}
+	const bool retry = g_release_pending.load(std::memory_order_relaxed);
 	// (0) The layer's thread: ask it to leave and wait for it to have left. It uses the layer's queue, list, upload
-	// buffer and its own swap chain, all of which are let go of below.
-	if (!over_thread_stop(OVER_STOP_MS))
+	// buffer and its own swap chain, all of which are let go of below. On a retry the wait is zero: a thread still
+	// running has had its wait already, and one that has since ended is reaped at once.
+	DWORD stop_ms = OVER_STOP_MS;
+	if (g_over_test.load(std::memory_order_relaxed))
 	{
-		say("Frame Warp device: the add-on's own layer thread has not left within %u ms; nothing is let go of on this release (it is tried again on the next)",
-			static_cast<unsigned>(OVER_STOP_MS));
+		if (const DWORD test_ms = g_over_test_stop_ms.load(std::memory_order_relaxed); test_ms != 0)
+			stop_ms = test_ms;
+	}
+	if (!over_thread_stop(retry ? 0 : stop_ms))
+	{
+		if (g_release_said_stage.exchange(1, std::memory_order_relaxed) != 1)
+			say("Frame Warp device: the add-on's own layer thread has not left; nothing is let go of on this release (it is tried again later)");
+		release_mark_pending(native);
 		return false;
 	}
 	// (a) The card watcher: stop it and wait for it to finish what it is doing before anything it reads is let go of.
@@ -13584,13 +13728,25 @@ static bool release_device_objects(ID3D12Device *native)
 		SetEvent(g_sent_event);
 	if (g_watch_thread != nullptr)
 	{
-		WaitForSingleObject(g_watch_thread, 3000);
+		if (WaitForSingleObject(g_watch_thread, 3000) != WAIT_OBJECT_0)
+		{
+			if (g_release_said_stage.exchange(2, std::memory_order_relaxed) != 2)
+				say("Frame Warp device: the card watcher has not left within 3 s; nothing is let go of on this release (it is tried again later)");
+			release_mark_pending(native);
+			return false;
+		}
 		CloseHandle(g_watch_thread);
 		g_watch_thread = nullptr;
 	}
 	// (b) The picture's textures and the warp's own feature. It waits for the card to be done with every list handed
 	// over before, the layer's last picture among them.
-	forget_picture();
+	if (!forget_picture())
+	{
+		if (g_release_said_stage.exchange(3, std::memory_order_relaxed) != 3)
+			say("Frame Warp device: the card has not finished with this device's work; nothing is let go of on this release (it is tried again later)");
+		release_mark_pending(native);
+		return false;
+	}
 	// (b2) The game's depth copies, the textures retired from them, and the layer's own queue, fence, list, allocator
 	// and upload buffer. forget_picture has waited for the card to be done with the lists that may name them; the
 	// layer's thread has already left (0). The depth copies are kept by size and format (see copy_depth), so their
@@ -13756,6 +13912,9 @@ static bool release_device_objects(ID3D12Device *native)
 		g_device = nullptr;
 	// (m) One line for the log.
 	say("Frame Warp device: let go of the objects made on this device (own objects, passes, bridge, smear, hold, plain fence, layer thread and its objects, depth copies, bare HUD, HUD debug, calibration)");
+	g_release_said_stage.store(0, std::memory_order_relaxed);
+	g_release_pending.store(false, std::memory_order_release);
+	g_release_device.Reset();
 	return true;
 }
 // The big counter on the game's own frames: the picture of its pieces as a texture of ReShade's (made once for a
@@ -13766,17 +13925,20 @@ static reshade::api::resource_view g_big_view = {};
 
 static void on_destroy_device(reshade::api::device *device)
 {
+	// (An earlier device's release may still be unfinished: try that one first.)
+	if (!finish_release_pending())
+		return;
 	// (Everything the add-on made on this device is let go of first, every once-only flag is cleared, and the
-	// record of the device too, so that the next one makes them again.)
-	if (device != nullptr)
-		release_device_objects(reinterpret_cast<ID3D12Device *>(device->get_native()));
-	// (The layer's thread has not left yet: it still uses what is on this device, so nothing more is let go of now.)
-	if (g_over_thread != nullptr && g_over_stop.load())
+	// record of the device too, so that the next one makes them again. If the release did not finish (the layer's
+	// thread has not left, the card watcher has not left, or the card has not finished the work), nothing more is
+	// let go of here: a new device waits until the release has finished.)
+	if (device != nullptr && !release_device_objects(reinterpret_cast<ID3D12Device *>(device->get_native())))
 		return;
 	// (Everything of the add-on's on this device is let go of: the pictures, the warp's own feature and pipeline,
 	// and the record of the device so that the next one makes them again. forget_picture waits for the card to be
-	// done with them first.)
-	forget_picture();
+	// done with them first, and lets nothing go of when that wait fails.)
+	if (!forget_picture())
+		return;
 	{
 		std::lock_guard<std::mutex> hold(g_ngx_lock);
 		g_warp.releaseDevice();
@@ -14221,7 +14383,7 @@ static void on_destroy_swapchain(reshade::api::swapchain *swapchain, bool)
 	if (g_over_window.load() != nullptr && static_cast<HWND>(swapchain->get_hwnd()) == g_over_window.load())
 		return;
 	if (g_fence != nullptr)
-		forget_picture();
+		(void)forget_picture();
 }
 
 // --- The add-on ---------------------------------------------------------------

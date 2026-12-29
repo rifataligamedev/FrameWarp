@@ -37,6 +37,18 @@ static void test_say(const char *text)
 #include "sl1_next_tests.h"
 #include "sl1_hud_tests.h"
 using namespace views;
+// A crash in the test program must say which exception it was and where, and the lines before it must already be
+// in the log: CI runs this with its output sent to a file.
+static LONG WINAPI test_crash(EXCEPTION_POINTERS *info)
+{
+	const DWORD code = info != nullptr && info->ExceptionRecord != nullptr ? info->ExceptionRecord->ExceptionCode : 0;
+	const void *const where = info != nullptr && info->ExceptionRecord != nullptr ? info->ExceptionRecord->ExceptionAddress : nullptr;
+	fprintf(stderr, "UNHANDLED EXCEPTION 0x%08lX at %p\n", static_cast<unsigned long>(code), where);
+	fflush(stderr);
+	fflush(stdout);
+	return EXCEPTION_EXECUTE_HANDLER;
+}
+
 static uintptr_t passthrough(uint8_t *,uint8_t *out){return uintptr_t(out);}
 static void *copy_camera(void *frame,void *cam)
 {
@@ -50,6 +62,9 @@ static void xyz(uint8_t *p, float x,float y,float z)
 }
 int main(int argc, char **argv)
 {
+	setvbuf(stdout, nullptr, _IONBF, 0);
+	setvbuf(stderr, nullptr, _IONBF, 0);
+	SetUnhandledExceptionFilter(test_crash);
 	// Switch the D3D12 debug layer on before any device is created. It has to come first: calling EnableDebugLayer
 	// once a device exists removes that device, and the later D3D12CreateDevice on the same (WARP) adapter then
 	// fails because D3D12 devices are singletons per adapter. Runners without Graphics Tools do not have the
@@ -318,6 +333,7 @@ int main(int argc, char **argv)
 	test_shader_warp();
 	test_shader_warp_translation();
 	test_bgra_back_buffer();
+	puts("RUN device lifecycle");
 	test_device_lifecycle();
 	test_picture_outputs();
 	refresh_slot_tests::run();
