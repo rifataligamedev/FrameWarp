@@ -19,6 +19,31 @@ static bool lifecycle_on(ID3D12DeviceChild *object, ID3D12Device *device)
 	return SUCCEEDED(object->GetDevice(IID_PPV_ARGS(&from))) && from.Get() == device;
 }
 
+// The D3D12 debug layer sends what it finds to the debugger, not to this program's output. On a runner with the
+// layer (CI) these lines put its errors and corruptions next to the program's own lines, so that a break the layer
+// raises for a corruption says which object and call it is about.
+static void CALLBACK lifecycle_debug_message(D3D12_MESSAGE_CATEGORY category, D3D12_MESSAGE_SEVERITY severity, D3D12_MESSAGE_ID id,
+	LPCSTR description, void *)
+{
+	if (severity > D3D12_MESSAGE_SEVERITY_ERROR)
+		return;
+	fprintf(stderr, "D3D12 debug %d/%d #%d: %s\n", static_cast<int>(category), static_cast<int>(severity), static_cast<int>(id),
+		description != nullptr ? description : "");
+	fflush(stderr);
+}
+
+// Asks the layer (when it is there) to send this device's errors and corruptions to the callback above. Without the
+// layer the query fails and nothing changes.
+static void lifecycle_capture_debug(ID3D12Device *device)
+{
+	ComPtr<ID3D12InfoQueue1> queue;
+	if (device == nullptr || FAILED(device->QueryInterface(IID_PPV_ARGS(&queue))))
+		return;
+	DWORD cookie = 0;
+	if (FAILED(queue->RegisterMessageCallback(lifecycle_debug_message, D3D12_MESSAGE_CALLBACK_FLAG_NONE, nullptr, &cookie)))
+		fprintf(stderr, "D3D12 debug: the message callback could not be registered\n");
+}
+
 // Waits until `done` is true or `ms` have passed; true when it became true.
 template <typename F>
 static bool lifecycle_wait(F done, DWORD ms)
@@ -58,6 +83,7 @@ static void test_device_lifecycle()
 
 	// 1. Device 1: the add-on's own list, slots, fences, watcher and twelve passes.
 	ComPtr<ID3D12Device> device1 = lifecycle_make_device(adapter.Get());
+	lifecycle_capture_debug(device1.Get());
 	g_device = device1.Get();
 	g_list_device = device1.Get();
 	g_game_device = device1.Get();
@@ -91,6 +117,8 @@ static void test_device_lifecycle()
 		assert(*passes.pipeline[i] != nullptr && lifecycle_on(passes.pipeline[i]->Get(), device1.Get()));
 	}
 
+	puts("  device lifecycle 1: own objects, passes and watcher made on device 1");
+
 	// 1b. The layer's thread, started with the card's list: it makes its own queue, fence, list, allocator and
 	//     upload buffer on device 1, a window and a swap chain of its own, and presents a picture there.
 	assert(g_over_thread != nullptr && g_over_stop_event != nullptr && !g_over_stop.load());
@@ -111,6 +139,8 @@ static void test_device_lifecycle()
 	HANDLE thread1 = nullptr;
 	assert(DuplicateHandle(GetCurrentProcess(), g_over_thread, GetCurrentProcess(), &thread1, 0, FALSE, DUPLICATE_SAME_ACCESS));
 
+	puts("  device lifecycle 1b: layer thread showing on device 1");
+
 	// 2. A remake of the card's list makes the descriptor heaps again and leaves the passes alone.
 	assert(remake_own_objects());
 	assert(g_passes_tried && g_passes && g_list != nullptr && g_list_inside != nullptr);
@@ -124,6 +154,8 @@ static void test_device_lifecycle()
 	}
 	for (int i = 0; i < 12; i++)
 		assert(*passes.signature[i] != nullptr && *passes.pipeline[i] != nullptr);
+
+	puts("  device lifecycle 2: card list remade");
 
 	// 3. A half-made state, as after a failure partway through start-up: one real bridge signature, one real smear
 	//    signature, and only two of the twelve passes, with the passes flag down though the once-only flag is up.
@@ -157,6 +189,8 @@ static void test_device_lifecycle()
 	g_passes = false;
 	assert(g_passes_tried && !g_passes && *passes.signature[0] != nullptr && *passes.signature[1] != nullptr && *passes.signature[2] == nullptr);
 
+	puts("  device lifecycle 3: half-made state in place");
+
 	// 3b. The game's depth copies as they stand after the game's frames were copied on device 1: three textures of
 	//     the ring, their size-and-format record, one texture retired from the ring, the game's tagged depth resource
 	//     remembered, and a frame pointing into the ring. A new device must not find any of this.
@@ -179,6 +213,8 @@ static void test_device_lifecycle()
 	g_depth_tag.size[1] = 36;
 	for (Frame &frame : g_frames)
 		frame.depth = 0;
+
+	puts("  device lifecycle 3b: depth copies in place");
 
 	// The state the release routine must leave behind (all objects null, every once-only flag false).
 	const auto check_released = [&]() {
@@ -266,6 +302,8 @@ static void test_device_lifecycle()
 	assert(g_list_device.Get() == device1.Get() && g_release_pending.load() && g_release_device.Get() == device1.Get());
 	assert(g_over_thread != nullptr && g_over_stop.load() && g_over_screen_up.load() && g_over_test_chain.load() == chain1.Get());
 
+	puts("  device lifecycle 4a: first release timed out with the thread held and stayed pending");
+
 	// The hold is cleared: the thread finishes its drain, lets go of its window, swap chain and textures, and ends.
 	// Its handle stays open (the release that timed out keeps it): the next release reaps the ended thread first.
 	g_over_test_exit_hold.store(false);
@@ -273,6 +311,8 @@ static void test_device_lifecycle()
 		return WaitForSingleObject(thread1, 0) == WAIT_OBJECT_0 && g_over_thread != nullptr && g_over_stop.load() &&
 			!g_over_screen_up.load() && g_over_test_chain.load() == nullptr && !IsWindow(window1);
 	}, 10000));
+	puts("  device lifecycle 4b: the thread ended and let go of its window and swap chain");
+
 	// A later release reaps the ended thread, joins the card watcher, and then waits for the card to be done with the
 	// device's work. That wait fails here (forced): still nothing is let go of and the release stays pending.
 	mark = test_lines.size();
@@ -297,6 +337,8 @@ static void test_device_lifecycle()
 	assert(!own_objects());
 	assert(g_release_pending.load() && g_release_device.Get() == device1.Get());
 
+	puts("  device lifecycle 4c: the retry reaped the thread and joined the watcher, the drain failed and stayed pending");
+
 	// The wait succeeds now: the release finishes, lets go of everything, and leaves the clean state behind.
 	g_test_wait_fail.store(false);
 	mark = test_lines.size();
@@ -309,6 +351,8 @@ static void test_device_lifecycle()
 	assert(!IsWindow(window1));
 	assert(g_over_stop_event != nullptr);
 	check_released();
+	puts("  device lifecycle 4d: the release finished and the state is clean");
+
 	// The device 2 release below uses the normal join wait, not the short test one.
 	g_over_test_stop_ms.store(0);
 	// (The test's own copy of the old swap chain is kept until device 2's has been seen to be another object.)
@@ -321,6 +365,7 @@ static void test_device_lifecycle()
 	//    new queue, fence, list, allocator, upload buffer, window and swap chain, none of them device 1's.
 	ComPtr<ID3D12Device> device2 = lifecycle_make_device(adapter.Get());
 	assert(device2 != nullptr);
+	lifecycle_capture_debug(device2.Get());
 	g_device = device2.Get();
 	g_list_device = device2.Get();
 	g_game_device = device2.Get();
@@ -364,6 +409,8 @@ static void test_device_lifecycle()
 	HANDLE thread2 = nullptr;
 	assert(DuplicateHandle(GetCurrentProcess(), g_over_thread, GetCurrentProcess(), &thread2, 0, FALSE, DUPLICATE_SAME_ACCESS));
 
+	puts("  device lifecycle 5: device 2 made and the layer thread showing on it");
+
 	// 6. A device the add-on does not know is named in the log and left alone.
 	ID3D12Device *const list_before = g_list_device.Get(), *const game_before = g_game_device.Get(), *const device_before = g_device;
 	ID3D12GraphicsCommandList *const object_before = g_list.Get();
@@ -378,6 +425,8 @@ static void test_device_lifecycle()
 		assert(g_own[i].views != nullptr);
 	assert(g_over_thread != nullptr && g_over_queue != nullptr && g_over_test_chain.load() == chain2.Get());
 
+	puts("  device lifecycle 6: unknown device refused and left alone");
+
 	// Release with device 2, and the same clean state again: the layer's thread ends and its resources of device 2
 	// are let go of too.
 	mark = test_lines.size();
@@ -387,6 +436,7 @@ static void test_device_lifecycle()
 	CloseHandle(thread2);
 	assert(!IsWindow(window2));
 	check_released();
+	puts("  device lifecycle 7: device 2 released and the state is clean");
 	chain2.Reset();
 	g_over_test_colour.Reset();
 	device2.Reset();
