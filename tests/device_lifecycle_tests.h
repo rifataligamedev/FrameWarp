@@ -308,12 +308,6 @@ static void test_device_lifecycle()
 	assert(g_over_thread != nullptr && g_over_stop.load() && g_over_screen_up.load() && g_over_test_chain.load() == chain1.Get());
 
 	puts("  device lifecycle 4a: first release timed out with the thread held and stayed pending");
-	fprintf(stderr, "  device lifecycle 4a objects: device1 %p, colour %p, tagged %p, depths %p %p %p, retired %p, over queue %p, over fence %p, extra list %p, extra allocator %p, extra buffer %p, chain1 %p\n",
-		static_cast<void *>(device1.Get()), static_cast<void *>(g_over_test_colour.Get()), static_cast<void *>(tagged.Get()),
-		static_cast<void *>(g_depth[0].Get()), static_cast<void *>(g_depth[1].Get()), static_cast<void *>(g_depth[2].Get()),
-		static_cast<void *>(g_retired.back().second.Get()), static_cast<void *>(g_over_queue.Get()), static_cast<void *>(g_over_fence.Get()),
-		static_cast<void *>(g_extra_list.Get()), static_cast<void *>(g_extra_allocator.Get()),
-		static_cast<void *>(g_extra_own != nullptr ? g_extra_own->buffer.Get() : nullptr), static_cast<void *>(chain1.Get()));
 
 	// The hold is cleared: the thread finishes its drain, lets go of its window, swap chain and textures, and ends.
 	// Its handle stays open (the release that timed out keeps it): the next release reaps the ended thread first.
