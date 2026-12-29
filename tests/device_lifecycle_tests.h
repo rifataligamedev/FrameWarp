@@ -93,6 +93,7 @@ static void test_device_lifecycle()
 	assert(g_over_test_colour == nullptr);
 	g_over_test_colour = texture(DXGI_FORMAT_R8G8B8A8_UNORM, 64, 36, D3D12_RESOURCE_FLAG_NONE);
 	assert(g_over_test_colour != nullptr && lifecycle_on(g_over_test_colour.Get(), device1.Get()));
+	g_over_test_colour->SetName(L"lifecycle test colour");
 	g_over_test_width = 64;
 	g_over_test_height = 36;
 	g_over_test_format = DXGI_FORMAT_R8G8B8A8_UNORM;
@@ -196,10 +197,12 @@ static void test_device_lifecycle()
 	//     remembered, and a frame pointing into the ring. A new device must not find any of this.
 	ComPtr<ID3D12Resource> tagged = texture(DXGI_FORMAT_R32_TYPELESS, 64, 36, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);
 	assert(tagged != nullptr && lifecycle_on(tagged.Get(), device1.Get()));
+	tagged->SetName(L"lifecycle tagged depth");
 	for (ComPtr<ID3D12Resource> &depth : g_depth)
 	{
 		depth = texture(DXGI_FORMAT_R32_TYPELESS, 64, 36, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);
 		assert(depth != nullptr && lifecycle_on(depth.Get(), device1.Get()));
+		depth->SetName(L"lifecycle depth ring");
 	}
 	g_depth_like[0] = 64;
 	g_depth_like[1] = 36;
@@ -207,6 +210,7 @@ static void test_device_lifecycle()
 	g_retired.clear();
 	g_retired.emplace_back(g_presents.load() + 600, texture(DXGI_FORMAT_R32_TYPELESS, 64, 36, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL));
 	assert(g_retired.back().second != nullptr && lifecycle_on(g_retired.back().second.Get(), device1.Get()));
+	g_retired.back().second->SetName(L"lifecycle retired depth");
 	g_depth_tag.texture = tagged.Get();
 	g_depth_tag.state = static_cast<uint32_t>(D3D12_RESOURCE_STATE_DEPTH_WRITE);
 	g_depth_tag.size[0] = 64;
@@ -303,6 +307,12 @@ static void test_device_lifecycle()
 	assert(g_over_thread != nullptr && g_over_stop.load() && g_over_screen_up.load() && g_over_test_chain.load() == chain1.Get());
 
 	puts("  device lifecycle 4a: first release timed out with the thread held and stayed pending");
+	fprintf(stderr, "  device lifecycle 4a objects: device1 %p, colour %p, tagged %p, depths %p %p %p, retired %p, over queue %p, over fence %p, extra list %p, extra allocator %p, extra buffer %p, chain1 %p\n",
+		static_cast<void *>(device1.Get()), static_cast<void *>(g_over_test_colour.Get()), static_cast<void *>(tagged.Get()),
+		static_cast<void *>(g_depth[0].Get()), static_cast<void *>(g_depth[1].Get()), static_cast<void *>(g_depth[2].Get()),
+		static_cast<void *>(g_retired.back().second.Get()), static_cast<void *>(g_over_queue.Get()), static_cast<void *>(g_over_fence.Get()),
+		static_cast<void *>(g_extra_list.Get()), static_cast<void *>(g_extra_allocator.Get()),
+		static_cast<void *>(g_extra_own != nullptr ? g_extra_own->buffer.Get() : nullptr), static_cast<void *>(chain1.Get()));
 
 	// The hold is cleared: the thread finishes its drain, lets go of its window, swap chain and textures, and ends.
 	// Its handle stays open (the release that timed out keeps it): the next release reaps the ended thread first.
@@ -357,21 +367,29 @@ static void test_device_lifecycle()
 	g_over_test_stop_ms.store(0);
 	// (The test's own copy of the old swap chain is kept until device 2's has been seen to be another object.)
 	assert(chain1.Get() != nullptr);
+	puts("  device lifecycle 4e: dropping the tagged depth");
 	tagged.Reset();
+	puts("  device lifecycle 4f: dropping the test colour");
 	g_over_test_colour.Reset();
+	puts("  device lifecycle 4g: dropping device 1");
 	device1.Reset();
+	puts("  device lifecycle 4h: device 1 dropped");
 
 	// 5. Device 2 on the same adapter: everything made now is device 2's, and the layer's thread runs again, with a
 	//    new queue, fence, list, allocator, upload buffer, window and swap chain, none of them device 1's.
 	ComPtr<ID3D12Device> device2 = lifecycle_make_device(adapter.Get());
 	assert(device2 != nullptr);
 	lifecycle_capture_debug(device2.Get());
+	puts("  device lifecycle 5a: device 2 made");
 	g_device = device2.Get();
 	g_list_device = device2.Get();
 	g_game_device = device2.Get();
 	g_over_test_colour = texture(DXGI_FORMAT_R8G8B8A8_UNORM, 64, 36, D3D12_RESOURCE_FLAG_NONE);
 	assert(g_over_test_colour != nullptr && lifecycle_on(g_over_test_colour.Get(), device2.Get()));
+	g_over_test_colour->SetName(L"lifecycle test colour");
+	puts("  device lifecycle 5b: test colour made on device 2, making own objects");
 	assert(own_objects());
+	puts("  device lifecycle 5c: own objects made on device 2, making passes");
 	assert(pass_objects());
 	assert(g_passes_tried && g_passes);
 	assert(g_list != nullptr && lifecycle_on(g_list.Get(), device2.Get()) && g_list_inside != nullptr);
