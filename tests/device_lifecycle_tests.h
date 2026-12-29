@@ -246,6 +246,7 @@ static void test_device_lifecycle()
 		assert(g_over_thread == nullptr && !g_over_stop.load());
 		assert(g_over_queue == nullptr && g_over_fence == nullptr && g_over_sent.load() == 0 && !g_over_tried);
 		assert(g_extra_list == nullptr && g_extra_inside == nullptr && g_extra_allocator == nullptr && g_extra_own == nullptr);
+		assert(!g_list_open && !g_extra_open);
 		assert(!g_over_screen_up.load() && g_over_test_chain.load() == nullptr && g_over_window.load() == nullptr);
 		// The game's depth copies, their record, the tagged resource and the retired textures are gone, and no frame
 		// points into the ring.

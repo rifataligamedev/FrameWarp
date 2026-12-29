@@ -5059,6 +5059,9 @@ static ComPtr<ID3D12Fence> g_gate;
 static uint64_t g_gates = 0, g_gate_at_us[64] = {};
 static std::atomic<uint64_t> g_late_count{0}, g_late_sum_us{0}, g_gates_forced{0};
 static ComPtr<ID3D12GraphicsCommandList> g_list;
+// (True between a successful Reset and a successful Close: a list already closed is not closed again, which the
+// debug layer reports as an error.)
+static bool g_list_open = false;
 // The list above as the card's queue takes it: what ReShade's wrapper holds.
 static ID3D12CommandList *g_list_inside = nullptr;
 static thread_local bool t_making_list = false;
@@ -8368,6 +8371,8 @@ static void take_plain(reshade::api::command_queue *queue, reshade::api::swapcha
 
 // The add-on's own thread, queue, window and swap chain.
 static ComPtr<ID3D12GraphicsCommandList> g_extra_list;
+// (True between a successful Reset and a successful Close, as for g_list.)
+static bool g_extra_open = false;
 static ID3D12CommandList *g_extra_inside = nullptr;
 static thread_local bool t_making_extra = false;
 static ComPtr<ID3D12CommandAllocator> g_extra_allocator;
@@ -8416,8 +8421,9 @@ static std::atomic<DWORD> g_over_test_stop_ms{0};
 // made. The thread that uses them must have left first, and the card must be done with its last picture.)
 static void over_forget_objects()
 {
-	if (g_extra_list != nullptr)
+	if (g_extra_list != nullptr && g_extra_open)
 		g_extra_list->Close();
+	g_extra_open = false;
 	g_extra_inside = nullptr;
 	g_extra_list.Reset();
 	g_extra_allocator.Reset();
@@ -8484,7 +8490,9 @@ static bool over_objects()
 		g_over_tried = true;
 		return false;
 	}
-	list->Close();
+	g_extra_open = true;
+	if (SUCCEEDED(list->Close()))
+		g_extra_open = false;
 	if (g_extra_inside == nullptr)
 		g_extra_inside = list.Get();
 	g_extra_list = list;
@@ -8911,12 +8919,22 @@ static void label_write(Screen &screen, int base, int shown)
 		}
 }
 
-// (True when the card has finished every picture handed over on the layer's own queue, at most `ms`. False when
-// the wait could not be set up, timed out, or the fence does not show the work done yet: the layer's window, swap
-// chain and textures must then be kept.)
+// (True when the card has finished every picture handed over on the layer's own queue, the last present among them,
+// at most `ms`. False when the wait could not be set up, timed out, or the fence does not show the work done yet:
+// the layer's window, swap chain and textures must then be kept. A fresh signal is put on the queue after everything
+// handed over so far: the system puts each picture's Present on the queue after the layer's own signal, so the sent
+// value alone does not cover the last Present, and letting go of the swap chain or its buffers while that work is
+// still in flight is a D3D12 corruption (the debug layer breaks on it). The fresh value becomes the sent one, so the
+// next picture counts on from it.)
 static bool over_queue_drained(HANDLE done, DWORD ms)
 {
-	return fence_wait(g_over_fence.Get(), g_over_sent.load(), done, ms);
+	if (g_over_queue == nullptr || g_over_fence == nullptr)
+		return false;
+	const uint64_t sent = g_over_sent.load() + 1;
+	if (FAILED(g_over_queue->Signal(g_over_fence.Get(), sent)))
+		return false;
+	g_over_sent.store(sent);
+	return fence_wait(g_over_fence.Get(), sent, done, ms);
 }
 
 // (Lets go of a layer's swap chain, its buffers, its output and label textures, its waitable handle and its
@@ -9203,6 +9221,7 @@ static bool over_draw(Screen &screen, Taken &taken, bool fresh, uint64_t now, fl
 			screen.remake = true;
 		return false;
 	}
+	g_extra_open = true;
 	ID3D12GraphicsCommandList *list = g_extra_list.Get();
 	ID3D12Resource *const back = screen.buffers[screen.chain->GetCurrentBackBufferIndex() % 3].Get();
 	label_write(screen, static_cast<int>(g_fps_base.load() + 0.5f), static_cast<int>(g_fps_shown.load() + 0.5f));
@@ -9263,6 +9282,7 @@ static bool over_draw(Screen &screen, Taken &taken, bool fresh, uint64_t now, fl
 			screen.remake = true;
 		return false;
 	}
+	g_extra_open = false;
 	ID3D12CommandList *lists[] = {g_extra_inside};
 	sent_us = now_us();
 	g_over_queue->ExecuteCommandLists(1, lists);
@@ -9956,6 +9976,7 @@ static bool own_objects()
 		g_list.Reset();
 		return false;
 	}
+	g_list_open = false;
 	// (No word from ReShade: the list is not wrapped.)
 	if (g_list_inside == nullptr)
 		g_list_inside = g_list.Get();
@@ -9983,8 +10004,9 @@ static bool remake_own_objects()
 {
 	if (!finish_release_pending() || !forget_picture())
 		return false;
-	if (g_list != nullptr)
+	if (g_list != nullptr && g_list_open)
 		g_list->Close();
+	g_list_open = false;
 	EnterCriticalSection(&g_late_lock);
 	g_list.Reset();
 	g_list_inside = nullptr;
@@ -11290,7 +11312,11 @@ static void warp_at_present(reshade::api::command_queue *queue, reshade::api::sw
 	const HRESULT allocator_reset = own.allocator->Reset();
 	HRESULT list_reset = S_OK;
 	if (SUCCEEDED(allocator_reset))
+	{
 		list_reset = g_list->Reset(own.allocator.Get(), nullptr);
+		if (SUCCEEDED(list_reset))
+			g_list_open = true;
+	}
 	if (FAILED(allocator_reset) || FAILED(list_reset))
 	{
 		g_stats.no_reset++;
@@ -11958,6 +11984,7 @@ static void warp_at_present(reshade::api::command_queue *queue, reshade::api::sw
 		}
 		return;
 	}
+	g_list_open = false;
 	ID3D12CommandList *lists[] = {g_list_inside};
 	g_behind_sum += g_sent - std::min(g_sent, g_fence->GetCompletedValue());
 	// The card tells when it gets to the warp, and waits there for the gate.
@@ -13791,9 +13818,11 @@ static bool release_device_objects(ID3D12Device *native)
 		LeaveCriticalSection(&g_lock);
 	}
 	over_forget_objects();
-	// (c) The list, the slots, the fences and the rings the watcher reads.
-	if (g_list != nullptr)
+	// (c) The list, the slots, the fences and the rings the watcher reads. (The list is closed at rest; it is closed
+	// here only if a failed Close left it open.)
+	if (g_list != nullptr && g_list_open)
 		g_list->Close();
+	g_list_open = false;
 	EnterCriticalSection(&g_late_lock);
 	g_list.Reset();
 	g_list_inside = nullptr;
