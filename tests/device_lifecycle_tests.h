@@ -1,6 +1,7 @@
 #pragma once
 // Offline check of the per-device lifecycle on WARP: own objects, the pass heaps, a remake, a half-made state, the
-// release routine, a second device on the same adapter, and a device the add-on does not know.
+// layer's own thread and its window and swap chain, the game's depth copies, the release routine, a second device
+// on the same adapter, and a device the add-on does not know.
 
 static ComPtr<ID3D12Device> lifecycle_make_device(IDXGIAdapter *adapter)
 {
@@ -16,6 +17,20 @@ static bool lifecycle_on(ID3D12DeviceChild *object, ID3D12Device *device)
 		return false;
 	ComPtr<ID3D12Device> from;
 	return SUCCEEDED(object->GetDevice(IID_PPV_ARGS(&from))) && from.Get() == device;
+}
+
+// Waits until `done` is true or `ms` have passed; true when it became true.
+template <typename F>
+static bool lifecycle_wait(F done, DWORD ms)
+{
+	const uint64_t until = GetTickCount64() + ms;
+	while (!done())
+	{
+		if (GetTickCount64() >= until)
+			return false;
+		Sleep(5);
+	}
+	return true;
 }
 
 struct LifecyclePasses
@@ -46,6 +61,15 @@ static void test_device_lifecycle()
 	g_device = device1.Get();
 	g_list_device = device1.Get();
 	g_game_device = device1.Get();
+	// The layer's thread runs in the test mode from here on: it shows the test's own 64x36 picture in place of a
+	// game's frames, so it needs no game window. (The picture's texture is made on the device of the day.)
+	g_over_test.store(true);
+	assert(g_over_test_colour == nullptr);
+	g_over_test_colour = texture(DXGI_FORMAT_R8G8B8A8_UNORM, 64, 36, D3D12_RESOURCE_FLAG_NONE);
+	assert(g_over_test_colour != nullptr && lifecycle_on(g_over_test_colour.Get(), device1.Get()));
+	g_over_test_width = 64;
+	g_over_test_height = 36;
+	g_over_test_format = DXGI_FORMAT_R8G8B8A8_UNORM;
 	assert(own_objects());
 	assert(pass_objects());
 	assert(g_passes_tried && g_passes);
@@ -66,6 +90,26 @@ static void test_device_lifecycle()
 		assert(*passes.signature[i] != nullptr && lifecycle_on(passes.signature[i]->Get(), device1.Get()));
 		assert(*passes.pipeline[i] != nullptr && lifecycle_on(passes.pipeline[i]->Get(), device1.Get()));
 	}
+
+	// 1b. The layer's thread, started with the card's list: it makes its own queue, fence, list, allocator and
+	//     upload buffer on device 1, a window and a swap chain of its own, and presents a picture there.
+	assert(g_over_thread != nullptr && g_over_stop_event != nullptr && !g_over_stop.load());
+	const uint64_t shown1 = g_over.shown.load();
+	assert(lifecycle_wait([&]() { return g_over_screen_up.load() && g_over_test_chain.load() != nullptr && g_over.shown.load() > shown1; }, 10000));
+	HWND window1 = g_over_window.load();
+	assert(window1 != nullptr && IsWindow(window1));
+	ComPtr<IDXGISwapChain3> chain1 = g_over_test_chain.load();
+	assert(chain1 != nullptr);
+	assert(g_extra_list != nullptr && lifecycle_on(g_extra_list.Get(), device1.Get()));
+	assert(g_extra_allocator != nullptr && lifecycle_on(g_extra_allocator.Get(), device1.Get()));
+	assert(g_extra_own != nullptr && lifecycle_on(g_extra_own->buffer.Get(), device1.Get()) && g_extra_own->map != nullptr && g_extra_own->extra);
+	assert(g_extra_inside != nullptr);
+	assert(g_over_queue != nullptr && lifecycle_on(g_over_queue.Get(), device1.Get()));
+	assert(g_over_fence != nullptr && lifecycle_on(g_over_fence.Get(), device1.Get()));
+	assert(g_over_tried);
+	// A handle of the test's own on the layer's thread, to see that it has really ended after the release.
+	HANDLE thread1 = nullptr;
+	assert(DuplicateHandle(GetCurrentProcess(), g_over_thread, GetCurrentProcess(), &thread1, 0, FALSE, DUPLICATE_SAME_ACCESS));
 
 	// 2. A remake of the card's list makes the descriptor heaps again and leaves the passes alone.
 	assert(remake_own_objects());
@@ -113,6 +157,29 @@ static void test_device_lifecycle()
 	g_passes = false;
 	assert(g_passes_tried && !g_passes && *passes.signature[0] != nullptr && *passes.signature[1] != nullptr && *passes.signature[2] == nullptr);
 
+	// 3b. The game's depth copies as they stand after the game's frames were copied on device 1: three textures of
+	//     the ring, their size-and-format record, one texture retired from the ring, the game's tagged depth resource
+	//     remembered, and a frame pointing into the ring. A new device must not find any of this.
+	ComPtr<ID3D12Resource> tagged = texture(DXGI_FORMAT_R32_TYPELESS, 64, 36, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);
+	assert(tagged != nullptr && lifecycle_on(tagged.Get(), device1.Get()));
+	for (ComPtr<ID3D12Resource> &depth : g_depth)
+	{
+		depth = texture(DXGI_FORMAT_R32_TYPELESS, 64, 36, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);
+		assert(depth != nullptr && lifecycle_on(depth.Get(), device1.Get()));
+	}
+	g_depth_like[0] = 64;
+	g_depth_like[1] = 36;
+	g_depth_like[2] = static_cast<uint64_t>(DXGI_FORMAT_R32_TYPELESS);
+	g_retired.clear();
+	g_retired.emplace_back(g_presents.load() + 600, texture(DXGI_FORMAT_R32_TYPELESS, 64, 36, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL));
+	assert(g_retired.back().second != nullptr && lifecycle_on(g_retired.back().second.Get(), device1.Get()));
+	g_depth_tag.texture = tagged.Get();
+	g_depth_tag.state = static_cast<uint32_t>(D3D12_RESOURCE_STATE_DEPTH_WRITE);
+	g_depth_tag.size[0] = 64;
+	g_depth_tag.size[1] = 36;
+	for (Frame &frame : g_frames)
+		frame.depth = 0;
+
 	// The state the release routine must leave behind (all objects null, every once-only flag false).
 	const auto check_released = [&]() {
 		assert(g_list == nullptr && g_list_inside == nullptr && g_list_device == nullptr && g_game_device == nullptr && g_device == nullptr);
@@ -134,7 +201,19 @@ static void test_device_lifecycle()
 		assert(g_plain_list == nullptr && g_plain_inside == nullptr && g_plain_fence == nullptr && g_plain_sent == 0 && g_plains == 0);
 		for (int i = 0; i < 4; i++)
 			assert(g_plain_allocator[i] == nullptr && g_plain_views[i] == nullptr && g_plain_sent_of[i] == 0);
-		assert(g_over_queue == nullptr && g_over_fence == nullptr && g_over_sent.load() == 0);
+		// The layer's thread has left, and its own queue, fence, list, allocator and upload buffer are gone.
+		assert(g_over_thread == nullptr && !g_over_stop.load());
+		assert(g_over_queue == nullptr && g_over_fence == nullptr && g_over_sent.load() == 0 && !g_over_tried);
+		assert(g_extra_list == nullptr && g_extra_inside == nullptr && g_extra_allocator == nullptr && g_extra_own == nullptr);
+		assert(!g_over_screen_up.load() && g_over_test_chain.load() == nullptr && g_over_window.load() == nullptr);
+		// The game's depth copies, their record, the tagged resource and the retired textures are gone, and no frame
+		// points into the ring.
+		for (int i = 0; i < 3; i++)
+			assert(g_depth[i] == nullptr && g_depth_like[i] == 0);
+		assert(g_depth_tag.texture == nullptr && g_depth_tag.state == 0 && g_depth_tag.size[0] == 0 && g_depth_tag.size[1] == 0);
+		assert(g_retired.empty());
+		for (const Frame &frame : g_frames)
+			assert(frame.depth == -1);
 		assert(g_bare_list == nullptr && g_bare_inside == nullptr && g_bare_fence == nullptr && g_bare_done == nullptr);
 		assert(g_bare_in == nullptr && g_bare_out == nullptr && g_bare_sent == 0 && g_bare_lists == 0 && !g_bare_failed);
 		for (int i = 0; i < 8; i++)
@@ -159,21 +238,33 @@ static void test_device_lifecycle()
 				g_sent_simulated_us[i].load() == 0 && g_sent_gate[i].load() == 0 && g_sent_kind[i].load() == 0 && g_sent_slot[i].load() == 0);
 	};
 
-	// 4. Release with device 1, and check that nothing made on it is left.
+	// 4. Release with device 1 while the layer's thread is showing pictures on it: the thread is stopped and joined
+	//    first, lets go of its window, swap chain and textures as it leaves, and only then is the rest released.
 	size_t mark = test_lines.size();
 	assert(release_device_objects(device1.Get()));
-	assert(cal_said_since(mark, "Frame Warp device: let go of the objects made on this device (own objects, passes, bridge, smear, hold, plain fence, over queue, bare HUD, HUD debug, calibration)"));
+	assert(cal_said_since(mark, "Frame Warp device: let go of the objects made on this device (own objects, passes, bridge, smear, hold, plain fence, layer thread and its objects, depth copies, bare HUD, HUD debug, calibration)"));
+	// The thread has really ended: the handle the test kept is signalled. Its window is destroyed, and its swap chain
+	// let go of (the test's copy was the only reference left beside the thread's own).
+	assert(WaitForSingleObject(thread1, 0) == WAIT_OBJECT_0);
+	CloseHandle(thread1);
+	assert(!IsWindow(window1));
+	assert(g_over_stop_event != nullptr);
 	check_released();
+	// (The test's own copy of the old swap chain is kept until device 2's has been seen to be another object.)
+	assert(chain1.Get() != nullptr);
+	tagged.Reset();
+	g_over_test_colour.Reset();
 	device1.Reset();
 
-	// 5. Device 2 on the same adapter (only possible once device 1 is fully released): everything made now is
-	//    device 2's. (The events g_done, g_sent_event, g_bare_done and g_hud_done are Win32 handles, not device
-	//    children: they are checked non-null here and null after the second release.)
+	// 5. Device 2 on the same adapter: everything made now is device 2's, and the layer's thread runs again, with a
+	//    new queue, fence, list, allocator, upload buffer, window and swap chain, none of them device 1's.
 	ComPtr<ID3D12Device> device2 = lifecycle_make_device(adapter.Get());
 	assert(device2 != nullptr);
 	g_device = device2.Get();
 	g_list_device = device2.Get();
 	g_game_device = device2.Get();
+	g_over_test_colour = texture(DXGI_FORMAT_R8G8B8A8_UNORM, 64, 36, D3D12_RESOURCE_FLAG_NONE);
+	assert(g_over_test_colour != nullptr && lifecycle_on(g_over_test_colour.Get(), device2.Get()));
 	assert(own_objects());
 	assert(pass_objects());
 	assert(g_passes_tried && g_passes);
@@ -194,6 +285,23 @@ static void test_device_lifecycle()
 		assert(*passes.pipeline[i] != nullptr && lifecycle_on(passes.pipeline[i]->Get(), device2.Get()));
 	}
 	assert(g_list_device.Get() == device2.Get() && g_game_device.Get() == device2.Get() && g_device == device2.Get());
+	assert(g_over_thread != nullptr && !g_over_stop.load());
+	const uint64_t shown2 = g_over.shown.load();
+	assert(lifecycle_wait([&]() { return g_over_screen_up.load() && g_over_test_chain.load() != nullptr && g_over.shown.load() > shown2; }, 10000));
+	HWND window2 = g_over_window.load();
+	assert(window2 != nullptr && IsWindow(window2));
+	ComPtr<IDXGISwapChain3> chain2 = g_over_test_chain.load();
+	assert(chain2 != nullptr && chain2.Get() != chain1.Get());
+	chain1.Reset();
+	assert(g_extra_list != nullptr && lifecycle_on(g_extra_list.Get(), device2.Get()));
+	assert(g_extra_allocator != nullptr && lifecycle_on(g_extra_allocator.Get(), device2.Get()));
+	assert(g_extra_own != nullptr && lifecycle_on(g_extra_own->buffer.Get(), device2.Get()) && g_extra_own->map != nullptr && g_extra_own->extra);
+	assert(g_extra_inside != nullptr);
+	assert(g_over_queue != nullptr && lifecycle_on(g_over_queue.Get(), device2.Get()));
+	assert(g_over_fence != nullptr && lifecycle_on(g_over_fence.Get(), device2.Get()));
+	assert(g_over_tried);
+	HANDLE thread2 = nullptr;
+	assert(DuplicateHandle(GetCurrentProcess(), g_over_thread, GetCurrentProcess(), &thread2, 0, FALSE, DUPLICATE_SAME_ACCESS));
 
 	// 6. A device the add-on does not know is named in the log and left alone.
 	ID3D12Device *const list_before = g_list_device.Get(), *const game_before = g_game_device.Get(), *const device_before = g_device;
@@ -207,12 +315,20 @@ static void test_device_lifecycle()
 	assert(g_fence != nullptr && g_gate != nullptr && *passes.signature[0] != nullptr && *passes.signature[11] != nullptr);
 	for (int i = 0; i < 4; i++)
 		assert(g_own[i].views != nullptr);
+	assert(g_over_thread != nullptr && g_over_queue != nullptr && g_over_test_chain.load() == chain2.Get());
 
-	// Release with device 2, and the same clean state again.
+	// Release with device 2, and the same clean state again: the layer's thread ends and its resources of device 2
+	// are let go of too.
 	mark = test_lines.size();
 	assert(release_device_objects(device2.Get()));
 	assert(cal_said_since(mark, "Frame Warp device: let go of the objects made on this device"));
+	assert(WaitForSingleObject(thread2, 0) == WAIT_OBJECT_0);
+	CloseHandle(thread2);
+	assert(!IsWindow(window2));
 	check_released();
+	chain2.Reset();
+	g_over_test_colour.Reset();
 	device2.Reset();
-	puts("PASS device lifecycle: own objects and pass heaps are made on WARP, a remake makes the heaps again, a half-made state is released, a second device on the same adapter owns everything new, and an unknown device is left alone");
+	g_over_test.store(false);
+	puts("PASS device lifecycle: own objects and pass heaps are made on WARP, a remake makes the heaps again, a half-made state is released, the layer's thread and its window and swap chain are stopped and released with the device and made again on a second device, the game's depth copies are released with their record, and an unknown device is left alone");
 }

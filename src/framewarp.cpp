@@ -8348,16 +8348,56 @@ static Own *g_extra_own = nullptr;
 static ComPtr<ID3D12CommandQueue> g_over_queue;
 static ComPtr<ID3D12Fence> g_over_fence;
 static std::atomic<uint64_t> g_over_sent{0};
+// The thread that shows the layer's pictures, and the event that asks it to leave. The handle is kept so that a
+// device's release can stop the thread and wait for it to have left before anything it uses is let go of.
+static HANDLE g_over_thread = nullptr, g_over_stop_event = nullptr;
+static std::atomic<bool> g_over_stop{false};
+// (How long a device's release waits for that thread to leave: longer than its longest wait on the card, 2 s.)
+static const DWORD OVER_STOP_MS = 5000;
+// (Tried once for each device: over_objects is not tried again after a failure until the device is released.)
+static bool g_over_tried = false;
+// Tests and only tests turn this on (tests/device_lifecycle_tests.h): the layer's thread then shows a picture the
+// test hands it, with no game window and no game frames, so that its start, stop and making again on a new device
+// can be checked offline. Off in the game.
+static std::atomic<bool> g_over_test{false};
+static std::atomic<bool> g_over_screen_up{false};
+static ComPtr<ID3D12Resource> g_over_test_colour;
+static uint32_t g_over_test_width = 0, g_over_test_height = 0;
+static DXGI_FORMAT g_over_test_format = DXGI_FORMAT_UNKNOWN;
+static std::atomic<IDXGISwapChain3 *> g_over_test_chain{nullptr};
+
+// (Lets go of the layer's own queue, fence, list, allocator and upload buffer, and the state that says they were
+// made. The thread that uses them must have left first, and the card must be done with its last picture.)
+static void over_forget_objects()
+{
+	if (g_extra_list != nullptr)
+		g_extra_list->Close();
+	g_extra_inside = nullptr;
+	g_extra_list.Reset();
+	g_extra_allocator.Reset();
+	if (g_extra_own != nullptr)
+	{
+		if (g_extra_own->map != nullptr && g_extra_own->buffer != nullptr)
+			g_extra_own->buffer->Unmap(0, nullptr);
+		g_extra_own->map = nullptr;
+		g_extra_own->buffer.Reset();
+		delete g_extra_own;
+		g_extra_own = nullptr;
+	}
+	g_over_queue.Reset();
+	g_over_fence.Reset();
+	g_over_sent.store(0);
+	g_over_tried = false;
+}
 
 static bool over_objects()
 {
 	if (g_extra_list != nullptr)
 		return true;
-	static bool tried = false;
 	ID3D12Device *device = g_list_device.Get();
-	if (tried || device == nullptr || g_device == nullptr)
+	if (g_over_tried || device == nullptr || g_device == nullptr)
 		return false;
-	tried = true;
+	g_over_tried = true;
 	g_extra_own = new Own;
 	D3D12_COMMAND_QUEUE_DESC queue = {};
 	queue.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
@@ -8381,6 +8421,8 @@ static bool over_objects()
 		FAILED(g_extra_own->buffer->Map(0, nullptr, &map)))
 	{
 		say("Frame Warp extra: the add-on's own queue could not be made");
+		over_forget_objects();
+		g_over_tried = true;
 		return false;
 	}
 	g_extra_own->map = static_cast<float *>(map);
@@ -8390,7 +8432,11 @@ static bool over_objects()
 	const HRESULT made = device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, g_extra_allocator.Get(), nullptr, IID_PPV_ARGS(&list));
 	t_making_extra = false;
 	if (FAILED(made))
+	{
+		over_forget_objects();
+		g_over_tried = true;
 		return false;
+	}
 	list->Close();
 	if (g_extra_inside == nullptr)
 		g_extra_inside = list.Get();
@@ -8807,6 +8853,50 @@ static void label_write(Screen &screen, int base, int shown)
 		}
 }
 
+// (Lets go of a layer's swap chain, its buffers, its output and label textures, its waitable handle and its
+// window. Used when the chain is made anew and when the layer's thread leaves: the caller waits for the card to be
+// done with the pictures handed over on the chain first.)
+static void screen_release(Screen &screen)
+{
+	if (screen.latency != nullptr)
+	{
+		CloseHandle(screen.latency);
+		screen.latency = nullptr;
+	}
+	screen.waitable = screen.waitable_asked = false;
+	screen.remake = false;
+	screen.visible = false;
+	for (ComPtr<ID3D12Resource> &buffer : screen.buffers)
+		buffer.Reset();
+	screen.chain.Reset();
+	if (screen.label_map != nullptr && screen.label != nullptr)
+		screen.label->Unmap(0, nullptr);
+	screen.label_map = nullptr;
+	screen.output.Reset();
+	screen.label.Reset();
+	screen.label_text[0] = 0;
+	screen.label_size[0] = screen.label_size[1] = 0;
+	screen.label_big = false;
+	screen.tearing = false;
+	screen.width = 0;
+	screen.height = 0;
+	screen.format = DXGI_FORMAT_UNKNOWN;
+	screen.at = RECT{};
+	g_over_screen_up.store(false);
+	g_over_test_chain.store(nullptr);
+	if (screen.window != nullptr)
+	{
+		if (g_over_window.load() == screen.window)
+			g_over_window.store(nullptr);
+		DestroyWindow(screen.window);
+		screen.window = nullptr;
+		const HINSTANCE instance = GetModuleHandleW(nullptr);
+		if (instance != nullptr)
+			UnregisterClassW(L"FrameWarpLayer", instance);
+	}
+	screen.failed = false;
+}
+
 // A window over the game's and a swap chain in it, for pictures of this size. (The add-on's own thread.)
 // `waitable`: the swap chain made waitable (see g_layer_waitable); a chain already made the other way is made again.
 static bool screen_make(Screen &screen, const Taken &like, HANDLE done, bool waitable)
@@ -8827,29 +8917,21 @@ static bool screen_make(Screen &screen, const Taken &like, HANDLE done, bool wai
 	const uint64_t sent = g_over_sent.load();
 	if (g_over_fence->GetCompletedValue() < sent && SUCCEEDED(g_over_fence->SetEventOnCompletion(sent, done)))
 		WaitForSingleObject(done, 2000);
-	if (screen.latency != nullptr)
-	{
-		CloseHandle(screen.latency);
-		screen.latency = nullptr;
-	}
-	screen.waitable = screen.waitable_asked = false;
-	screen.remake = false;
-	for (ComPtr<ID3D12Resource> &buffer : screen.buffers)
-		buffer.Reset();
-	screen.chain.Reset();
-	screen.output.Reset();
-	screen.label.Reset();
-	screen.label_map = nullptr;
-	screen.label_text[0] = 0;
-	screen.label_size[0] = screen.label_size[1] = 0;
+	screen_release(screen);
 	screen.failed = true;
-	if (screen.window == nullptr)
 	{
 		WNDCLASSEXW kind = {sizeof(kind)};
 		kind.lpfnWndProc = over_proc;
 		kind.hInstance = GetModuleHandleW(nullptr);
 		kind.lpszClassName = L"FrameWarpLayer";
 		RegisterClassExW(&kind);
+	}
+	if (screen.window == nullptr)
+	{
+		WNDCLASSEXW kind = {sizeof(kind)};
+		kind.lpfnWndProc = over_proc;
+		kind.hInstance = GetModuleHandleW(nullptr);
+		kind.lpszClassName = L"FrameWarpLayer";
 		screen.window = CreateWindowExW(WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP,
 			kind.lpszClassName, L"", WS_POPUP, 0, 0, 64, 64, nullptr, nullptr, kind.hInstance, nullptr);
 		if (screen.window == nullptr)
@@ -8940,6 +9022,9 @@ static bool screen_make(Screen &screen, const Taken &like, HANDLE done, bool wai
 	screen.height = like.height;
 	screen.format = like.format;
 	screen.failed = false;
+	g_over_screen_up.store(true);
+	if (g_over_test.load(std::memory_order_relaxed))
+		g_over_test_chain.store(screen.chain.Get());
 	say("Frame Warp extra: the add-on's own layer over the game's window: %ux%u, format %u, %s%s", like.width, like.height, static_cast<uint32_t>(like.format),
 		screen.tearing ? "presented without waiting for the screen" : "tearing not allowed here",
 		screen.waitable ? ", its swap chain waitable at most one picture ahead" : "");
@@ -9265,6 +9350,15 @@ static uint64_t pace_refreshes(uint64_t period, uint64_t refresh)
 	return (std::max<uint64_t>(period, slack) - slack + refresh - 1) / refresh * refresh;
 }
 
+// (Waits up to `ms` milliseconds, or until the layer's thread is asked to leave: true when it was asked.)
+static bool over_wait(DWORD ms)
+{
+	if (g_over_stop_event != nullptr)
+		return WaitForSingleObject(g_over_stop_event, ms) == WAIT_OBJECT_0;
+	Sleep(ms);
+	return false;
+}
+
 static void sleep_until(HANDLE timer, uint64_t due)
 {
 	uint64_t now = now_us();
@@ -9273,9 +9367,17 @@ static void sleep_until(HANDLE timer, uint64_t due)
 		LARGE_INTEGER wait;
 		wait.QuadPart = -static_cast<LONGLONG>((due - now - 250) * 10);
 		if (SetWaitableTimer(timer, &wait, 0, nullptr, nullptr, FALSE))
-			WaitForSingleObject(timer, 200);
+		{
+			if (g_over_stop_event != nullptr)
+			{
+				const HANDLE either[2] = {timer, g_over_stop_event};
+				WaitForMultipleObjects(2, either, FALSE, 200);
+			}
+			else
+				WaitForSingleObject(timer, 200);
+		}
 	}
-	while (now_us() < due)
+	while (now_us() < due && !g_over_stop.load(std::memory_order_relaxed))
 		YieldProcessor();
 }
 
@@ -9303,10 +9405,13 @@ static DWORD WINAPI over_thread(void *)
 	};
 	for (;;)
 	{
+		if (g_over_stop.load(std::memory_order_relaxed))
+			break;
 		MSG message;
 		while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE))
 			DispatchMessageW(&message);
-		const char *const breaker = g_extra_fps.load() > 0 ? layer_breaker() : nullptr;
+		const bool test_run = g_over_test.load(std::memory_order_relaxed);
+		const char *const breaker = !test_run && g_extra_fps.load() > 0 ? layer_breaker() : nullptr;
 		static const char *said_breaker = nullptr;
 		if (breaker != nullptr && breaker != said_breaker)
 			say("Frame Warp extra: %s is hooked into the game: no extra frames, the game would crash", breaker);
@@ -9315,11 +9420,14 @@ static DWORD WINAPI over_thread(void *)
 		// (Frame generation only runs in a game that asked Streamline for it; elsewhere the ini's setting for it does
 		// nothing and must not keep the extra frames from showing.)
 		const bool generating = g_fg_test.load(std::memory_order_relaxed) != 0 && g_dlssg_asked.load(std::memory_order_relaxed) != 0;
-		const int fps = breaker != nullptr || looking || generating ? 0 : g_extra_fps.load();
+		const int fps = test_run ? 60 : (breaker != nullptr || looking || generating ? 0 : g_extra_fps.load());
 		const HWND game = g_game_window.load();
 		// Only over the game while it is played: not off, not behind another window, not with ReShade's menu open (that is drawn on the game's own frames).
-		if (fps <= 0 || done == nullptr || !g_on.load() || g_gave_up.load() || g_menu_open.load() || game == nullptr || GetForegroundWindow() != GetAncestor(game, GA_ROOT) ||
-			IsIconic(game) || screen.failed || (have && taken.fallback && g_fallback_untrusted.load(std::memory_order_relaxed)))
+		// (The test: always, with the test's own picture in place of the game's frame.)
+		const bool showable = test_run || (fps > 0 && done != nullptr && g_on.load() && !g_gave_up.load() && !g_menu_open.load() && game != nullptr &&
+			GetForegroundWindow() == GetAncestor(game, GA_ROOT) && !IsIconic(game) && !screen.failed &&
+			!(have && taken.fallback && g_fallback_untrusted.load(std::memory_order_relaxed)));
+		if (!showable)
 		{
 			hide();
 			{
@@ -9329,49 +9437,71 @@ static DWORD WINAPI over_thread(void *)
 			if (have)
 				taken = Taken{};
 			have = fresh = false;
-			Sleep(20);
+			if (over_wait(20))
+				break;
 			continue;
 		}
 		uint64_t now = now_us();
-		// The game's newest frame that the card has finished.
+		if (test_run)
 		{
-			std::lock_guard<std::mutex> hold(g_taken_lock);
-			while (!g_queue_of_taken.empty() && g_queue_of_taken.front().fence->GetCompletedValue() >= g_queue_of_taken.front().ready)
+			// (The test's picture: the test's own texture, fresh for each picture that wants one.)
+			if (!have || !fresh)
 			{
-				if (fresh)
-					g_over.dropped++;
-				taken = std::move(g_queue_of_taken.front());
-				g_queue_of_taken.pop_front();
+				taken = Taken{};
+				taken.epoch = g_epoch.load();
+				taken.at_us = now;
+				taken.colour = g_over_test_colour;
+				taken.width = g_over_test_width;
+				taken.height = g_over_test_height;
+				taken.format = g_over_test_format;
 				have = fresh = true;
 				taken_us = now;
 				g_over.taken++;
-				const uint64_t age = now - std::min(now, taken.at_us);
-				g_over.age_sum_us += age;
-				if (age > g_over.age_most_us.load())
-					g_over.age_most_us = age;
 			}
-			while (g_queue_of_taken.size() > 8)
+		}
+		else
+		{
+			// The game's newest frame that the card has finished.
 			{
-				g_queue_of_taken.pop_front();
-				g_over.dropped++;
+				std::lock_guard<std::mutex> hold(g_taken_lock);
+				while (!g_queue_of_taken.empty() && g_queue_of_taken.front().fence->GetCompletedValue() >= g_queue_of_taken.front().ready)
+				{
+					if (fresh)
+						g_over.dropped++;
+					taken = std::move(g_queue_of_taken.front());
+					g_queue_of_taken.pop_front();
+					have = fresh = true;
+					taken_us = now;
+					g_over.taken++;
+					const uint64_t age = now - std::min(now, taken.at_us);
+					g_over.age_sum_us += age;
+					if (age > g_over.age_most_us.load())
+						g_over.age_most_us = age;
+				}
+				while (g_queue_of_taken.size() > 8)
+				{
+					g_queue_of_taken.pop_front();
+					g_over.dropped++;
+				}
+			}
+			if (have && taken.epoch != g_epoch.load())
+			{
+				taken = Taken{};
+				have = fresh = false;
+			}
+			// None for a while (the game is loading, or stopped): the game's own window is seen again.
+			if (!have || now - taken_us > 150000)
+			{
+				hide();
+				sleep_until(timer, now + 1000);
+				continue;
 			}
 		}
-		if (have && taken.epoch != g_epoch.load())
-		{
-			taken = Taken{};
-			have = fresh = false;
-		}
-		// None for a while (the game is loading, or stopped): the game's own window is seen again.
-		if (!have || now - taken_us > 150000)
+		if (!over_objects() || !screen_make(screen, taken, done, test_run ? false : g_layer_waitable.load()))
 		{
 			hide();
-			sleep_until(timer, now + 1000);
-			continue;
-		}
-		if (!over_objects() || !screen_make(screen, taken, done, g_layer_waitable.load()))
-		{
-			hide();
-			Sleep(50);
+			if (over_wait(50))
+				break;
 			continue;
 		}
 		const int test = g_layer_test.load();
@@ -9380,7 +9510,7 @@ static DWORD WINAPI over_thread(void *)
 			placed_test = test;
 			placed_us = 0;
 		}
-		if (now - placed_us > 250000)
+		if (!test_run && now - placed_us > 250000)
 		{
 			placed_us = now;
 			RECT inside = {};
@@ -9449,13 +9579,13 @@ static DWORD WINAPI over_thread(void *)
 				ShowWindow(screen.window, SW_HIDE);
 				screen.visible = false;
 			}
-			if (test != 6 && !screen.visible)
+			if (!test_run && test != 6 && !screen.visible)
 			{
 				SetWindowPos(screen.window, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
 				screen.visible = true;
 			}
 			// (The game's own window is seen in these two tests: its frames are warped as without the layer.)
-			g_over_showing.store(test != 5 && test != 6);
+			g_over_showing.store(!test_run && test != 5 && test != 6);
 		}
 		if (no_limit)
 		{
@@ -9509,6 +9639,57 @@ static DWORD WINAPI over_thread(void *)
 		slot_at = slot_next;
 		sleep_until(timer, slot_next);
 	}
+	// (Leaving: the window, the swap chain and the textures were made for the device that is going away, so they go
+	// first. The card is first waited for to have done with the last picture handed over on the queue.)
+	hide();
+	if (g_over_fence != nullptr && done != nullptr)
+	{
+		const uint64_t sent = g_over_sent.load();
+		if (g_over_fence->GetCompletedValue() < sent && SUCCEEDED(g_over_fence->SetEventOnCompletion(sent, done)))
+			WaitForSingleObject(done, 2000);
+	}
+	screen_release(screen);
+	if (timer != nullptr)
+		CloseHandle(timer);
+	if (done != nullptr)
+		CloseHandle(done);
+	return 0;
+}
+
+// (Starts the layer's thread for the device now in use. Does nothing while it is running; its handle is kept for
+// over_thread_stop.)
+static bool over_thread_start()
+{
+	if (g_over_thread != nullptr)
+		return true;
+	if (g_over_stop_event == nullptr && (g_over_stop_event = CreateEventW(nullptr, TRUE, FALSE, nullptr)) == nullptr)
+		return false;
+	g_over_stop.store(false);
+	ResetEvent(g_over_stop_event);
+	const HANDLE thread = CreateThread(nullptr, 0, over_thread, nullptr, 0, nullptr);
+	if (thread == nullptr)
+		return false;
+	g_over_thread = thread;
+	return true;
+}
+
+// (Asks the layer's thread to leave and waits for it to have left, at most `wait_ms`. True when it has: its handle
+// is closed and cleared, and no stop is pending any more. False when it has not left in time: the thread and its
+// handle stay, the stop stays pending, the caller must not let go of anything the thread uses yet, and a later call
+// waits again.)
+static bool over_thread_stop(DWORD wait_ms)
+{
+	if (g_over_thread == nullptr)
+		return true;
+	g_over_stop.store(true);
+	if (g_over_stop_event != nullptr)
+		SetEvent(g_over_stop_event);
+	if (WaitForSingleObject(g_over_thread, wait_ms) != WAIT_OBJECT_0)
+		return false;
+	CloseHandle(g_over_thread);
+	g_over_thread = nullptr;
+	g_over_stop.store(false);
+	return true;
 }
 
 // (Defined with the HUD-holding pass, further down.)
@@ -9594,7 +9775,10 @@ static bool own_objects()
 	if (g_done == nullptr && (g_done = CreateEventW(nullptr, FALSE, FALSE, nullptr)) == nullptr)
 		return false;
 	if (g_list != nullptr)
+	{
+		over_thread_start();
 		return true;
+	}
 	for (Own &own : g_own)
 	{
 		if (FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&own.allocator))))
@@ -9640,6 +9824,9 @@ static bool own_objects()
 			g_watch_thread = CreateThread(nullptr, 0, watch_the_card, nullptr, 0, nullptr);
 		}
 	}
+	// (The layer's thread, for the device this list was made on: it leaves when the device is released and is
+	// started again on the next one.)
+	over_thread_start();
 	return true;
 }
 
@@ -13372,13 +13559,23 @@ static void on_present_inner(reshade::api::command_queue *queue, reshade::api::s
 }
 
 // (Everything the add-on made on this card's device is let go of, and every once-only flag cleared, so that the next
-// device starts clean. The card watcher is stopped and joined first: it reads the fence and the slots. A device the
-// add-on does not know is left alone.)
+// device starts clean. The layer's thread is asked to leave and joined first; it lets go of its own window, swap
+// chain and textures as it leaves. If it has not left in time nothing at all is let go of, and a later release tries
+// again. Then the card watcher is stopped and joined: it reads the fence and the slots. A device the add-on does not
+// know is left alone.)
 static bool release_device_objects(ID3D12Device *native)
 {
 	if (native == nullptr || (native != g_list_device.Get() && native != g_game_device.Get() && native != g_device))
 	{
 		say("Frame Warp device: a device was destroyed that the add-on does not know (%p); its objects are left alone", static_cast<const void *>(native));
+		return false;
+	}
+	// (0) The layer's thread: ask it to leave and wait for it to have left. It uses the layer's queue, list, upload
+	// buffer and its own swap chain, all of which are let go of below.
+	if (!over_thread_stop(OVER_STOP_MS))
+	{
+		say("Frame Warp device: the add-on's own layer thread has not left within %u ms; nothing is let go of on this release (it is tried again on the next)",
+			static_cast<unsigned>(OVER_STOP_MS));
 		return false;
 	}
 	// (a) The card watcher: stop it and wait for it to finish what it is doing before anything it reads is let go of.
@@ -13391,8 +13588,25 @@ static bool release_device_objects(ID3D12Device *native)
 		CloseHandle(g_watch_thread);
 		g_watch_thread = nullptr;
 	}
-	// (b) The picture's textures and the warp's own feature.
+	// (b) The picture's textures and the warp's own feature. It waits for the card to be done with every list handed
+	// over before, the layer's last picture among them.
 	forget_picture();
+	// (b2) The game's depth copies, the textures retired from them, and the layer's own queue, fence, list, allocator
+	// and upload buffer. forget_picture has waited for the card to be done with the lists that may name them; the
+	// layer's thread has already left (0). The depth copies are kept by size and format (see copy_depth), so their
+	// record goes with them: a new device must not match the old ones.
+	{
+		EnterCriticalSection(&g_lock);
+		for (ComPtr<ID3D12Resource> &depth : g_depth)
+			depth.Reset();
+		memset(g_depth_like, 0, sizeof(g_depth_like));
+		g_depth_tag = DepthTag{};
+		g_retired.clear();
+		for (Frame &frame : g_frames)
+			frame.depth = -1;
+		LeaveCriticalSection(&g_lock);
+	}
+	over_forget_objects();
 	// (c) The list, the slots, the fences and the rings the watcher reads.
 	if (g_list != nullptr)
 		g_list->Close();
@@ -13474,7 +13688,7 @@ static bool release_device_objects(ID3D12Device *native)
 	g_hold_tried = g_hold_ok = false;
 	g_hold_signature.Reset();
 	g_hold_pipeline.Reset();
-	// (h) The plain list and fence, and the extra layer's queue and fence.
+	// (h) The plain list and fence. (The layer's queue, fence and own objects went in (b2).)
 	g_plain_list.Reset();
 	g_plain_inside = nullptr;
 	for (int i = 0; i < 4; i++)
@@ -13485,9 +13699,6 @@ static bool release_device_objects(ID3D12Device *native)
 	}
 	g_plain_fence.Reset();
 	g_plain_sent = g_plains = 0;
-	g_over_queue.Reset();
-	g_over_fence.Reset();
-	g_over_sent.store(0);
 	// (i) The bare-HUD experiment.
 	g_bare_list.Reset();
 	g_bare_inside = nullptr;
@@ -13544,7 +13755,7 @@ static bool release_device_objects(ID3D12Device *native)
 	if (g_device == native)
 		g_device = nullptr;
 	// (m) One line for the log.
-	say("Frame Warp device: let go of the objects made on this device (own objects, passes, bridge, smear, hold, plain fence, over queue, bare HUD, HUD debug, calibration)");
+	say("Frame Warp device: let go of the objects made on this device (own objects, passes, bridge, smear, hold, plain fence, layer thread and its objects, depth copies, bare HUD, HUD debug, calibration)");
 	return true;
 }
 // The big counter on the game's own frames: the picture of its pieces as a texture of ReShade's (made once for a
@@ -13559,6 +13770,9 @@ static void on_destroy_device(reshade::api::device *device)
 	// record of the device too, so that the next one makes them again.)
 	if (device != nullptr)
 		release_device_objects(reinterpret_cast<ID3D12Device *>(device->get_native()));
+	// (The layer's thread has not left yet: it still uses what is on this device, so nothing more is let go of now.)
+	if (g_over_thread != nullptr && g_over_stop.load())
+		return;
 	// (Everything of the add-on's on this device is let go of: the pictures, the warp's own feature and pipeline,
 	// and the record of the device so that the next one makes them again. forget_picture waits for the card to be
 	// done with them first.)
@@ -14097,13 +14311,8 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE addon_module, HMODULE re
 		g_fg_mult.store(mult >= 2 && mult <= FG_MULT_MOST ? mult : 0);
 	load_fg_timing();
 	reshade::register_event<reshade::addon_event::reshade_open_overlay>(on_open_overlay);
-	static bool started = false;
-	if (!started)
-	{
-		started = true;
-		if (const HANDLE thread = CreateThread(nullptr, 0, over_thread, nullptr, 0, nullptr))
-			CloseHandle(thread);
-	}
+	// (The layer's thread: it is started here when it is not yet running, and again with the next device's list.)
+	over_thread_start();
 	if (GetFileAttributesW(beside(L"framewarp-presents.on").c_str()) != INVALID_FILE_ATTRIBUTES)
 	{
 		g_look_wanted = true;
