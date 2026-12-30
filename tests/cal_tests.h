@@ -1635,6 +1635,96 @@ static void test_cal_rate_change()
 	g_cal_samples[0] = was_samples;
 	g_look_hooked = was_look;
 }
+
+// --- v1.1: a turn with no counts that pays off what the counts foretold -----------------------------------------
+
+static void test_cal_fast_turn()
+{
+	const bool was_look = g_look_hooked;
+	g_look_hooked = false;
+	const Axis was_axis = g_axis[0];
+	const Checks was_checks = g_checks[0];
+	const uint64_t was_samples = g_cal_samples[0];
+	Axis &a = g_axis[0];
+	const double rad = 57.29577951308232;
+	const double base = 0.0885 / rad;
+	const auto learn = [&]() {
+		a = Axis{};
+		g_checks[0] = Checks{};
+		for (int i = 0; i < 32; i++)
+			measured(0, i % 2 ? -200.0 : 200.0, base * (i % 2 ? -200.0 : 200.0), 90.0);
+	};
+	learn();
+	g_checks[0] = Checks{};
+	assert(a.known && a.trust == TRUST_MOST && std::fabs(a.per_count - base) < 1e-12 && a.owed == 0);
+
+	// 1. The shape of the 30 Dec session at 14:00:44.03-44.23: three frames whose counts are small (+6, +2, +2)
+	//    while the camera is still making an earlier turn the other way (-2.20, -2.08, -1.23 deg), then a frame
+	//    with no counts whose turn (+0.844 deg) is in the direction of what those counts foretold. The debt the
+	//    first frames leave (Axis::owed, radians) is kept: the turn with no counts draws it down and cuts nothing,
+	//    and the line says so.
+	double owed = 0;
+	const double lag_counts[3] = {6, 2, 2}, lag_turn[3] = {-2.1965, -2.0840, -1.2322};
+	for (int i = 0; i < 3; i++)
+	{
+		const double counts = lag_counts[i], angle = lag_turn[i] / rad, told = a.per_count * counts;
+		measured(0, counts, angle, 90.0);
+		owed = std::clamp(owed * OWED_KEEP + (told - angle), -OWED_MOST, OWED_MOST);
+		assert(std::fabs(a.owed - owed) < 1e-12);
+	}
+	assert(a.owed > 0.02 && a.trust == TRUST_MOST && a.bad == 1);
+	size_t mark = test_lines.size();
+	measured(0, 0, 0.844 / rad, 90.0);
+	assert(a.trust == TRUST_MOST && a.bad == 0 && std::fabs(a.owed - (owed - 0.844 / rad)) < 1e-12);
+	assert(cal_said_since(mark, "Frame Warp trust: sideways 24, kept, no counts, the turn is paid out of what the counts foretold (camera turned 0.844 deg"));
+
+	// 2. The debt is finite: a further turn with no counts of 1.50 deg, inside what is left plus the usual
+	//    allowance (1.5 x the rate), is kept too; the next one (1.50 deg against well under 1 deg left) is not:
+	//    trust is cut 6 and the debt cleared.
+	const double left1 = a.owed;
+	measured(0, 0, 1.50 / rad, 90.0);
+	assert(a.trust == TRUST_MOST && std::fabs(a.owed - (left1 - 1.50 / rad)) < 1e-12);
+	assert(a.owed > 0 && a.owed < 1.0 / rad);
+	measured(0, 0, 1.50 / rad, 90.0);
+	assert(a.trust == TRUST_MOST - TRUST_CUT && a.owed == 0 && a.bad == 0);
+
+	// 3. A turn with no counts the other way from the debt is still not the mouse's: it cuts and clears the debt.
+	learn();
+	g_checks[0] = Checks{};
+	measured(0, 6, -2.0 / rad, 90.0);
+	assert(a.owed > 0 && a.trust == TRUST_MOST && a.bad == 1);
+	measured(0, 0, -0.844 / rad, 90.0);
+	assert(a.trust == TRUST_MOST - TRUST_CUT && a.owed == 0);
+
+	// 4. The debt is capped at about 5 degrees: a huge unpaid turn (100 counts, camera still) leaves OWED_MOST,
+	//    a turn with no counts under that is kept, one over it is not.
+	learn();
+	g_checks[0] = Checks{};
+	measured(0, 100, 0.0, 90.0);
+	assert(std::fabs(a.owed - OWED_MOST) < 1e-12 && a.trust == TRUST_MOST && a.bad == 1);
+	measured(0, 0, 4.9 / rad, 90.0);
+	assert(a.trust == TRUST_MOST && a.owed > 0 && a.owed < 0.2 / rad);
+	measured(0, 0, 6.0 / rad, 90.0);
+	assert(a.trust == TRUST_MOST - TRUST_CUT && a.owed == 0);
+
+	// 5. A change of the field of view clears the debt, and the settling frames after it do not build a new one.
+	learn();
+	g_checks[0] = Checks{};
+	measured(0, 100, 0.0, 90.0);
+	assert(std::fabs(a.owed - OWED_MOST) < 1e-12);
+	measured(0, 150, 0.0, 57.0);
+	assert(a.fov == 57.0 && a.settle == FOV_SETTLE - 1 && a.owed == 0);
+	measured(0, 0, -0.5, 57.0);
+	assert(a.trust == TRUST_MOST && a.owed == 0);
+
+	puts("PASS calibration fast turn: a turn with no counts that pays off what the counts foretold and the camera had not turned yet (the debt in Axis::owed) is kept with no trust cut and says so, a turn beyond the debt is cut and clears it, a turn the other way still cuts, the debt is capped at about 5 degrees and halved on every counted frame, and a field of view change clears it");
+
+	g_axis[0] = was_axis;
+	g_checks[0] = was_checks;
+	g_cal_samples[0] = was_samples;
+	g_look_hooked = was_look;
+}
+
 // --- The add-on's picture formats and what the screens say ------------------------------------------------------
 
 static void test_picture_outputs()

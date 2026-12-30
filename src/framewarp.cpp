@@ -1165,12 +1165,23 @@ struct Axis
 	int settle = 0;
 	// Misses in a row with no foretold frame between; trust is cut on the second, not the first.
 	int bad = 0;
+	// What the counts have foretold and the camera has not turned yet (radians, signed): the mouse's reports and
+	// the game's frames are not in step, so a fast flick's turn can arrive on frames that carry no counts, and a
+	// frame whose counts arrived while the camera was still making an earlier turn shows that earlier turn the
+	// other way. Each counted frame adds what it foretold less what the camera turned, the old debt halved; a
+	// turn with no counts that pays the debt off (same sign, no more than the debt plus the usual allowance) is
+	// not held against the mouse. A cut by no counts and a change of the field of view clear it.
+	double owed = 0;
 };
 static Axis g_axis[2];
 static const int TRUST_MOST = 24, TRUST_ON = 12, TRUST_CUT = 6;
 // Samples at a new field of view before misses are held against the mouse: as many as the window needs to agree
 // on a rate of its own.
 static const int FOV_SETTLE = 8;
+// How much of an unpaid debt (Axis::owed) carries to the next counted frame, and the most of it that is kept
+// (radians, about 5 degrees): a flick's turn is paid back within a few frames, and a debt that has not been paid
+// by then is not kept for long.
+static const double OWED_KEEP = 0.5, OWED_MOST = 5.0 / 57.29577951308232;
 // The game turns the camera a little by itself as the player walks (in Cyberpunk 2077 about twice a second; in a
 // record of play, by under 0.23 degrees a frame for 95 frames in 100 and under 0.85 for 99). It comes on top of what
 // the mouse does: a count went on turning the camera by the same 0.03 degrees throughout. A frame that is off by no
@@ -1282,6 +1293,7 @@ static void measured(int which, double counts, double angle, double fov)
 				memset(axis.said, 0, sizeof(axis.said));
 				memset(axis.did, 0, sizeof(axis.did));
 				axis.bad = 0;
+				axis.owed = 0;
 				axis.settle = axis.known ? FOV_SETTLE : 0;
 				say("Frame Warp: the view's field of view went from %.1f to %.1f degrees: the turn a mouse count gives %s starts again from %.5f degrees (was %.5f, trust %d of %d, %d samples to settle)",
 					axis.fov, fov, name, axis.per_count * 57.29577951308232, was * 57.29577951308232, axis.trust, TRUST_MOST, axis.settle);
@@ -1293,16 +1305,25 @@ static void measured(int which, double counts, double angle, double fov)
 	if (counts == 0)
 	{
 		// Turned by something else (a scene, a pad, a vehicle): not the mouse's to foretell. A turn of the view
-		// while it settles (a new field of view) is not held against the mouse either.
+		// while it settles (a new field of view) is not held against the mouse either, nor is a turn that pays off
+		// what the counts foretold and the camera had not turned yet (see Axis::owed).
 		axis.bad = 0;
 		if (std::fabs(angle) > 0.01)
 		{
 			const int was = axis.trust;
+			const double allowance = 1.5 * std::fabs(axis.per_count);
 			if (settling)
 				say("Frame Warp trust: %s %d, kept, no counts while settling (camera turned %.3f deg with no counts, %d to settle); sample %llu, fov %.1f, rate %.5f deg a count, window %d",
 					name, was, angle * per_degree, axis.settle, static_cast<unsigned long long>(g_cal_samples[which]), fov, axis.per_count * per_degree, axis.count);
+			else if (axis.known && axis.owed != 0 && (angle > 0) == (axis.owed > 0) && std::fabs(angle) <= std::fabs(axis.owed) + allowance)
+			{
+				axis.owed -= angle;
+				say("Frame Warp trust: %s %d, kept, no counts, the turn is paid out of what the counts foretold (camera turned %.3f deg, %.3f deg of the debt left); sample %llu, fov %.1f, rate %.5f deg a count, window %d",
+					name, was, angle * per_degree, axis.owed * per_degree, static_cast<unsigned long long>(g_cal_samples[which]), fov, axis.per_count * per_degree, axis.count);
+			}
 			else
 			{
+				axis.owed = 0;
 				axis.trust = std::max(0, was - TRUST_CUT);
 				if (axis.trust != was)
 					say("Frame Warp trust: %s %d -> %d, cut by no counts (camera turned %.3f deg with no counts, settled, %d to settle); sample %llu, fov %.1f, rate %.5f deg a count, window %d",
@@ -1441,6 +1462,10 @@ static void measured(int which, double counts, double angle, double fov)
 						name, was, axis.trust, counts, angle * per_degree, told * per_degree, share == 1 ? "short of it" : "long of it", static_cast<unsigned long long>(nth), fov, axis.per_count * per_degree, axis.count, fit_said);
 			}
 		}
+		// (What this frame's counts foretold, less what the camera turned: the debt a turn with no counts may pay.
+		// Frames of a settling view are left out, as for the fit.)
+		if (!settling)
+			axis.owed = std::clamp(axis.owed * OWED_KEEP + (told - angle), -OWED_MOST, OWED_MOST);
 		Checks &checks = g_checks[which];
 		checks.told++;
 		checks.missed += verdict < 0 ? 1 : 0;
