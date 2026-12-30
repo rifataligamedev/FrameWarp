@@ -13974,6 +13974,205 @@ static void on_present_inner(reshade::api::command_queue *queue, reshade::api::s
 		SetEvent(g_sent_event);
 }
 
+// The straight-release stages of release_device_objects, one helper per group of device-bound objects. They run
+// only after the layer's thread and the card watcher have stopped and forget_picture has succeeded; each keeps
+// the locks it always took. The letters are the stages in release_device_objects and in
+// docs/architecture-notes.md (section 4.2).
+
+// (b2) The game's depth copies. forget_picture has waited for the card to be done with the lists that may name
+// them, and the layer's thread has already left (0). The depth copies are kept by size and format (see
+// copy_depth), so their record goes with them: a new device must not match the old ones. The layer's own queue,
+// fence, list, allocator and upload buffer go in over_forget_objects() right after.
+static void release_depth_copies()
+{
+	EnterCriticalSection(&g_lock);
+	for (ComPtr<ID3D12Resource> &depth : g_depth)
+		depth.Reset();
+	memset(g_depth_like, 0, sizeof(g_depth_like));
+	g_depth_tag = DepthTag{};
+	g_retired.clear();
+	for (Frame &frame : g_frames)
+		frame.depth = -1;
+	LeaveCriticalSection(&g_lock);
+}
+
+// (c) The watcher-read state: the list, the slots, the fences, the rings and the handles. (The list is closed at
+// rest; it is closed here only if a failed Close left it open.)
+static void release_watcher_state()
+{
+	if (g_list != nullptr && g_list_open)
+		g_list->Close();
+	g_list_open = false;
+	EnterCriticalSection(&g_late_lock);
+	g_list.Reset();
+	g_list_inside = nullptr;
+	for (Own &own : g_own)
+	{
+		own.views.Reset();
+		own.buffer.Reset();
+		own.map = nullptr;
+		own.allocator.Reset();
+		own.sent = 0;
+	}
+	g_fence.Reset();
+	g_gate.Reset();
+	LeaveCriticalSection(&g_late_lock);
+	if (g_done != nullptr)
+	{
+		CloseHandle(g_done);
+		g_done = nullptr;
+	}
+	if (g_sent_event != nullptr)
+	{
+		CloseHandle(g_sent_event);
+		g_sent_event = nullptr;
+	}
+	g_sent = 0;
+	g_sent_known.store(0);
+	g_gates = 0;
+	memset(g_gate_at_us, 0, sizeof(g_gate_at_us));
+	for (int i = 0; i < 64; i++)
+	{
+		g_sent_at_us[i].store(0);
+		g_sent_simulated_us[i].store(0);
+		g_sent_gate[i].store(0);
+		g_sent_kind[i].store(0);
+		g_sent_slot[i].store(0);
+	}
+	memset(g_completed_us, 0, sizeof(g_completed_us));
+	memset(g_warp_report, 0, sizeof(g_warp_report));
+	g_watch_stop.store(false);
+}
+
+// (d) The twelve passes, and the once-only flag that holds them.
+static void release_pass_objects()
+{
+	g_cover_signature.Reset();
+	g_cover_pipeline.Reset();
+	g_mask_signature.Reset();
+	g_mask_pipeline.Reset();
+	g_apart_signature.Reset();
+	g_apart_pipeline.Reset();
+	g_unhud_signature.Reset();
+	g_unhud_pipeline.Reset();
+	g_stretch_signature.Reset();
+	g_stretch_pipeline.Reset();
+	g_gate_signature.Reset();
+	g_gate_pipeline.Reset();
+	g_gate_cover_signature.Reset();
+	g_gate_cover_pipeline.Reset();
+	g_full_scene_signature.Reset();
+	g_full_scene_pipeline.Reset();
+	g_layer_full_scene_signature.Reset();
+	g_layer_full_scene_pipeline.Reset();
+	g_swap_signature.Reset();
+	g_swap_pipeline.Reset();
+	g_pq_scene_signature.Reset();
+	g_pq_scene_pipeline.Reset();
+	g_last_signature.Reset();
+	g_last_pipeline.Reset();
+	g_passes_tried = g_passes = false;
+}
+
+// (f) The edge's smear (its strength setting is not an object).
+static void release_smear()
+{
+	g_smear_signature.Reset();
+	g_smear_pipeline.Reset();
+	g_smeared.Reset();
+	memset(g_smeared_like, 0, sizeof(g_smeared_like));
+	g_smear_tried = false;
+}
+
+// (g) The HUD-holding fallback.
+static void release_hold_fallback()
+{
+	hold_hud_forget();
+	g_hold_tried = g_hold_ok = false;
+	g_hold_signature.Reset();
+	g_hold_pipeline.Reset();
+}
+
+// (h) The plain layer list and fence.
+static void release_plain_layer()
+{
+	g_plain_list.Reset();
+	g_plain_inside = nullptr;
+	for (int i = 0; i < 4; i++)
+	{
+		g_plain_allocator[i].Reset();
+		g_plain_views[i].Reset();
+		g_plain_sent_of[i] = 0;
+	}
+	g_plain_fence.Reset();
+	g_plain_sent = g_plains = 0;
+}
+
+// (i) The bare-HUD experiment.
+static void release_bare_hud()
+{
+	g_bare_list.Reset();
+	g_bare_inside = nullptr;
+	for (int i = 0; i < 8; i++)
+	{
+		g_bare_allocator[i].Reset();
+		g_bare_views[i].Reset();
+		g_bare_sent_of[i] = 0;
+	}
+	g_bare_sent = g_bare_lists = 0;
+	g_bare_fence.Reset();
+	if (g_bare_done != nullptr)
+	{
+		CloseHandle(g_bare_done);
+		g_bare_done = nullptr;
+	}
+	g_bare_in.Reset();
+	g_bare_out.Reset();
+	memset(g_bare_like, 0, sizeof(g_bare_like));
+	g_bare_failed = false;
+}
+
+// (j) The HUD debug experiment.
+static void release_hud_debug()
+{
+	g_hud_list.Reset();
+	for (int i = 0; i < 4; i++)
+	{
+		g_hud_allocator[i].Reset();
+		g_hud_views[i].Reset();
+		g_hud_sent_of[i] = 0;
+	}
+	g_hud_sent = g_hud_dbg_lists = 0;
+	g_hud_fence.Reset();
+	if (g_hud_done != nullptr)
+	{
+		CloseHandle(g_hud_done);
+		g_hud_done = nullptr;
+	}
+	g_hud_in.Reset();
+	g_hud_cand_copy.Reset();
+	g_hud_out.Reset();
+	memset(g_hud_like, 0, sizeof(g_hud_like));
+	g_hud_failed = false;
+	g_hud_signature.Reset();
+	g_hud_pipeline.Reset();
+	{
+		std::lock_guard<std::mutex> hold(g_hudlook_lock);
+		g_hud_pipelines.clear();
+	}
+}
+
+// (l) The record of the device itself, when it is this one.
+static void release_device_record(ID3D12Device *native)
+{
+	if (g_list_device.Get() == native)
+		g_list_device.Reset();
+	if (g_game_device.Get() == native)
+		g_game_device.Reset();
+	if (g_device == native)
+		g_device = nullptr;
+}
+
 // (Everything the add-on made on this card's device is let go of, and every once-only flag cleared, so that the next
 // device starts clean. The layer's thread is asked to leave and joined first; it lets go of its own window, swap
 // chain and textures as it leaves. If it has not left in time nothing at all is let go of, and a later release tries
@@ -14034,171 +14233,29 @@ static bool release_device_objects(ID3D12Device *native)
 		release_mark_pending(native);
 		return false;
 	}
-	// (b2) The game's depth copies, the textures retired from them, and the layer's own queue, fence, list, allocator
-	// and upload buffer. forget_picture has waited for the card to be done with the lists that may name them; the
-	// layer's thread has already left (0). The depth copies are kept by size and format (see copy_depth), so their
-	// record goes with them: a new device must not match the old ones.
-	{
-		EnterCriticalSection(&g_lock);
-		for (ComPtr<ID3D12Resource> &depth : g_depth)
-			depth.Reset();
-		memset(g_depth_like, 0, sizeof(g_depth_like));
-		g_depth_tag = DepthTag{};
-		g_retired.clear();
-		for (Frame &frame : g_frames)
-			frame.depth = -1;
-		LeaveCriticalSection(&g_lock);
-	}
+	// (b2) The game's depth copies, then the layer's own queue, fence, list, allocator and upload buffer.
+	release_depth_copies();
 	over_forget_objects();
-	// (c) The list, the slots, the fences and the rings the watcher reads. (The list is closed at rest; it is closed
-	// here only if a failed Close left it open.)
-	if (g_list != nullptr && g_list_open)
-		g_list->Close();
-	g_list_open = false;
-	EnterCriticalSection(&g_late_lock);
-	g_list.Reset();
-	g_list_inside = nullptr;
-	for (Own &own : g_own)
-	{
-		own.views.Reset();
-		own.buffer.Reset();
-		own.map = nullptr;
-		own.allocator.Reset();
-		own.sent = 0;
-	}
-	g_fence.Reset();
-	g_gate.Reset();
-	LeaveCriticalSection(&g_late_lock);
-	if (g_done != nullptr)
-	{
-		CloseHandle(g_done);
-		g_done = nullptr;
-	}
-	if (g_sent_event != nullptr)
-	{
-		CloseHandle(g_sent_event);
-		g_sent_event = nullptr;
-	}
-	g_sent = 0;
-	g_sent_known.store(0);
-	g_gates = 0;
-	memset(g_gate_at_us, 0, sizeof(g_gate_at_us));
-	for (int i = 0; i < 64; i++)
-	{
-		g_sent_at_us[i].store(0);
-		g_sent_simulated_us[i].store(0);
-		g_sent_gate[i].store(0);
-		g_sent_kind[i].store(0);
-		g_sent_slot[i].store(0);
-	}
-	memset(g_completed_us, 0, sizeof(g_completed_us));
-	memset(g_warp_report, 0, sizeof(g_warp_report));
-	g_watch_stop.store(false);
+	// (c) The watcher-read state: the list, the slots, the fences, the rings and the handles.
+	release_watcher_state();
 	// (d) The twelve passes, and the once-only flag that holds them.
-	g_cover_signature.Reset();
-	g_cover_pipeline.Reset();
-	g_mask_signature.Reset();
-	g_mask_pipeline.Reset();
-	g_apart_signature.Reset();
-	g_apart_pipeline.Reset();
-	g_unhud_signature.Reset();
-	g_unhud_pipeline.Reset();
-	g_stretch_signature.Reset();
-	g_stretch_pipeline.Reset();
-	g_gate_signature.Reset();
-	g_gate_pipeline.Reset();
-	g_gate_cover_signature.Reset();
-	g_gate_cover_pipeline.Reset();
-	g_full_scene_signature.Reset();
-	g_full_scene_pipeline.Reset();
-	g_layer_full_scene_signature.Reset();
-	g_layer_full_scene_pipeline.Reset();
-	g_swap_signature.Reset();
-	g_swap_pipeline.Reset();
-	g_pq_scene_signature.Reset();
-	g_pq_scene_pipeline.Reset();
-	g_last_signature.Reset();
-	g_last_pipeline.Reset();
-	g_passes_tried = g_passes = false;
+	release_pass_objects();
 	// (e) The back bridge.
 	g_back_bridge = BackBridge{};
 	// (f) The edge's smear (its strength setting is not an object).
-	g_smear_signature.Reset();
-	g_smear_pipeline.Reset();
-	g_smeared.Reset();
-	memset(g_smeared_like, 0, sizeof(g_smeared_like));
-	g_smear_tried = false;
+	release_smear();
 	// (g) The HUD-holding fallback.
-	hold_hud_forget();
-	g_hold_tried = g_hold_ok = false;
-	g_hold_signature.Reset();
-	g_hold_pipeline.Reset();
+	release_hold_fallback();
 	// (h) The plain list and fence. (The layer's queue, fence and own objects went in (b2).)
-	g_plain_list.Reset();
-	g_plain_inside = nullptr;
-	for (int i = 0; i < 4; i++)
-	{
-		g_plain_allocator[i].Reset();
-		g_plain_views[i].Reset();
-		g_plain_sent_of[i] = 0;
-	}
-	g_plain_fence.Reset();
-	g_plain_sent = g_plains = 0;
+	release_plain_layer();
 	// (i) The bare-HUD experiment.
-	g_bare_list.Reset();
-	g_bare_inside = nullptr;
-	for (int i = 0; i < 8; i++)
-	{
-		g_bare_allocator[i].Reset();
-		g_bare_views[i].Reset();
-		g_bare_sent_of[i] = 0;
-	}
-	g_bare_sent = g_bare_lists = 0;
-	g_bare_fence.Reset();
-	if (g_bare_done != nullptr)
-	{
-		CloseHandle(g_bare_done);
-		g_bare_done = nullptr;
-	}
-	g_bare_in.Reset();
-	g_bare_out.Reset();
-	memset(g_bare_like, 0, sizeof(g_bare_like));
-	g_bare_failed = false;
+	release_bare_hud();
 	// (j) The HUD debug experiment.
-	g_hud_list.Reset();
-	for (int i = 0; i < 4; i++)
-	{
-		g_hud_allocator[i].Reset();
-		g_hud_views[i].Reset();
-		g_hud_sent_of[i] = 0;
-	}
-	g_hud_sent = g_hud_dbg_lists = 0;
-	g_hud_fence.Reset();
-	if (g_hud_done != nullptr)
-	{
-		CloseHandle(g_hud_done);
-		g_hud_done = nullptr;
-	}
-	g_hud_in.Reset();
-	g_hud_cand_copy.Reset();
-	g_hud_out.Reset();
-	memset(g_hud_like, 0, sizeof(g_hud_like));
-	g_hud_failed = false;
-	g_hud_signature.Reset();
-	g_hud_pipeline.Reset();
-	{
-		std::lock_guard<std::mutex> hold(g_hudlook_lock);
-		g_hud_pipelines.clear();
-	}
+	release_hud_debug();
 	// (k) The picture-measured turn.
 	cal_forget_all();
 	// (l) The record of the device itself, when it is this one.
-	if (g_list_device.Get() == native)
-		g_list_device.Reset();
-	if (g_game_device.Get() == native)
-		g_game_device.Reset();
-	if (g_device == native)
-		g_device = nullptr;
+	release_device_record(native);
 	// (m) One line for the log.
 	say("Frame Warp device: let go of the objects made on this device (own objects, passes, bridge, smear, hold, plain fence, layer thread and its objects, depth copies, bare HUD, HUD debug, calibration)");
 	g_release_said_stage.store(0, std::memory_order_relaxed);

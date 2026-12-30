@@ -412,6 +412,13 @@ could be. The rules are what an extraction must preserve.
 Do not reorder these stages without proving the dependency the new order would create. The letters are in the
 comments in the source.
 
+Step 2 moved the straight-release stages (b2)-(l) into named helpers that `release_device_objects` calls in the
+order of the table: `release_depth_copies` (b2, followed by `over_forget_objects`), `release_watcher_state` (c),
+`release_pass_objects` (d), `release_smear` (f), `release_hold_fallback` (g), `release_plain_layer` (h),
+`release_bare_hud` (i), `release_hud_debug` (j) and `release_device_record` (l). Stages (e) and (k) stay one line
+at the call site, and stages (0), (a), (b) and the pending-release handling stay in `release_device_objects`
+itself. The line numbers in the table are still the snapshot at `e5a1b24`.
+
 | Stage | Line | What happens | On failure |
 |---|---|---|---|
 | (0) | 13999 | Stop `over_thread` with `over_thread_stop(retry ? 0 : stop_ms)` (`OVER_STOP_MS`, or the test override `g_over_test_stop_ms` when `g_over_test`) | Log once, `release_mark_pending(native)`, return false |
