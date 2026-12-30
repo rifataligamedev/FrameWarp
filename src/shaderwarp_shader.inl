@@ -157,7 +157,8 @@ bool reach(uint2 p, out float2 uv)
 }
 
 // ---- Motion-aware reprojection (RG-MC) for extra-layer pictures ----
-// Raw vector at pixel p -> pixel displacement in the picture (current to previous), jitter removed.
+// Raw vector at pixel p -> pixel displacement in the picture (current to previous: adding the vector to a pixel's
+// place gives where that pixel was in the previous frame, the DLSS convention), jitter removed.
 bool decode_vector(uint2 p, out float2 vec)
 {
 	vec = 0.0;
@@ -195,7 +196,9 @@ bool camera_q(float2 pf, out float2 qcam)
 }
 
 // Residual at pixel p: decoded displacement minus the camera's own flow (only when camera_motion_included is set).
-// r is the object-own displacement per game frame, in picture pixels.
+// r is the object-own displacement per game frame, in picture pixels, current to previous like the vectors it comes
+// from: the object moves by -r per game frame, so the extra picture, alpha game frames on, looks for the object's
+// content at its old place q = p + alpha * r (the opposite side from r).
 bool residual_at(uint2 p, out float2 r)
 {
 	r = 0.0;
@@ -381,7 +384,7 @@ void main(uint3 id : SV_DispatchThreadID)
 			bool rp_valid = residual_at(own, rp);
 			float tol = max(mv_gate.z, mv_gate.w * length(rt));
 			bool output_ok = rp_valid && agrees(rp, rt, tol);
-			float2 q = pf - capped(mv_extent.w * rt);  // candidate q_c
+			float2 q = pf + capped(mv_extent.w * rt);  // candidate q_c (r is current to previous: q lies past p)
 			float2 rs;
 			bool accepted = (residual_at_q(q, rs) && agrees(rs, rt, tol)) || output_ok;
 			if (!accepted)
@@ -393,7 +396,7 @@ void main(uint3 id : SV_DispatchThreadID)
 					float2 rq;
 					if (!residual_at_q(q, rq))
 						break;
-					q = lerp(q, pf - capped(mv_extent.w * rq), 0.7);
+					q = lerp(q, pf + capped(mv_extent.w * rq), 0.7);
 					if (residual_at_q(q, rs) && agrees(rs, rt, tol))
 					{
 						accepted = true;

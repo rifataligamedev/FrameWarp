@@ -9,6 +9,9 @@ Status: implemented in cf070a2 (offline suite 41 PASS, CI run 19 green; the shad
 The play session has not been run: the test PC's GPU (GTX 1050 Ti) cannot run DLSS, and the motion vectors are
 only copied on a DLSS/DLSS-RR evaluate, so the three gates are blocked on that hardware for now. The experiment
 stays off by default.
+Follow-up (30 Dec, after 8f2950e): the candidate and fixed-point signs were wrong and are fixed, with an
+end-to-end moving-object case added to the mirror (see "Addendum: the vector direction" at the end). The copy
+path on the GTX 1050 Ti is still open.
 
 ## In plain words
 
@@ -125,7 +128,9 @@ All of the following is written and committed before the offline suite is run an
   neighbour within a one-tile radius), uses the candidate q_c = p - alpha * r_tile from that active tile; accept
   it only when source agrees or output agrees. Otherwise try two damped fixed-point steps
   q <- lerp(q, p - alpha * r(q), 0.7) and accept only under the same test. Everything else runs today's reach()
-  and hole fallback unchanged. Reject direction changes above the chosen angle.
+  and hole fallback unchanged. Reject direction changes above the chosen angle. (The signs of q_c and of the
+  step were wrong as first written; the addendum at the end gives the corrected formulas, q_c = p + alpha * r_tile
+  and q <- lerp(q, p + alpha * r(q), 0.7), since DLSS vectors are current to previous.)
 - Cap units: the cap is on the applied shift in the target picture, |alpha * r| <= 32 px at 1080p (scaled by
   output width / 1920), for q_c and for each fixed-point step. At alpha = 0.5 that admits residual up to
   64 px/frame: the note's 8 m enemy (20 px/frame -> 10 px applied) and vehicle (24 -> 12) fit whole, the close
@@ -259,3 +264,33 @@ next step is a separate decision about enabling it for extra-layer pictures only
    honest outcome is a negative note.
 8. Offline checks prove logic and formulas, not GPU behaviour: shader compilation, register pressure and the cost
    on the 1050 Ti are only known from the session's fence timings.
+
+## Addendum: the vector direction (30 Dec, after review)
+
+DLSS motion vectors are current to previous: adding the vector to a pixel's place gives where that pixel was in
+the previous frame. The shader's decode and camera field already followed that convention, so the residual r is
+current to previous too, but the candidate q_c = p - alpha * r_tile and the fixed-point step
+q <- lerp(q, p - alpha * r(q), 0.7) above were written for previous-to-current vectors, as
+docs/research/single-frame-motion-aware-reprojection.md line 75 assumed ("Streamline vectors normally run
+previous-to-current"). With the real convention an object moving right was sampled to its right and shown alpha
+game frames further left. The synthetic checks did not catch it because they fixed tile_r = (10, 0) and expected
+q = pf - 5 rather than deriving the vector from an object's places in two frames.
+
+Fixed: q_c = p + alpha * r_tile and q <- lerp(q, p + alpha * r(q), 0.7) in src/shaderwarp_shader.inl and in the
+mirror in tests/shaderwarp_math_check.py; the cap is on the length and is unchanged. The mirror now also derives
+the vectors from a known moving object (frame N-1 holds it 12 px left of its place in frame N, so the vectors on
+it in frame N are (-12, 0) and the background is (0, 0)): the tile gate finds (-12, 0); an output pixel on the
+object takes its source 6 px behind it at alpha 0.5 (814.5 for 820.5); the trailing strip takes the background
+behind the object, the leading strip the object's front edge; far background is left alone; and the same holds
+with the camera turned 2 degrees and camera_motion_included set. With the old signs the object check gives 826.5
+and the leading strip is rejected, so the new checks fail on the old code. The Python check runs in CI only (no
+Python on the local machine); its numbers were checked in a line-by-line mirror of the same functions.
+
+Still open, before any play session:
+- How MVec gets copied on the GTX 1050 Ti. In the 30 Dec session log the game tagged MVec (tag 1) every frame at
+  1920x1080, state 0xC0, but every slEvaluateFeature call was a Reflex marker: no DLSS/DLSS-RR evaluate, so
+  copy_mv never ran. A copy point that does not depend on a DLSS evaluate is needed, with a readback of the
+  copied buffer to prove the data before any visual gate.
+- The 2.x path (on_set_tag, on_evaluate_feature) neither stores the MVec tag nor copies it; motion-aware is 1.x
+  only. Bright Memory is 1.x, so this does not block that game, but it must be wired or documented.
+

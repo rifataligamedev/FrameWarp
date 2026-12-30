@@ -267,7 +267,9 @@ def rg_mc(own, pf, from_uv, rt, raw_at, extent, pars, jitter, rotation, proj, al
     tol = max(RG_GATE[2], RG_GATE[3] * math.hypot(*rt))
     rp = res(own)
     output_ok = rp is not None and agrees(rp, rt, tol)
-    q = (pf[0] - capped((alpha * rt[0], alpha * rt[1]))[0], pf[1] - capped((alpha * rt[0], alpha * rt[1]))[1])
+    # (r is current to previous, the DLSS convention: the object moves by -r per game frame, so the extra picture,
+    # alpha game frames on, looks for its content at its old place q = p + alpha * r, the opposite side from r.)
+    q = (pf[0] + capped((alpha * rt[0], alpha * rt[1]))[0], pf[1] + capped((alpha * rt[0], alpha * rt[1]))[1])
 
     def res_q(qq):
         if qq[0] < 0.0 or qq[1] < 0.0 or qq[0] >= extent[0] or qq[1] >= extent[1]:
@@ -283,7 +285,7 @@ def rg_mc(own, pf, from_uv, rt, raw_at, extent, pars, jitter, rotation, proj, al
             if rq is None:
                 break
             sh = capped((alpha * rq[0], alpha * rq[1]))
-            q = (q[0] + (pf[0] - sh[0] - q[0]) * 0.7, q[1] + (pf[1] - sh[1] - q[1]) * 0.7)
+            q = (q[0] + (pf[0] + sh[0] - q[0]) * 0.7, q[1] + (pf[1] + sh[1] - q[1]) * 0.7)
             rs = res_q(q)
             if rs is not None and agrees(rs, rt, tol):
                 accepted = True
@@ -420,6 +422,9 @@ grid[1][1] = (5.0, 5.0, 1.0, 1.0)
 check("halo own active first", tile_prior(grid, 1, 1, 3, 3) == (5.0, 5.0))
 
 # Candidate acceptance: source at q_c OR output at p; damped fixed point; neither agrees; cap on the shift.
+# r = (10, 0) is a current-to-previous vector: the object was 10 px to the right of its place now, so it moves
+# left at 10 px a game frame. The extra picture, alpha = 0.5 on, shows it 5 px further left, and the source for
+# output pixel pf is 5 px to its right: q_c = pf + 5 = (105.5, 100.5) (texel 105).
 own = (100, 100)
 pf = (100.5, 100.5)
 from_uv = (pf[0] / RG_W, pf[1] / RG_H)
@@ -427,49 +432,119 @@ tile_r = (10.0, 0.0)  # shift with alpha 0.5 is 5 px, well inside the cap
 extent = ext_pix
 pars_nocam = (0.0, 0.0, 0.0)
 rot_id = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]
-qc = (pf[0] - 5.0, pf[1])  # (95.5, 100.5)
-hit, q = rg_mc(own, pf, from_uv, tile_r, lambda p: (10.0, 0.0) if p == own else (10.0, 0.0), extent, pars_nocam, (0.0, 0.0), rot_id, P, 0.5)
+qc = (pf[0] + 5.0, pf[1])  # (105.5, 100.5)
+hit, q = rg_mc(own, pf, from_uv, tile_r, lambda p: (10.0, 0.0), extent, pars_nocam, (0.0, 0.0), rot_id, P, 0.5)
 check("source agrees at q_c", hit and abs(q[0] - qc[0]) < 1e-9 and abs(q[1] - qc[1]) < 1e-9)
-check("source texel at q_c is 95", int(qc[0]) == 95 and int(qc[1]) == 100)
-hit, q = rg_mc(own, pf, from_uv, tile_r, lambda p: (16.0, 0.0) if p[0] == 95 else (10.0, 0.0), extent, pars_nocam, (0.0, 0.0), rot_id, P, 0.5)
+check("source texel at q_c is 105", int(qc[0]) == 105 and int(qc[1]) == 100)
+hit, q = rg_mc(own, pf, from_uv, tile_r, lambda p: (16.0, 0.0) if p[0] == 105 else (10.0, 0.0), extent, pars_nocam, (0.0, 0.0), rot_id, P, 0.5)
 check("source disagrees, output at p agrees", hit and abs(q[0] - qc[0]) < 1e-9)
 hit, q = rg_mc(own, pf, from_uv, tile_r, lambda p: (16.0, 0.0), extent, pars_nocam, (0.0, 0.0), rot_id, P, 0.5)
 check("neither agrees rejects", not hit)
-# Fixed point: the output residual (16 px) and q_c's residual (16 px) disagree with the 10 px tile. Step 1:
-# q = 100.5 + 0.7 * ((100.5 - 8) - 100.5) = 94.9, where the residual 6.6286 px also disagrees (distance 3.37 > 2.5).
-# Step 2: q = 94.9 + 0.7 * ((100.5 - 3.3143) - 94.9) = 96.5, where 10 px agrees. Accepted at 96.5.
+# Fixed point: the output residual (16 px) and q_c's residual (0, background) disagree with the 10 px tile.
+# Step 1: r at own is 16, q = 100.5 + 0.7 * (0.5 * 16) = 106.1 (texel 106), where the residual 16 px disagrees
+# (distance 6 > 2.5). Step 2: q = 106.1 + 0.7 * ((100.5 + 8) - 106.1) = 107.78 (texel 107), where 10 px agrees.
+# Accepted at 107.78.
 def field(p):
-    if p == own or p[0] == 95:
+    if p[0] == 105:
+        return (0.0, 0.0)
+    if p[0] in (100, 106):
         return (16.0, 0.0)
-    if p[0] == 94:
-        return (6.6286, 0.0)
-    if p[0] == 96:
+    if p[0] == 107:
         return (10.0, 0.0)
     return (0.0, 0.0)
 hit, q = rg_mc(own, pf, from_uv, tile_r, field, extent, pars_nocam, (0.0, 0.0), rot_id, P, 0.5)
-check("fixed point accepts on the second step", hit and abs(q[0] - 96.5) < 0.01)
-# One step only would stop at 94.9 with a residual that disagrees: not accepted when 94.9 still holds 16 px.
+check("fixed point accepts on the second step", hit and abs(q[0] - 107.78) < 0.01)
+# One step only would stop at 106.1 with a residual that disagrees: not accepted when 107 still holds 16 px.
 def field_onestep(p):
-    if p == own or p[0] == 95:
+    if p[0] in (100, 106, 107):
         return (16.0, 0.0)
-    if p[0] == 96:
-        return (10.0, 0.0)
-    return (16.0, 0.0)
+    return (0.0, 0.0)
 hit, q = rg_mc(own, pf, from_uv, tile_r, field_onestep, extent, pars_nocam, (0.0, 0.0), rot_id, P, 0.5)
-check("fixed point rejects when the landing residual disagrees", not hit and abs(q[0] - 93.22) < 0.01)
-# Cap in the candidate and the steps: a 200 px tile residual with alpha 0.5 asks for 100 px, capped to 32 px.
+check("fixed point rejects when the landing residual disagrees", not hit and abs(q[0] - 107.78) < 0.01)
+# Cap in the candidate and the steps: a 200 px tile residual with alpha 0.5 asks for 100 px, capped to 32 px:
+# q_c = pf + 32 = 132.5 (texel 132), and the uncapped 232.5 (texel 232) is never read.
 seen = []
 
 
 def raw_big(p):
     seen.append(p)
-    if p[0] == 68:  # pf - 32 = 68.5 -> texel 68
+    if p[0] == 132:  # pf + 32 = 132.5 -> texel 132
         return (200.0, 0.0)
     return (0.0, 0.0)
 
 
 hit, q = rg_mc(own, pf, from_uv, (200.0, 0.0), raw_big, extent, (0.0, 0.0, 0.0), (0.0, 0.0), rot_id, P, 0.5)
-check("candidate capped to 32 px", hit and abs(q[0] - (pf[0] - 32.0)) < 1e-9 and (68, 100) in seen and (32, 100) not in seen)
+check("candidate capped to 32 px", hit and abs(q[0] - (pf[0] + 32.0)) < 1e-9 and (132, 100) in seen and (232, 100) not in seen)
+
+# End to end from a known moving object, in the direction DLSS uses (current to previous: the vector is the place in
+# the previous frame minus the place in this frame). Frame N-1 holds the object at x in [800, 840); frame N at
+# x in [812, 852): it moved 12 px to the right. A pixel on the object in frame N carries raw (-12, 0); the static
+# background carries (0, 0). The extra picture is half a game frame on (alpha = 0.5), so the object should be shown
+# at x in [818, 858), and the source for an output pixel on it is the object's place in frame N, 6 px to its left.
+OBJ_PREV = (800, 840)
+OBJ_NOW = (812, 852)
+MOVE = OBJ_NOW[0] - OBJ_PREV[0]  # +12 px a game frame to the right
+
+
+def object_frame_now(x):
+    return OBJ_NOW[0] <= x < OBJ_NOW[1]
+
+
+def raw_object(p):
+    return (-float(MOVE), 0.0) if object_frame_now(p[0]) else (0.0, 0.0)
+
+
+def residual_object(p):
+    return residual_at(p, raw_object, ext_pix, (0.0, 0.0, 0.0), (0.0, 0.0), rot_id, P)
+
+
+obj_px = [(x, y) for y in (100, 101) for x in range(OBJ_NOW[0], OBJ_NOW[0] + 32)]  # 64 samples, all on the object
+rt, act, ag, n = tile_gate([residual_object(q) for q in obj_px])
+check("moving object tile is active with the vector it really has", act and rt == (-float(MOVE), 0.0) and n == 64)
+
+# On the object (in both footprints): the source is the object's place in frame N, 6 px behind the output pixel.
+own = (820, 100)
+pf = (820.5, 100.5)
+hit, q = rg_mc(own, pf, (pf[0] / RG_W, pf[1] / RG_H), rt, raw_object, ext_pix, pars_nocam, (0.0, 0.0), rot_id, P, 0.5)
+check("moving object moves on the way it is going", hit and abs(q[0] - (pf[0] - 0.5 * MOVE)) < 1e-9 and abs(q[1] - pf[1]) < 1e-9)
+check("moving object source is on the object in frame N", hit and object_frame_now(int(q[0])))
+# Trailing strip (vacated behind the object): output agrees, the candidate is background in frame N (fill), not the object.
+own = (814, 100)
+pf = (814.5, 100.5)
+hit, q = rg_mc(own, pf, (pf[0] / RG_W, pf[1] / RG_H), rt, raw_object, ext_pix, pars_nocam, (0.0, 0.0), rot_id, P, 0.5)
+check("trailing strip takes the background behind the object", hit and abs(q[0] - (pf[0] - 0.5 * MOVE)) < 1e-9 and not object_frame_now(int(q[0])))
+# Leading strip (uncovered ahead of the object): the source agrees, the object's frame-N front edge is shown there.
+own = (856, 100)
+pf = (856.5, 100.5)
+hit, q = rg_mc(own, pf, (pf[0] / RG_W, pf[1] / RG_H), rt, raw_object, ext_pix, pars_nocam, (0.0, 0.0), rot_id, P, 0.5)
+check("leading strip takes the object's front edge", hit and abs(q[0] - (pf[0] - 0.5 * MOVE)) < 1e-9 and object_frame_now(int(q[0])))
+# Far from the object: background at p and at q_c, no candidate accepted, today's path stays.
+own = (950, 100)
+pf = (950.5, 100.5)
+hit, q = rg_mc(own, pf, (pf[0] / RG_W, pf[1] / RG_H), rt, raw_object, ext_pix, pars_nocam, (0.0, 0.0), rot_id, P, 0.5)
+check("background away from the object is left alone", not hit)
+
+# The same object with the camera turned (camera_motion_included set): the raw vector is the camera field plus the
+# object's own (-12, 0). The residual subtracts the camera field and the source is the same as without the turn.
+def raw_cam_object(p):
+    pf_ = (p[0] + 0.5, p[1] + 0.5)
+    qc_ = camera_q(pf_, (RG_W, RG_H), YAW, P)
+    c = (qc_[0] - pf_[0], qc_[1] - pf_[1])
+    return (c[0] - MOVE, c[1]) if object_frame_now(p[0]) else c
+
+
+def residual_cam_object(p):
+    return residual_at(p, raw_cam_object, ext_pix, (0.0, 0.0, 1.0), (0.0, 0.0), YAW, P)
+
+
+rt_c, act_c, ag_c, n_c = tile_gate([residual_cam_object(q) for q in obj_px])
+check("camera turn subtracted: object tile keeps its own vector", act_c and abs(rt_c[0] + MOVE) < 1e-9 and abs(rt_c[1]) < 1e-9)
+rc_behind = residual_cam_object((500, 100))
+check("camera turn subtracted: static background has no residual", rc_behind is not None and abs(rc_behind[0]) < 1e-9 and abs(rc_behind[1]) < 1e-9)
+own = (820, 100)
+pf = (820.5, 100.5)
+hit, q = rg_mc(own, pf, (pf[0] / RG_W, pf[1] / RG_H), rt_c, raw_cam_object, ext_pix, (0.0, 0.0, 1.0), (0.0, 0.0), YAW, P, 0.5)
+check("moving object with the camera turned moves on the way it is going", hit and abs(q[0] - (pf[0] - 0.5 * MOVE)) < 1e-9 and abs(q[1] - pf[1]) < 1e-9)
 
 print(f"RG-MC mirror: {len(RG_FAIL)} failed")
 print("OK" if (p95 <= 1.0 and not RG_FAIL) else "FAIL")
