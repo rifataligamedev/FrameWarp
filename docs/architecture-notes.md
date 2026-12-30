@@ -417,7 +417,13 @@ order of the table: `release_depth_copies` (b2, followed by `over_forget_objects
 `release_pass_objects` (d), `release_smear` (f), `release_hold_fallback` (g), `release_plain_layer` (h),
 `release_bare_hud` (i), `release_hud_debug` (j) and `release_device_record` (l). Stages (e) and (k) stay one line
 at the call site, and stages (0), (a), (b) and the pending-release handling stay in `release_device_objects`
-itself. The line numbers in the table are still the snapshot at `e5a1b24`.
+itself. Step 3 moved the picture-measured turn calibration out of `framewarp.cpp` into `src/calibration.cpp` and
+`src/calibration.h`: the `CAL_*` constants, `CalSlot`/`CalPending`/`CalSnap`/`CalState`, `g_cal` and every `cal_*`
+function. The calibration owns that state and reaches the card and the add-on through one binding
+(`CalibrationHost`: list device, fence, auto switch, turn per count, clock and barrier helper), made in
+`AddonInit` and in the camera test's `install_test_host`; its log line and saved setting still go through
+`host.h`. Stage (k) still calls `cal_forget_all()` in the same place and order. The line numbers in the tables are
+still the snapshot at `e5a1b24`.
 
 | Stage | Line | What happens | On failure |
 |---|---|---|---|
@@ -482,7 +488,7 @@ The waits must stay before step 6, and no release may be moved above step 5. The
 | Plain layer list/fence (`g_plain_list`, `g_plain_inside`, `g_plain_allocator[4]`, `g_plain_views[4]`, `g_plain_sent_of[4]`, `g_plain_fence`, counters) | Plain hand-over path | Stage (h) | |
 | Bare-HUD experiment (`g_bare_list`, `g_bare_allocator[8]`, `g_bare_views[8]`, `g_bare_sent_of[8]`, `g_bare_fence`, `g_bare_done`, `g_bare_in`, `g_bare_out`, `g_bare_like`, flags) | Bare-HUD experiment path | Stage (i) | |
 | HUD debug experiment (`g_hud_list`, `g_hud_allocator[4]`, `g_hud_views[4]`, `g_hud_sent_of[4]`, `g_hud_fence`, `g_hud_done`, `g_hud_in`, `g_hud_cand_copy`, `g_hud_out`, `g_hud_like`, flags, signature/pipeline, `g_hud_pipelines` map) | HUD debug path | Stage (j); `g_hud_pipelines` cleared under `g_hudlook_lock` | `hud_debug_clear()` is called separately in `on_destroy_device` and `on_init_swapchain`; it clears the debug record, not this experiment's pipeline objects |
-| Calibration (`cal_*`) | Picture-measured turn code | Stage (k) via `cal_forget_all()` | |
+| Calibration (`cal_*`, `g_cal`, in `src/calibration.cpp`) | Picture-measured turn code | Stage (k) via `cal_forget_all()` | Bound to the add-on's device, fence, auto switch, turn value, clock and barrier helper in `AddonInit` (and in `install_test_host` for the camera test) |
 | Device records (`g_list_device`, `g_game_device`, `g_device`) | During init / first sight of the device | Stage (l), only if they equal this device | `g_release_device` is reset in stage (m) |
 | Big readout (`g_big_device`, `g_big_texture`, `g_big_view`) | `draw_big` (lazily, 14265 onward) | `on_destroy_device` if `device == g_big_device` (14242-14246) | Not part of `release_device_objects`; cleared after the release succeeds. The GDI atlas behind it (`g_big`, built by `big_ready` via `g_big_once`) is process-lifetime and not device-bound |
 
