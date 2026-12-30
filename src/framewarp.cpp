@@ -2553,6 +2553,9 @@ static void mv_present_copy(uint32_t index, ID3D12CommandQueue *queue)
 		}
 		return;
 	}
+	// (The wait may have finished the card after the drain at the top of this call: analyse that slot's proof now,
+	// before its readback buffer is reused. After this the slot has no proof waiting.)
+	mv_proof_drain();
 	if (FAILED(g_mv_allocator[slot]->Reset()) || FAILED(g_mv_list->Reset(g_mv_allocator[slot].Get(), nullptr)))
 	{
 		frame.mv_fail = MV_FAILED;
@@ -2664,8 +2667,23 @@ static void mv_present_copy(uint32_t index, ID3D12CommandQueue *queue)
 		{
 			proof.seq = ++g_mv_proof_seq;
 			proof.ready = g_mv_sent;
+			// (The slot's old proof was drained above: nothing waiting is replaced here.)
 			g_mv_proofs[slot] = proof;
 		}
+		LeaveCriticalSection(&g_lock);
+		return;
+	}
+	// (The list did not close: nothing of it was handed to the queue, so the frame gets no copy. The list is let go
+	// and made again at the next tagged present.)
+	LeaveCriticalSection(&g_lock);
+	mv_forget_objects();
+	EnterCriticalSection(&g_lock);
+	frame_for(index).mv_fail = MV_FAILED;
+	static bool said_close = false;
+	if (!said_close)
+	{
+		said_close = true;
+		say("Frame Warp motion: the present copy's command list did not close; that frame gets no copy and the list is made again");
 	}
 	LeaveCriticalSection(&g_lock);
 }
