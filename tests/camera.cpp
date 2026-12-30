@@ -344,6 +344,7 @@ int main(int argc, char **argv)
 	test_cal_state();
 	test_cal_rate_change();
 	test_cal_fast_turn();
+	test_cal_rate_hold();
 	test_cal_from_picture();
 	test_shader_warp();
 	test_shader_warp_translation();

@@ -5,7 +5,9 @@ Base: main at 17f0c53 (the v1.0 batch is 580b09f, tag v1.0-beta; the build stays
 Read for this plan: the 30 Dec session log (Bright Memory: Infinite, 13:58:27-14:02:30, 6100 lines,
 ReShade.log next to the game's Binaries\Win64), docs/plan-v1.0.md (the check table and the rule for a missed
 target), src/framewarp.cpp (Axis, steady_recent, measured, the fit ring).
-Status: implemented in this commit (offline suite 42 PASS, local run). The play session has not been run yet.
+Status: implemented in this commit (offline suite 42 PASS, local run). The play session was run on 30 Dec
+(14:29:57-14:32:29): checks 1-8, 10 and 11 passed, 9 was missed (the rate window followed a fast-turn stretch;
+fixed in v1.2, see docs/plan-v1.2.md), 12 late hand-overs 4 of 5586 and held up 4.
 
 ## In plain words
 
@@ -70,7 +72,9 @@ frames, and no debt is kept beyond 5 degrees.
 ## What v1.1 does not do (left for the next batch, with the reason)
 
 - No change to the rate window, steady_recent (7 of the newest 8), the fit ring (said/did) or the verdict rules.
-- The rate swing after the scope-out at 14:00:39.8 (57 -> 90 degrees): the view read 90.0 but the camera turned
+- The rate swing after the scope-out at 14:00:39.8 (57 -> 90 degrees) and the same shape at 14:32:07.937 in
+  the v1.1 session (the window median voted a 0.70 stretch in): addressed in v1.2, see docs/plan-v1.2.md.
+  The swing was: the view read 90.0 but the camera turned
   at the scoped rate (about 0.033 deg a count) for 3.4 s, then at 0.076-0.084. The window median followed at
   14:00:44.695 (9 of 15 agree). The two frames before it were MISSED because the fit ring, still holding the
   0.033 samples, read 1.73 and 1.76 (over LONG_MOST = 1.6) and steady_recent did not hold yet. Clearing the fit

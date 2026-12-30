@@ -1387,20 +1387,26 @@ static void test_cal_state()
 	learn();
 	assert(a.known && a.trust == TRUST_MOST && a.bad == 0 && std::fabs(a.per_count - base) < 1e-12);
 	//    A fast turn the camera made 0.80 of, as Bright Memory: Infinite does on fast turns: short, left open, trust
-	//    kept, not counted as a miss. (The ninth fills the window with the short rate; the six after are foretold.)
+	//    kept, not counted as a miss. All fifteen are short and the rate in use stays the base rate (v1.2): the
+	//    window's middle turns to the short rate at the ninth sample (9 of 15 agree), but the fit ring (full at
+	//    32 samples: 23 at the base rate and 9 short at the ninth sample, 17 and 15 at the fifteenth) still holds
+	//    samples at the base rate, farther than 15% from the short middle, so the window does not vote. The fit
+	//    alone is 0.94 at the ninth sample and 0.91 at the fifteenth, within RATE_CLOSE of one: the ring's
+	//    agreement with the middle is what holds the vote back.
 	for (int i = 0; i < 15; i++)
 	{
 		const double counts = i % 2 ? -200.0 : 200.0;
 		measured(0, counts, 0.8 * base * counts, 90.0);
 	}
-	assert(a.trust == TRUST_MOST && a.bad == 0 && g_checks[0].missed == 0 && g_checks[0].short_of == 9 && g_checks[0].long_of == 0);
-	//    Every sample in the window short by the same 0.80 is a rate of its own: the window followed it, and a frame
-	//    at the first rate is long now, left open too.
-	assert(std::fabs(a.per_count - 0.8 * base) < 1e-12);
+	assert(a.trust == TRUST_MOST && a.bad == 0 && g_checks[0].missed == 0 && g_checks[0].short_of == 15 && g_checks[0].long_of == 0);
+	assert(std::fabs(a.per_count - base) < 1e-12 && a.said_count == 32);
+	//    Back at the base rate the frames are foretold again (not long), trust stays at its most, and the
+	//    window's middle is the base rate once more (the short middle is still voted down until then): no change.
 	const int long_before = static_cast<int>(g_checks[0].long_of);
-	for (int i = 0; i < 3; i++)
+	for (int i = 0; i < 9; i++)
 		measured(0, 200, base * 200, 90.0);
-	assert(a.trust == TRUST_MOST && a.bad == 0 && g_checks[0].missed == 0 && g_checks[0].long_of == long_before + 3);
+	assert(a.trust == TRUST_MOST && a.bad == 0 && g_checks[0].missed == 0 && g_checks[0].long_of == long_before);
+	assert(g_checks[0].short_of == 15 && std::fabs(a.per_count - base) < 1e-12 && a.said_count == 32);
 
 	// 10. A frame the camera turned the opposite way, or not at all, is still a miss, and two in a row still cut trust.
 	learn();
@@ -1451,9 +1457,10 @@ static void test_cal_state()
 	//     sway band the other way); then twelve fast same-way frames at 0.38 x base (counts 10..84). said_count
 	//     stays 0 through all the excluded frames; the fast frames are never MISSED, trust stays at its most, the
 	//     fit takes them (said_count 1..12), and none is held against the mouse: the first two are inside the
-	//     sway band and left open as to sway, the next five are short, and from the ninth frame the window votes
-	//     the fast rate (0.38 x base) the old way, so the last three are foretold. Two big opposite-sign frames
-	//     after that are still MISSED; two in a row cut 6.
+	//     sway band and left open as to sway, the next ten are short. The window's middle turns to the fast rate
+	//     at the ninth frame, but the fit is 0.38 there, away from one by more than RATE_CLOSE, so the window
+	//     does not vote and the rate stays the base rate (0.38 is not far enough below SHORT_MOST for the steady
+	//     takeover either). Two big opposite-sign frames after that are still MISSED; two in a row cut 6.
 	learn();
 	g_checks[0] = Checks{};
 	// (At 57: the guess by the view ratio, settled on samples at that guess; back to 90 the guess is the base again.)
@@ -1484,12 +1491,10 @@ static void test_cal_state()
 		measured(0, fast_counts[i], 0.38 * base * fast_counts[i], 90.0);
 		assert(a.said_count == i + 1);
 		assert(a.bad == 0 && a.trust == TRUST_MOST && g_checks[0].missed == missed_b && g_checks[0].long_of == long_b);
-		if (i < 8)
-			assert(std::fabs(a.per_count - base) < 1e-12);
-		else
-			assert(std::fabs(a.per_count - 0.38 * base) < 1e-12);
+		assert(std::fabs(a.per_count - base) < 1e-12);
 	}
-	assert(a.said_count == 12 && g_checks[0].short_of == short_b + 7 && g_checks[0].open == open_b + 2 && g_checks[0].missed == missed_b);
+	assert(a.said_count == 12 && g_checks[0].short_of == short_b + 10 && g_checks[0].open == open_b + 2 && g_checks[0].missed == missed_b);
+	assert(a.count == 15 && std::fabs(a.per_count - base) < 1e-12);
 	assert(a.trust == TRUST_MOST && a.bad == 0);
 	for (int i = 0; i < 2; i++)
 		measured(0, 60, -base * 60, 90.0);
@@ -1548,6 +1553,7 @@ static void test_cal_rate_change()
 		measured(0, counts, base * 57.0 / 90.0 * counts, 57.0);
 	}
 	assert(a.fov == 57.0 && a.settle == 0 && a.known && std::fabs(a.per_count - base * 57.0 / 90.0) < 1e-12);
+	const size_t mark_settle = test_lines.size();
 	for (int i = 0; i < FOV_SETTLE; i++)
 	{
 		const double counts = i % 2 ? -150.0 : 150.0;
@@ -1555,6 +1561,9 @@ static void test_cal_rate_change()
 	}
 	assert(a.fov == 90.0 && a.settle == 0 && a.known && a.trust == TRUST_MOST && a.bad == 0);
 	assert(std::fabs(a.per_count - 0.4 * base) < 1e-12 && a.count == FOV_SETTLE && a.said_count == 0);
+	//     The fit ring was emptied by the view change, so the settling frames have no fit yet and the window still
+	//     learns the new view's rate (v1.2: a vote is held back only once the fit ring holds 8 samples).
+	assert(cal_said_since(mark_settle, "Frame Warp rate: sideways 0.08850 -> 0.03540 deg a count, window median (8 of 8 agree); not fitted"));
 	//     Twelve frames at the true rate, counts -78 to -144. None is MISSED: before the window takes the rate
 	//     they are left open as long, and from the seventh (7 of the newest 8 samples agree on it) the rate is the
 	//     true one and the frames are foretold. The takeover says why and carries the fit, the calibration lines
@@ -1584,35 +1593,34 @@ static void test_cal_rate_change()
 	assert(cal_said_since(mark, "Frame Warp rate: sideways 0.03540 -> 0.08850 deg a count, steady recent samples (7 of 8 agree); not fitted"));
 	assert(cal_said_since(mark, "Frame Warp calibration: sideways") && cal_said_since(mark, ", fit +1.00 +/- 0.00 of 1"));
 
-	// (c) The return: ten frames at the old slow rate (0.4 x base). The window votes the slow rate back the old
-	//     way (9 of 15 agree at the ninth frame), with no trust lost: the frames before are left open as short,
-	//     the one after the vote is foretold.
+	// (c) A stretch at the old slow rate (0.4 x base) no longer votes the slow rate back (v1.2): the window still
+	//     holds the twelve samples of the turn back at the base rate, so its middle turns to the slow rate only
+	//     at the ninth frame (9 of 15 agree); the fit over the fit ring is 0.78 there, away from one by more
+	//     than RATE_CLOSE, and the ring's base-rate samples are far from the slow middle besides. Ten frames are
+	//     left open as short, none is missed or long, and the rate stays the base rate.
 	mark = test_lines.size();
 	const uint64_t short_c = g_checks[0].short_of;
 	for (int i = 0; i < 10; i++)
 	{
 		const double counts = i % 2 ? -100.0 : 100.0;
 		measured(0, counts, 0.4 * base * counts, 90.0);
-		if (i < 8)
-			assert(std::fabs(a.per_count - base) < 1e-12);
-		else
-			assert(std::fabs(a.per_count - 0.4 * base) < 1e-12);
+		assert(std::fabs(a.per_count - base) < 1e-12);
+		assert(a.trust == TRUST_MOST && a.bad == 0 && g_checks[0].missed == 0 && g_checks[0].long_of == long_a + 7);
+		assert(g_checks[0].short_of == short_c + i + 1);
 	}
-	assert(a.trust == TRUST_MOST && a.bad == 0 && g_checks[0].missed == 0);
-	assert(g_checks[0].short_of == short_c + 9);
-	assert(cal_said_since(mark, "Frame Warp rate: sideways 0.08850 -> 0.03540 deg a count, window median (9 of 15 agree); fit +"));
+	assert(!cal_said_since(mark, "window median") && !cal_said_since(mark, "steady recent samples"));
 
 	//     An opposite-sign frame inside a steady same-way stretch is still MISSED, and two in a row cut 6 and say so.
 	mark = test_lines.size();
 	measured(0, 60, -base * 60, 90.0);
-	assert(a.trust == TRUST_MOST && a.bad == 1 && g_checks[0].missed == 1 && std::fabs(a.per_count - 0.4 * base) < 1e-12);
+	assert(a.trust == TRUST_MOST && a.bad == 1 && g_checks[0].missed == 1 && std::fabs(a.per_count - base) < 1e-12);
 	measured(0, 60, -base * 60, 90.0);
 	assert(a.trust == TRUST_MOST - TRUST_CUT && a.bad == 0 && g_checks[0].missed == 2);
 	assert(cal_said_since(mark, "Frame Warp trust: sideways 24 -> 18, cut by two misses in a row"));
 
 	//     A foretold frame raises trust one and says so.
 	mark = test_lines.size();
-	measured(0, 100, 0.4 * base * 100, 90.0);
+	measured(0, 100, base * 100, 90.0);
 	assert(a.trust == TRUST_MOST - TRUST_CUT + 1 && a.bad == 0 && g_checks[0].missed == 2);
 	assert(cal_said_since(mark, "Frame Warp trust: sideways 18 -> 19, raised by a foretold frame"));
 
@@ -1623,12 +1631,12 @@ static void test_cal_rate_change()
 	assert(a.trust == TRUST_MOST - TRUST_CUT + 1 - TRUST_CUT && a.bad == 0);
 	assert(cal_said_since(mark, "Frame Warp trust: sideways 19 -> 13, cut by no counts"));
 	mark = test_lines.size();
-	measured(0, 150, 0.4 * base * 57.0 / 90.0 * 150.0, 57.0);
+	measured(0, 150, base * 57.0 / 90.0 * 150.0, 57.0);
 	assert(a.settle == FOV_SETTLE - 1 && a.trust == TRUST_MOST - TRUST_CUT + 1 - TRUST_CUT);
 	measured(0, 0, -0.5, 57.0);
 	assert(a.trust == TRUST_MOST - TRUST_CUT + 1 - TRUST_CUT && a.settle == FOV_SETTLE - 1 && a.bad == 0);
 	assert(cal_said_since(mark, "kept, no counts while settling"));
-	puts("PASS calibration rate change: a steady true rate takes the window over from a slow one at the seventh agreeing sample with no frame missed and no trust lost, the window votes an old slow rate back at the ninth sample, an opposite turn inside a stretch is still missed and two cut 6, and every trust and rate change and the fit say why (steady recent samples, window median, raised by a foretold frame, cut by two misses in a row, cut by no counts, kept, no counts while settling, fit)");
+	puts("PASS calibration rate change: a new view's settling frames still learn its rate through the window (the fit ring is empty), a steady true rate takes the window over from a slow one at the seventh agreeing sample with no frame missed and no trust lost, a stretch at the old slow rate no longer votes it back (the fit is away from one by more than RATE_CLOSE, the rate stays the base rate and the frames are left open as short), an opposite turn inside a stretch is still missed and two cut 6, and every trust and rate change and the fit say why (steady recent samples, window median, raised by a foretold frame, cut by two misses in a row, cut by no counts, kept, no counts while settling, fit)");
 
 	g_axis[0] = was_axis;
 	g_checks[0] = was_checks;
@@ -1718,6 +1726,118 @@ static void test_cal_fast_turn()
 	assert(a.trust == TRUST_MOST && a.owed == 0);
 
 	puts("PASS calibration fast turn: a turn with no counts that pays off what the counts foretold and the camera had not turned yet (the debt in Axis::owed) is kept with no trust cut and says so, a turn beyond the debt is cut and clears it, a turn the other way still cuts, the debt is capped at about 5 degrees and halved on every counted frame, and a field of view change clears it");
+
+	g_axis[0] = was_axis;
+	g_checks[0] = was_checks;
+	g_cal_samples[0] = was_samples;
+	g_look_hooked = was_look;
+}
+
+// --- v1.2: the window votes a new rate only while the camera turns what the counts foretold at the rate in use ---
+
+static void test_cal_rate_hold()
+{
+	const bool was_look = g_look_hooked;
+	g_look_hooked = false;
+	const Axis was_axis = g_axis[0];
+	const Checks was_checks = g_checks[0];
+	const uint64_t was_samples = g_cal_samples[0];
+	Axis &a = g_axis[0];
+	// 0.07847 degrees a count: the up/down rate in use after the scope-out guess at 14:31:53.978, 0.887 of the
+	// 0.0885 at which the 90-degree view had settled early in the session.
+	const double held = 0.07847 / 57.29577951308232;
+	const auto learn = [&](double rate) {
+		a = Axis{};
+		g_checks[0] = Checks{};
+		for (int i = 0; i < 32; i++)
+			measured(0, i % 2 ? -200.0 : 200.0, rate * (i % 2 ? -200.0 : 200.0), 90.0);
+	};
+
+	// 1. The shape of the 30 Dec session at 14:32:05.6-07.9: the camera turns what the counts foretold at the
+	//    rate in use, then for ten counted frames 0.70 of it (the record at 14:32:07.9: fit +0.70 +/- 0.10). The
+	//    window's middle turns to the short rate at the ninth frame and 9 of 15 agree, and the fit over the fit
+	//    ring is 0.97 there (within RATE_CLOSE of one), but the ring (full at 32 samples: 22 at the rate in use
+	//    and 10 short at the tenth frame) still holds the rate in use far from the short middle: no vote is
+	//    taken, the rate stays, every frame is left open as
+	//    short, none is missed and trust keeps its most.
+	learn(held);
+	g_checks[0] = Checks{};
+	assert(a.known && a.trust == TRUST_MOST && std::fabs(a.per_count - held) < 1e-12 && a.said_count == 24);
+	size_t mark = test_lines.size();
+	for (int i = 0; i < 10; i++)
+	{
+		const double counts = i % 2 ? -100.0 : 100.0;
+		measured(0, counts, 0.7 * held * counts, 90.0);
+		assert(std::fabs(a.per_count - held) < 1e-12);
+		assert(a.trust == TRUST_MOST && a.bad == 0 && g_checks[0].missed == 0 && g_checks[0].long_of == 0);
+		assert(g_checks[0].short_of == i + 1);
+	}
+	assert(a.count == 15 && a.said_count == 32);
+	assert(!cal_said_since(mark, "Frame Warp rate:") && !cal_said_since(mark, "Frame Warp trust:"));
+
+	// 2. The camera returns to the rate in use (ten frames). The window still holds the ten short samples and
+	//    turns its middle back to the rate in use only at the eighth frame (7 short and 8 of the rate in use);
+	//    until then (the first six frames: 10 of 15 agree on the short middle at frames 1 to 5, 9 at frame 6)
+	//    the short middle is not voted in because the fit ring still holds 10 short samples far from it and 22
+	//    at the rate in use (fit 0.97 to 0.96, within RATE_CLOSE of one). The rate stays, every frame is
+	//    foretold and trust keeps its most.
+	mark = test_lines.size();
+	for (int i = 0; i < 10; i++)
+	{
+		const double counts = i % 2 ? -100.0 : 100.0;
+		measured(0, counts, held * counts, 90.0);
+		assert(std::fabs(a.per_count - held) < 1e-12);
+		assert(a.trust == TRUST_MOST && a.bad == 0 && g_checks[0].missed == 0);
+	}
+	assert(g_checks[0].short_of == 10 && g_checks[0].long_of == 0 && g_checks[0].missed == 0);
+	assert(!cal_said_since(mark, "Frame Warp rate:") && !cal_said_since(mark, "Frame Warp trust:"));
+
+	// 3. A small change is still followed: 0.88 of the rate in use is within RATE_CLOSE of one (and the older
+	//    samples, 0.07847 to 0.06905, within 15% of it). At the eighth frame the window votes it in and the four
+	//    frames after are foretold; back at the earlier rate, eight frames are open long and the eighth votes
+	//    that back in, the ninth being foretold.
+	learn(held);
+	g_checks[0] = Checks{};
+	mark = test_lines.size();
+	const double close = 0.88 * held;
+	for (int i = 0; i < 12; i++)
+	{
+		const double counts = i % 2 ? -500.0 : 500.0;
+		measured(0, counts, close * counts, 90.0);
+		if (i < 7)
+		{
+			assert(std::fabs(a.per_count - held) < 1e-12);
+			assert(g_checks[0].short_of == i + 1);
+		}
+		else
+		{
+			// (The eighth frame is left open as short, then the window votes the new rate in.)
+			assert(std::fabs(a.per_count - close) < 1e-12);
+			assert(g_checks[0].short_of == 8);
+		}
+		assert(a.trust == TRUST_MOST && a.bad == 0 && g_checks[0].missed == 0 && g_checks[0].long_of == 0);
+	}
+	assert(cal_said_since(mark, "Frame Warp rate: sideways 0.07847 -> 0.06905 deg a count, window median (15 of 15 agree); fit +0.92"));
+	mark = test_lines.size();
+	for (int i = 0; i < 9; i++)
+	{
+		const double counts = i % 2 ? -500.0 : 500.0;
+		measured(0, counts, held * counts, 90.0);
+		if (i < 7)
+		{
+			assert(std::fabs(a.per_count - close) < 1e-12);
+			assert(g_checks[0].long_of == i + 1);
+		}
+		else
+		{
+			// (The eighth frame is left open as long, then the window votes the earlier rate back in.)
+			assert(std::fabs(a.per_count - held) < 1e-12);
+			assert(g_checks[0].long_of == 8);
+		}
+		assert(a.trust == TRUST_MOST && a.bad == 0 && g_checks[0].missed == 0 && g_checks[0].short_of == 8);
+	}
+	assert(cal_said_since(mark, "Frame Warp rate: sideways 0.06905 -> 0.07847 deg a count, window median (15 of 15 agree); fit +1.06"));
+	puts("PASS calibration rate hold: a stretch of turns at 0.70 of the rate in use is left open as short and does not vote the rate down (the fit ring holds samples at the rate in use, far from the short middle), the camera's return to the rate in use does not vote the leftover short middle in either while the ring holds the short samples, the rate stays through both, and a small change within RATE_CLOSE that every ring sample lies near is still voted in and voted back");
 
 	g_axis[0] = was_axis;
 	g_checks[0] = was_checks;

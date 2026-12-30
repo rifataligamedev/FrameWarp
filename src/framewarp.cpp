@@ -1197,12 +1197,25 @@ static const double SWAY = 0.0087;
 // or 0.033 degrees), and for seconds at a time by about 0.4 of it on one axis only. A frame like that is not a
 // miss to hold against the mouse: two of them in a row took 6 of 24 trust, four took it under the warp's 12,
 // and the layer then showed the game's own frames in between for as long as the mouse moved fast. Such a frame
-// is left open as short or long, trust neither raised nor cut; the window still learns the rate of a stretch
-// that lasts (it takes every sample of 6 counts or more, as before). It is held against the mouse only if over
-// the last frames the camera has turned by under this share of what the counts foretold or over that, which
-// says the mouse is not what turns it: the fit below under 0.3 or over 1.6. Read off a record of play: of 67
-// large samples at a settled rate, 47 were short by 0.80, 11 were foretold and 9 other.
+// is left open as short or long, trust neither raised nor cut, and the window no longer follows the stretch:
+// its vote on a new rate is taken only while the fit says the camera turned what the counts foretold at the
+// rate in use (see RATE_CLOSE). A rate far from that one (under SHORT_MOST or over LONG_MOST of it) still takes
+// over through steady_recent. A frame is held against the mouse only if over the last frames the camera has
+// turned by under this share of what the counts foretold or over that, which says the mouse is not what turns
+// it: the fit below under 0.3 or over 1.6. Read off a record of play: of 67 large samples at a settled rate,
+// 47 were short by 0.80, 11 were foretold and 9 other.
 static const double SHORT_MOST = 0.3, LONG_MOST = 1.6;
+// How near the fit must be to one for the window to vote a new rate: the fit ring (up to 32 samples, once it holds
+// 8) must say the camera turned what the counts foretold at the rate in use, within this share of it, and every
+// sample in the ring must lie within 15% of the middle being voted on (so a stretch the camera is in the middle
+// of, or has just left, cannot vote its share in while the ring still holds turns at the rate in use). An axis
+// still learning, or a new view whose fit ring has just been emptied, has no fit yet and votes as before. On the
+// 30 Dec session at 14:32:07.9 an up/down stretch at about 0.70 of the rate in use voted the rate from -0.07847
+// to -0.05392 degrees a count (fit +0.70 +/- 0.10); with this gate that vote is not taken. Without the second
+// part, ten frames at 0.7 of the rate in use voted the 0.7 rate at the ninth frame (fit 0.97, 9 of 15 agree),
+// and after the camera returned to the rate in use the rate stayed 0.7: the fit was 1.25, away from one, so the
+// window could not vote it back, and steady takeover needs a share over 1.6 or under 0.3.
+static const double RATE_CLOSE = 0.15;
 
 struct Checks
 {
@@ -1492,8 +1505,18 @@ static void measured(int which, double counts, double angle, double fov)
 			int agree = 0;
 			for (int i = 0; i < axis.count; i++)
 				agree += std::fabs(sorted[i] - middle) <= 0.15 * std::fabs(middle) ? 1 : 0;
-			// (A middle of nothing: the mouse is moving something that is not the camera, a menu's pointer.)
-			if (std::fabs(middle) > 2e-5 && agree * 10 >= axis.count * 6)
+			// (A middle of nothing: the mouse is moving something that is not the camera, a menu's pointer. A vote
+			// is taken only while the fit says the camera turns what the counts foretold at the rate in use and
+			// every sample in the fit ring lies within 15% of the middle voted on, or before the fit ring holds
+			// 8 samples of the axis or of the new view: see RATE_CLOSE.)
+			bool may_vote = true;
+			if (fitted)
+			{
+				may_vote = std::fabs(fit - 1) <= RATE_CLOSE;
+				for (int i = 0; i < axis.said_count && may_vote; i++)
+					may_vote = std::fabs(axis.did[i] / axis.said[i] - middle) <= 0.15 * std::fabs(middle);
+			}
+			if (std::fabs(middle) > 2e-5 && agree * 10 >= axis.count * 6 && may_vote)
 			{
 				const double was = axis.per_count;
 				const bool was_known = axis.known;
