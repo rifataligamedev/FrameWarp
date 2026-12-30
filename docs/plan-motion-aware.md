@@ -5,7 +5,10 @@ Base: main at a06666a (lifecycle work finished; offline suite 39 PASS, CI run 17
 Read for this plan: docs/research/single-frame-motion-aware-reprojection.md (the RG-MC note, 29 Dec 2026),
 src/framewarp.cpp (sl1::Constants, sl1_set_constants, sl1_set_tag, Taken, over_draw, warp_at_present),
 src/shaderwarp.cpp, src/shaderwarp_shader.inl, src/latewarp.h, tests/, docs/plan-v1.0.md.
-Status: plan only. No code or test has been changed.
+Status: implemented in cf070a2 (offline suite 41 PASS, CI run 19 green; the shader maths mirror ran only in CI).
+The play session has not been run: the test PC's GPU (GTX 1050 Ti) cannot run DLSS, and the motion vectors are
+only copied on a DLSS/DLSS-RR evaluate, so the three gates are blocked on that hardware for now. The experiment
+stays off by default.
 
 ## In plain words
 
