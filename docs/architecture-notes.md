@@ -1,0 +1,577 @@
+# Architecture notes: shared state, locks, atomics and teardown
+
+Status: verified snapshot of the code, not a design ideal and not a promise that the present structure is the
+best one. It exists so that changes to `src/framewarp.cpp` can be made without quietly breaking a rule that the
+file already keeps.
+
+- Verified against: `main` at commit `e5a1b24` (`Replay measured movement profiles through the option B predictor offline`).
+- Date of verification: 31 December 2026.
+- Scope: `src/framewarp.cpp` (14,868 lines at that commit). Other source files are mentioned only where they
+  carry their own locks or atomics that a reader of `framewarp.cpp` needs to know about.
+- Line numbers in this file are for that commit. They will drift. Function names, lock names and object names
+  are the durable references; use the line numbers only to find the code quickly.
+
+## How to read this file
+
+- **Verified** means checked directly in the source at that commit, and for lock order also checked with a
+  mechanical scan of every lock operation (token/brace-based, over-approximate). The checks and their limits
+  are described below.
+- **Assumed** means consistent with the code as read, but not proven: it depends on an external caller, a
+  threading convention, or a platform guarantee that this audit did not test.
+- **Uncertain / not verified** marks questions the audit could not answer. Do not build a refactor on one of
+  these without first checking the answer in the code or in a run.
+
+What was done: every `EnterCriticalSection` / `LeaveCriticalSection`, `lock_guard`, `AcquireSRWLock*` /
+`ReleaseSRWLock*` and `call_once` use in `src/framewarp.cpp` was matched and checked for imbalance and
+re-entry; lock spans were overlapped within each function and followed through calls to other functions in the
+same file; the result was closed transitively and checked for cycles. Atomics were read by declaration and
+by role. Teardown was read function by function.
+
+What was not done and cannot be concluded from this file:
+
+- The game was not run. No dynamic lock-order checker, ThreadSanitizer run, stress test or gameplay observation
+  was part of this audit.
+- Callbacks into the add-on from ReShade, D3D12, DXGI, NVIDIA NGX, Streamline 1.x, Detours, XInput or the raw
+  input subsystem are not modelled. Locks those libraries hold when they call the add-on, and callbacks that
+  may re-enter the add-on on the same or another thread, are outside the graph. A cycle that passes through
+  external code therefore cannot be ruled out by "no cycles found" below.
+- Wait relationships through OS objects (events, fences, thread handles, the COM ref-count of a device) are not
+  lock edges in the graph. They are described where they matter, but not included in the cycle check.
+- Where a function was only glanced at and its lock use copied from its signature or from a comment, the entry
+  says so. The most important uncertain items are collected at the end of each section.
+
+The audit found no imbalance, no same-function re-entry, and no lock-order cycle in the static graph. The three
+`return` statements that appear inside raw `EnterCriticalSection` spans are lambda returns (see Section 2.2),
+not early function exits.
+
+## 1. Execution contexts
+
+| Context | Started / owned by | Stopped / joined by | Work it does | Named locks seen on its paths |
+|---|---|---|---|---|
+| Game render thread(s), present thread and ReShade callbacks | The game and ReShade | The game; device and swap-chain callbacks | `on_set_frame_camera`, `on_set_constants`, `sl1_set_constants`, `on_init_swapchain`, `on_destroy_swapchain`, `on_present_inner`, `on_destroy_device`, `warp_at_present`, HUD passes | Most locks in the file; see Section 2 |
+| Raw input hook callbacks (on game threads) | The game's input path and this add-on's hooks | With the process | Raw input hook callbacks, `count_mouse_once`, `handed_out`, `rec` | `g_mouse_reads_lock`, `g_handout_lock`, `g_rec_lock` |
+| `mouse_thread` and the hidden message window | `start_mouse` (866; thread at 873), started once from `AddonInit` (14831) | Never in this file; process lifetime. The thread handle is closed right after the ready event (881) | Pumps `mouse_proc` for the hidden `FrameWarpMouse` window; harness messages and posted reports | No named lock in `mouse_thread` or `mouse_proc` was found |
+| `pad_thread` | `rec_flush` (582; detached `std::thread` at 588) when recording first starts | Detached; ends when recording ends | Reads the pad for the CSV record; calls `rec` | `g_rec_lock` through `rec` |
+| `over_thread` (the add-on's own layer) | `over_thread_start` (9992; `CreateThread` at 10007); called from `own_objects` (10164, 10215) and `AddonInit` (14769) | `over_thread_stop` (10018), called from `release_device_objects` stage (0) | Owns its window and swap chain; takes pictures from `g_queue_of_taken`, calls `over_draw`, draws and presents | `g_ngx_lock`, `g_late_lock` (through `over_draw` -> `aim_again`), `g_lock` / `g_next_lock` / `g_mouse_reads_lock` / `g_rec_lock` / `g_stick_lock` (through `aim_again`), `g_taken_lock` (queue pop only) |
+| `watch_the_card` | `own_objects` (10210), created after `g_sent_event` is made | `release_device_objects` stage (a): stop flag, event, 3 s wait, close handle | Waits on `g_sent_event`, follows fence `g_fence`, re-aims a gated frame through `aim_again`, records completion times and reports | `g_late_lock` around the gate re-aim; `g_lock`, `g_next_lock`, `g_mouse_reads_lock`, `g_rec_lock`, `g_stick_lock` through `aim_again` |
+| One-shot beep thread | `beep` (10561; `CreateThread` at 10566) | Ends after one `Beep` | Plays a beep; the handle is closed immediately | None |
+
+Notes:
+
+- `over_thread` does not call `over_draw` while holding `g_taken_lock`. The two guards in `over_thread` around
+  lines 9757 and 9789 only pop the queue; `take_plain` holds `g_taken_lock` only around its `push_back`
+  (8586-8588). This is why there is no `g_taken_lock -> g_ngx_lock` edge.
+- `aim_again` is documented `(Under g_late_lock.)` and is called only from `watch_the_card` (8213) and
+  `over_draw` (9397), each of which holds `g_late_lock` across the call.
+- `watch_the_card` creates its own local `finished` event (`CreateEventW`, 8176) and closes it when the loop
+  ends (8276).
+
+## 2. Locks
+
+### 2.1 Inventory
+
+Objects declared in `src/framewarp.cpp`:
+
+| Lock | Kind, declared | Guards (as used at this commit) | Taken at (key sites) |
+|---|---|---|---|
+| `g_trace_lock` | `CRITICAL_SECTION`, 256, initialised in `DllMain` | Writes/flushes of the trace file `g_trace` | `row` 301-303; `line` 10558-10560 (flush) |
+| `g_mouse_reads_lock` | `std::mutex`, 338 | The ring of reads the game has made of the mouse (`g_mouse_reads`, `g_mouse_reads_count`) | `mouse_read_at` 347-382; `count_mouse_once` 402-405 |
+| `g_rec_lock` | `std::mutex`, 464 | The CSV record's text buffer and the recording flag's supporting data | `rec` 482-483; `rec_flush` 582-583 and 601-602 |
+| `g_handout_lock` | `std::mutex`, 672 | The recent hand-outs of reports to the game (`g_handouts`) | `handed_out` 682-684; `warp_at_present` 11041 |
+| `g_lock` | `CRITICAL_SECTION`, 1129, initialised in `DllMain` | Frame records (`g_frames`), game depth records, device/queue records, HUD debug records, and helpers' small tables | Long spans: `on_set_frame_camera` 3231-3459, `on_set_constants` 3856-3992, `sl1_set_constants` 4217-4367, `line` 10270-10312. Many short guards in helpers, including 2022-2276, 3094-3100, 3536-3553, 4024-4138, 4417-4514, 6175-6189, 7030-7148, 7289-7401, 7984-7986, 10149-10151, 10737-10745, 10915-10918, 10932-10950, 10978-10981, 11716-11725, 11778-11784, 12061-12063, 12395-12399, 12573-12577, 12656-12659, 12661-12711, 13781-13788, 13799-13839, 14045-14053, 14250-14254, 14647-14653 |
+| `g_hud_rebuild_lock` | `SRWLOCK`, 1867, `SRWLOCK_INIT` | Serialises the once-only HUD shader rebuild decision and state (`g_hud_rebuilt`) | `hud_pipeline_wanted` 2335-2363 |
+| `g_seq_code_lock` | `std::mutex`, 2603 | The sequence-code table (`g_seq_*`) | `seq_pipeline_made` 2614; `seq_pipeline` 2652; `seq_write` 2784 |
+| `g_next_lock` | `std::mutex`, 2882 | The newest next-camera record (`g_next`) shared between game thread and warp side | `on_set_frame_camera` 3432-3439; `aim_again` 8123-8125; `warp_at_present` 11301 and 11315 |
+| `g_looked_lock` | `std::mutex`, 2993 | The look bookkeeping block (`g_looked`) and the pending/speed hand-over from the game's own look code | `on_look_turn` 3104; `on_set_frame_camera` 3235-3290; `line` 10292-10310 |
+| `g_stick_lock` | `std::mutex`, 3017 | The stick history ring (`g_stick`) | `stick_at` 3030; `on_set_frame_camera` 3387-3397 |
+| `g_planes_lock` | `std::mutex`, 3507 | The plane-camera record (`g_planes`) | `on_plane_cameras` 3572; `line` 10448-10451 |
+| `g_late_lock` | `CRITICAL_SECTION`, 5276, initialised in `DllMain` | The late-warp state at the gate (`g_gate`, `g_gates`, the per-slot `Own` being re-aimed) and the release of the watcher-read rings; `aim_next_camera` and `aim_again` are documented `(Under g_late_lock.)` | Long span `warp_at_present` 11637-11698; `open_gate` 7925-7930; `watch_the_card` 8209-8229 and 8236-8239; `over_draw` 9393-9400; `remake_own_objects` 10229-10240; `line` 10346-10351 and 10426-10429; `release_device_objects` stage (c) 14061-14074; `warp_at_present` 12277-12279 |
+| `g_burst_lock` | `std::mutex`, 7461 | The burst record of before/after pictures and its notes | `burst_record` 7525; `burst_write` 7531 |
+| `g_ngx_lock` | `std::mutex`, 8378 | Serialises the NVIDIA late-warp runtime's init, evaluate and release calls (`g_warp`) and protects the picture state handled by `over_draw` and `forget_picture` | `over_draw` guard from 9386; `forget_picture` guard from 10043; `g_warp.init` in `warp_at_present` 11452; `g_warp.evaluate` in `warp_at_present` 12122; `on_destroy_device` 14234-14237 (`g_warp.releaseDevice`) |
+| `g_taken_lock` | `std::mutex`, 8399 | The queue of pictures handed to the add-on's own layer (`g_queue_of_taken`) and the plain-picture hand-over | `take_plain` 8586-8588; `over_thread` queue pops 9757 and 9789; `forget_picture` 10064-10065; `warp_at_present` 12289-12291 |
+| `g_touched_lock` | `std::mutex`, 12925 | The "touched" present-analysis record (`g_touched_*`) | 12957, 13002, 13011 |
+| `g_hudlook_lock` | `std::mutex`, 13143 | The HUD look pipeline map (`g_hud_pipelines`) and its bookkeeping | Many short guards 13188-13345; `release_device_objects` stage (j) 14193-14195 |
+
+`std::once_flag g_big_once` (8775) guards `big_ready` (8777-8779): it builds the process-lifetime GDI atlas for
+the large on-screen readout exactly once. It takes no other named lock inside its callback, and it is not
+device-bound. It is outside the lock-order graph below.
+
+Outside `framewarp.cpp`:
+
+- `src/native_cameras.h` declares its own `std::mutex camera_lock` (line 7) and takes it in four functions
+  (49, 59, 76, 110). It is a leaf in that file as read. Whether any `framewarp.cpp` path calls those functions
+  while holding one of its own locks was not traced. Treat it as an unverified external edge.
+- `src/sl1hook.cpp` has atomics and counters but no named mutex in the code read. Its hooks call back into
+  `framewarp.cpp`; any locks the game, Streamline or Detours hold across those callbacks are unknown.
+- `src/base_cap.h`, `src/camera_profiles.h` and `src/pc_latency.h` carry atomics only. `shaderwarp.*` and
+  `latewarp.*` declare no lock or atomic of their own in the files read. None of these were included in the
+  lock-order closure.
+
+### 2.2 Matching and scoping
+
+Verified at this commit:
+
+- Every raw `EnterCriticalSection` in `src/framewarp.cpp` has a matching `LeaveCriticalSection` in the same
+  function and on every path as read; no imbalance was found.
+- No same-function re-entry was found: no lock is acquired a second time while already held in the same
+  function (including `lock_guard` in a raw span).
+- Three `return` statements sit lexically inside raw `EnterCriticalSection` spans:
+  `on_set_constants` 3929 (inside `g_lock` 3856-3992), `warp_at_present` 10949 (inside `g_lock` 10932-10950),
+  and `hud_debug_present` 12687 (inside `g_lock` 12661-12711). Each is a return from a lambda given to an
+  algorithm, not a return from the enclosing function. The enclosing function's `LeaveCriticalSection` is
+  still reached. Do not "clean these up" without checking the lambda boundary.
+- `g_lock` and `g_late_lock` are Win32 critical sections, so the same thread can re-enter them without
+  self-deadlock. That is a property of the lock type, not a licence to rely on re-entry: the audit found no
+  re-entry, and callbacks that might cause one were not modelled.
+
+### 2.3 Lock order (verified nesting edges)
+
+The following edges mean: while the outer lock is held by a thread, code it calls can take the inner lock.
+They are direct or call-edge relations; the transitive closure follows the table.
+
+| Outer (held) | Inner (then taken) | Evidence at this commit |
+|---|---|---|
+| `g_ngx_lock` | `g_late_lock` | `over_draw` holds `g_ngx_lock` (guard from 9386) and takes `g_late_lock` 9393-9400. `forget_picture` holds `g_ngx_lock` (guard from 10043) and calls `open_gate` (7925), which takes `g_late_lock` 7927-7930 |
+| `g_ngx_lock` | `g_taken_lock` | `forget_picture` guard from 10043 contains guard 10064-10065 |
+| `g_ngx_lock` | `g_lock`, `g_next_lock`, `g_mouse_reads_lock`, `g_rec_lock`, `g_stick_lock` | Through `over_draw` -> (`g_late_lock`) -> `aim_again`; see the `g_late_lock` rows below |
+| `g_late_lock` | `g_lock` | `watch_the_card` 8209-8229 and `over_draw` 9393-9400 hold `g_late_lock` and call `aim_again` (8038), which calls `aim_next_camera` (7980); `aim_next_camera` takes `g_lock` at 7984-7986 |
+| `g_late_lock` | `g_next_lock` | `aim_again` takes `g_next_lock` at 8123-8125; both callers hold `g_late_lock` |
+| `g_late_lock` | `g_mouse_reads_lock`, `g_rec_lock`, `g_stick_lock` | Through `aim_again`: `mouse_read_at` takes `g_mouse_reads_lock`; `rec` (called at 8152) takes `g_rec_lock`; `stick_at` takes `g_stick_lock` |
+| `g_lock` | `g_looked_lock` | `on_set_frame_camera` holds `g_lock` 3231-3459 and takes `g_looked_lock` 3235-3290. `line` holds `g_lock` 10270-10312 and takes `g_looked_lock` 10292-10310 |
+| `g_lock` | `g_stick_lock` | `on_set_frame_camera` guard 3387-3397 inside the `g_lock` span |
+| `g_lock` | `g_next_lock` | `on_set_frame_camera` guard 3432-3439 inside the `g_lock` span |
+| `g_lock` | `g_rec_lock` | `on_set_frame_camera` calls `rec` at 3414 and 3415 while holding `g_lock`; `rec` takes `g_rec_lock` at 482-483 |
+
+Transitive closure of the verified graph:
+
+- `g_ngx_lock` can be followed by `g_late_lock`, `g_lock`, `g_next_lock`, `g_mouse_reads_lock`, `g_rec_lock`,
+  `g_stick_lock` and `g_taken_lock`.
+- `g_late_lock` can be followed by `g_lock`, `g_next_lock`, `g_mouse_reads_lock`, `g_rec_lock` and
+  `g_stick_lock`.
+- `g_lock` can be followed by `g_looked_lock`, `g_stick_lock`, `g_next_lock` and `g_rec_lock`.
+- No outgoing edge was found from `g_trace_lock`, `g_hud_rebuild_lock`, `g_seq_code_lock`, `g_planes_lock`,
+  `g_burst_lock`, `g_touched_lock`, `g_hudlook_lock`, `g_handout_lock`, `g_looked_lock`, `g_stick_lock`,
+  `g_next_lock`, `g_rec_lock`, `g_mouse_reads_lock` or `g_taken_lock`. In this file they are leaves.
+- No cycle was found in this over-approximate graph. This is a statement about the static model, not a proof
+  about the running add-on; see the limits at the top.
+
+Note on `aim_again`: its two lock users are sequential, not nested with each other. `aim_again` first calls
+`aim_next_camera` (which takes and releases `g_lock`), and later takes `g_next_lock` (and calls `stick_at`,
+`mouse_read_at`, `rec`). Both happen under the caller's `g_late_lock`. Do not infer a `g_lock -> g_next_lock`
+edge from that path; the only `g_lock -> g_next_lock` edge is in `on_set_frame_camera`.
+
+### 2.4 Sequential, not nested
+
+These pairs can look like nesting when reading one function, but the first lock is released before the second
+is taken. They are not edges in the graph:
+
+- `warp_at_present`: `g_late_lock` 11637-11698, then `g_lock` 11716-11725. Earlier short `g_lock` guards
+  (10915-10918, 10932-10950, 10978-10981) and later ones (11778-11784, 12061-12063) are separate too.
+- `release_device_objects`: `g_lock` 14045-14053, then `g_late_lock` 14061-14074; `g_hudlook_lock` 14193 alone
+  in stage (j).
+- `line`: `g_lock` 10270-10312, then `g_late_lock` 10346-10351 and 10426-10429, then `g_planes_lock`
+  10448-10451, then `g_trace_lock` 10558-10560.
+- `on_destroy_device`: `g_ngx_lock` 14234-14237 (around `g_warp.releaseDevice()`), then `g_lock` 14250-14254.
+- `own_objects`: `g_lock` 10149-10151 only.
+- `forget_picture`: `g_ngx_lock` is held for the main body, and a nested `g_taken_lock` guard 10064-10065 is
+  taken and released inside it. (That one is an edge: `g_ngx_lock -> g_taken_lock`.)
+
+### 2.5 Hold lengths and sensitive spots
+
+These are not findings of a bug. They are the places where an extra call or an extra lock inside a span changes
+what other threads wait on.
+
+- `g_lock` is held across long spans: `on_set_frame_camera` 3231-3459 (229 lines), `on_set_constants` 3856-3992
+  (137 lines), `sl1_set_constants` 4217-4367 (151 lines). The present, look and Streamline hooks all contend
+  for it.
+- `g_late_lock` is held for 62 lines in `warp_at_present` (11637-11698), and around all of `aim_again` in
+  `watch_the_card` and `over_draw`. `aim_again` can in turn take `g_lock`, `g_next_lock`, `g_stick_lock`,
+  `g_mouse_reads_lock` and `g_rec_lock`.
+- `g_ngx_lock` is the outermost lock where it appears, and in `forget_picture` it is held across three fence
+  waits: `g_over_fence` / `g_over_sent` (up to 2000 ms), `g_plain_fence` / `g_plain_sent` (up to 2000 ms), and
+  `wait_for(g_sent)` (up to 2000 ms). On failure it returns without releasing anything and the waits are tried
+  again later. Do not add a path that takes `g_ngx_lock` while holding one of its inner locks.
+- `g_hud_rebuild_lock` is a single purpose lock around the once-only HUD shader rebuild. It is an SRW lock in
+  exclusive mode only in the code read.
+
+### 2.6 Uncertain in the lock picture
+
+- External callbacks may hold locks from ReShade, D3D12/DXGI, NGX, Streamline, Detours, XInput or the raw input
+  path while entering the add-on. Those are not in the graph.
+- `src/native_cameras.h`'s `camera_lock` is a leaf in its own file. Any call from `framewarp.cpp` into those
+  functions while one of the above locks is held was not traced, so no cross-file order is claimed.
+- `g_lock` and `g_late_lock` allow recursive acquisition by the same thread. The audit found no explicit
+  re-entry, but a callback could in principle cause one; this was not tested.
+- The edge `g_late_lock -> g_rec_lock` exists because `aim_again` calls `rec`. `rec` is a recorder: it only
+  writes when recording is on. The lock is still taken on every call when recording is off in the code read
+  (the guard is at the top of `rec`), so the edge is real, not conditionally absent.
+- Lock order was checked for the locks in this file only. A future edit that adds a lock acquisition inside a
+  callee can create a new edge without changing the caller. Re-run the check or update this section when
+  moving code.
+
+## 3. Atomics
+
+At this commit a text scan found 139 `std::atomic` declaration starts, which expand to 220 atomic objects
+(arrays and multi-declarator lines counted separately). The count is informational. What matters is that most
+of those objects are counters or settings, and only a small set carries thread-to-thread publication. This
+section groups them by that role.
+
+### 3.1 Release/acquire publication pairs
+
+For each row, the writer fills the data and then does a release store; the reader does an acquire load before
+reading the data. The release store is what makes the plain or relaxed writes above it visible.
+
+| Published data | Writer and store | Reader and acquire load | Notes |
+|---|---|---|---|
+| `g_arrived[]` (raw input reports and their sums) | `mouse_proc`, after filling the slot: `g_arrived_count.store(report, release)` at 737 and 787 | `rec_flush` 579 and 591; `on_set_frame_camera` 3297; raw input hooks 4784, 4835, 4955; `aim_again` 8068; `over_draw` 9538; `warp_at_present` 11036, 11133, 11249; `track_latency` 13676; `on_present_inner` 13692 (all `g_arrived_count.load(acquire)`) | The counter is computed as `g_arrived_count.load(relaxed) + 1` and then stored release (lines 714/737 and 776/787), not with a CAS. This relies on `mouse_proc` being the only writer at a time. That is assumed from the message-loop setup, not enforced by a lock. If a second writer path is ever added, this must become a CAS or move under a lock |
+| `g_mouse_reads[]` and its count | `count_mouse_once`: writes the slot under `g_mouse_reads_lock`, then `g_mouse_reads_count.store(count + 1, release)` at 405 | Unlocked readers in `warp_at_present`: acquire loads at 11093 and 11145. Locked readers (`mouse_read_at` 348, `count_mouse_once` 403) use relaxed loads inside the mutex | The mutex serialises writers and locked readers; the release/acquire pair covers the readers that do not take the mutex. Do not downgrade the store or the two 11093/11145 loads |
+| `g_release_device` and the "release pending" state | `release_mark_pending` 10118-10125 sets `g_release_device` (if empty), then `g_release_pending.store(true, release)`. Cleared with `release_pending.store(false, release)` at 10137 and 14208 after the release has finished | Acquire loads in `over_thread_start` 9994, `finish_release_pending` 10132, `warp_at_present` 10895, `release_device_objects` 13988 | This is the teardown handshake: while true, no new device objects may be made and the device kept in `g_release_device` stays alive for the next retry. `over_draw` also checks it relaxed at 8670 as a quick refusal next to `g_over_stop`; that check is not the ordering point |
+| `g_warp_report[64]` | Release stores: `watch_the_card` 8216 (next slot, selected report), submission path 12241, not-warped path in `on_present_inner` 13973 (clears slot 0) | Acquire load at 13696 (the lambda reading a slot's report) | The release/acquire pair orders the reader after the write of the slot that the report belongs to. The submission path also publishes through `g_sent_known` (below) |
+| `g_completed_us[64]` | `watch_the_card` 8233: release store of the time the fence for that sent frame completed | Acquire load at 13697 | Same slot layout as `g_warp_report`; read by the same present-side consumer |
+
+Adjacent but not a release/acquire pair:
+
+- `g_sent_known` (default order, i.e. seq_cst) plus `g_sent_event`: the submission path writes the sent-slot
+  rings (`g_sent_at_us`, `g_sent_simulated_us`, `g_sent_kind`, `g_sent_slot`, `g_sent_gate`,
+  `g_warp_report`), increments `g_sent`, stores `g_sent_known = g_sent` (12259; also 13975 in the not-warped
+  path), then calls `SetEvent(g_sent_event)`. `watch_the_card` waits on the event, checks `g_watch_stop`, then
+  loads `g_sent_known` (8183) and reads the slot arrays with default-order loads. The event supplies the
+  wait/wake ordering and the default seq_cst operations keep the slot reads defined. This is a handshake, not
+  a release/acquire pair. If someone ever weakens these to relaxed, they must first make `g_sent_known` a
+  release store and the watch-side load an acquire load.
+- `g_game_took` is a monotonic marker of the newest report the game has taken: `took` (642-648) raises it with
+  a `compare_exchange_weak` loop (default seq_cst), and readers use acquire loads (3092, 3278, 3297, 4118,
+  4331, 4835, 11036) or relaxed loads (644, 4805). It does not publish data of its own; it is the "how far the
+  game has read" index that pairs with `g_arrived_count`.
+- `g_sent_*[64]` slot arrays and `g_over_sent` are themselves default-order atomics used as indexes for fence
+  waits and watch slots. Their safety comes from the handshake above and from the fact that `watch_the_card`
+  is stopped before the slots are cleared in release stage (c).
+
+### 3.2 Stop flags, teardown flags and event handshakes
+
+- `g_watch_stop` (declared 7922): default-order load/store. Set true before stopping `watch_the_card` in
+  `release_device_objects` stage (a) (14016), cleared when the watcher has left (14099) and before creating it
+  (10209). The watcher checks it at 8181 and 8189. The stop is also woken by `SetEvent(g_sent_event)` (14018).
+- `g_over_stop` and `g_over_stop_event`: created and reset in `over_thread_start` (9992-10016); `over_thread_stop`
+  (10018-10032) sets the flag, signals the event, waits up to the given time, and on success closes the thread
+  handle, clears the handle and clears the flag. On timeout it leaves the flag, thread and handle in place for a
+  later retry. Stores are default order; the quick refusal in `over_draw` reads it relaxed (8670). The event is a
+  manual-reset event (`CreateEventW(nullptr, TRUE, FALSE, nullptr)`).
+- `g_release_pending`: see the publication table; it is also the "do not start or make anything new" flag.
+- `g_epoch` (declared 8379): incremented in `forget_picture` (10044) while `g_ngx_lock` is held. Pictures taken
+  for the add-on's layer store an epoch (8578, 9774, 12268) and are discarded when it no longer matches
+  (`over_draw` 9387, `over_thread` 9810). Readers use default-order atomic loads; the atomic is the safety net,
+  not a lock. Do not treat the epoch as making the picture's other fields safe to read without the existing
+  hand-over rules.
+- `g_over_drain_said`, `g_release_said_stage`: "say once" latches checked with `exchange` (9223, 9977; 14010,
+  14023, 14035). They only suppress duplicate log lines; they are not control flow for teardown.
+
+### 3.3 Config, tuning and mode flags
+
+These are atomic so that a writer on one thread (menu, config load, bootstrap, test file polling) and readers
+on another see a whole value. They are read with relaxed loads or default order, and no release/acquire pair
+is built on them in the code read. Changing one is not a synchronisation point.
+
+- Warp enable and mode: `g_on`, `g_gave_up`, `g_move`, `g_input_delay_ms`, `g_taken`, `g_batch_owned`,
+  `g_rec`, `g_pad_thread` (latch, see 3.5), `g_stick_on`, `g_gun_own`, `g_hold_hud`, `g_generic_on`,
+  `g_generic_auto`, `g_generic_dir`, `g_ahead_share`, `g_ahead_editing`, `g_bare_wanted`, `g_bare_test`,
+  `g_bare_nolay`, `g_bare_off`.
+- Tuning and test switches: `g_generic_turn`, `g_generic_fov`, `g_hud_show`, `g_hud_threshold`, `g_hud_view`,
+  `g_hud_pick`, `g_hud_save`, `g_fg_test`, `g_fg_mult`, `g_fg_most`, `g_fg_requested`, `g_fg_sizes[8]`,
+  `g_spaced`, `g_dlssg_asked`, `g_swap_test`, `g_smear`, `g_gun_metres`, `g_freeze`, `g_black`, `g_black_auto`,
+  `g_zoom_out`, `g_extra_fps`, `g_layer_test`, `g_layer_waitable`, `g_osd_hide`, `g_osd_big`, `g_menu_open`,
+  `g_over_showing`, `g_over_test`, `g_over_screen_up`, `g_over_test_exit_hold`, `g_over_test_stop_ms`,
+  `g_test_wait_fail`, `g_fallback_untrusted`, `g_gave_up`.
+- Display/bootstrap values written by the add-on and read elsewhere: `g_fps_base`, `g_fps_game`,
+  `g_fps_shown`, `g_osd_trusted`, `g_osd_game_ms`, `g_osd_warp_ms`, `g_back_width`, `g_back_height`,
+  `g_hud_format`, `g_game_cover`.
+- Identity and handles: `g_present_thread`, `g_camera_thread`, `g_game_window`, `g_game_mouse_window`,
+  `g_over_window`, `g_game_mouse_flags`. See also 3.6 for raw pointer atomics.
+- Status flags with a relaxed reader: `g_taken`, `g_batch_owned`, `g_raw_readers`, `g_raw_buffer_used`,
+  `g_raw_batch_readers`, `g_raw_other_readers`, `g_presenting`, `g_hud_format`.
+
+Some of these also feed logging or counters (for example `g_gave_up` gates the give-up message); that does not
+make them publication points. In particular, `g_taken` has no acquire load at 11133 or elsewhere: the acquire
+there belongs to `g_arrived_count` in the same expression.
+
+### 3.4 Counters and statistics
+
+These are atomic so concurrent increments and reads do not race. They do not order any other data and can use
+relaxed or default operations. They must not be used as evidence that another field is safe to read.
+
+- The large statistics blocks: `g_over` members (8405-8425: shown, warped, plain, same, busy, failed, taken,
+  dropped, timed, lag/wait sums and maxima, slot statistics, and so on), `g_fg` (4542-4545: frame-generation
+  first/again counts, gaps, warped counts, threads), `g_hud_seen`/`g_hud_missed`/`g_hud_drawn`,
+  `g_ui_copied`/`g_ui_none`/`g_ui_unsure`/`g_ui_made_own`/`g_ui_made_worked`.
+- Per-area counters and last values: `g_presents`, `g_depth_copies`, `g_layer_copies`, `g_bare_frames`,
+  `g_bare_laid`, `g_bare_missed`, `g_hud_swapped[]`, `g_hud_pipes[]`, `g_hud_pipes_made[]`, `g_seq_count`,
+  `g_cameras`, `g_sl1_cameras`, `g_sl1_evals`, `g_sl1_present_marked_us`, `g_sl_frame_us`, `g_last_sl_camera_us`,
+  `g_smears`, `g_last_report_us`, `g_stick_us`, `g_stick_handed`, `g_stick_ahead`, `g_stick_warped`,
+  `g_game_delay_us`, `g_able_us`, `g_reach_us`, `g_late_count`, `g_late_sum_us`, `g_gates_forced`,
+  `g_lag_sum_us`, `g_lag_count`, `g_lag_most_us`, `g_behind_sum`, `g_game_frames`, `g_passed_on`, `g_kept_back`,
+  `g_pad_game_reads`, `g_pad_own_reads`, `g_seen_count`, `g_bare_frames`, `g_ui_layer_now`, `g_scene_now`,
+  `g_place_score`, `g_place_score_sl1`.
+- Accumulated mouse totals: `g_mouse_x`, `g_mouse_y` (relaxed `fetch_add` in `count_mouse_once`), and the
+  counted-report fields `g_counted_handle`, `g_counted_time`, `g_counted_dx`, `g_counted_dy` (written relaxed
+  under the once-per-report convention; see 3.6).
+- The `read`/reset counters `g_late_count`, `g_cameras`, `g_depth_copies`, `g_bare_frames`, etc. use `exchange`
+  to take and clear a value; that is a read-modify-write for the count, not a publication of other data.
+
+### 3.5 Once-only latches and small state machines
+
+- `g_hud_rebuilt` (1869): 0 unknown, then CAS to 1 for blocked/refused or store 2 for rebuilt inside
+  `hud_pipeline_wanted` (2353, 2359); read at 14420. It is under `g_hud_rebuild_lock` when changed.
+- `g_said_game_depth`, `g_said_game_format` (1957): exchange, log-once guards for messages about depth handling.
+- `g_shot` (699): `mouse_proc` stores 1 on the harness message (706); the present side takes it with
+  `exchange(0)` (13487). One-shot request flag.
+- `g_pad_thread` (493): `exchange(true)` in `rec_flush` (587) makes sure only one pad thread is created;
+  cleared at 559 when the pad thread ends.
+- `g_dlssg_asked`, `g_fg_sizes[]`, `g_fg_mult`, `g_fg_most`, `g_fg_requested`, `g_spaced`: frame-generation
+  experiment bookkeeping; exchanges/default stores where a value is handed across threads, but no release/acquire
+  publication of neighbouring data.
+- `g_latency_reset` (5333): exchange, latency-window reset request.
+- `g_shot`-style and logging latches local to functions: `ready` (1864, ready event wait), `g_sample_said`
+  (4372), `first` (4543), `passed` (4612), `refused` (4626), `last` (4686), `count` (4726). Also the `Generated`
+  and `Over` statistics members; see 3.4.
+- `g_warp_report` / `g_completed_us` are covered as publication pairs in 3.1. `g_sent_known` is the seq_cst
+  handshake value there.
+
+### 3.6 Raw pointer and handle atomics
+
+- `g_runtime` (`reshade::api::effect_runtime *`, 13376): stored/published with CAS in the overlay path; read by
+  the draw paths. It is an atomic pointer, not an owning reference; lifetime follows ReShade's runtime.
+- `g_reflex_sleep` (`ReflexSleep *`, 2809), `g_over_test_chain` (`IDXGISwapChain3 *`, 8633, test only),
+  `g_game_window` / `g_game_mouse_window` / `g_over_window` (`HWND`, 634 and 8376),
+  `g_game_mouse_flags` (`DWORD`, 635), `g_present_thread` / `g_camera_thread` (`DWORD`, 674 and 2946),
+  `g_over_test_stop_ms` (`DWORD`, 8637).
+- An atomic raw pointer does not keep the target alive and does not by itself make the target's fields safe.
+  The audit did not trace the lifetime of every one of these (for example how `g_over_test_chain` is cleared
+  relative to `on_destroy_device`, or who guarantees `g_reflex_sleep` is valid when read). Treat their lifetime
+  rules as **uncertain** and do not add a new raw pointer atomic without a clear lifetime owner. The window
+  handles are read early and often; they are stable for the process (the hidden message window) or for the
+  swap-chain lifetime, but that is an assumption from usage, not a lock-backed guarantee.
+
+### 3.7 Rules for atomics
+
+- A release store only helps if the matching reader uses an acquire load. Do not downgrade the pairs in 3.1.
+- A relaxed load of a published counter gives the number, not the data that the writer put before the release
+  store. If you need the data, use the acquire load at the same point.
+- If you add cross-thread publication, either put the whole multi-field object under an existing lock or add a
+  named release/acquire pair and list the data it publishes here. Do not add a new handshake with default-order
+  stores and then quietly change one side to relaxed.
+- Counters and statistics are not flags. Do not read a counter to decide whether an object is alive.
+- `compare_exchange` loops (for example `g_game_took` in `took`) are safe for multiple writers; the
+  `load(relaxed); ...; store(release)` pattern for `g_arrived_count` is not. Do not copy that pattern into a
+  path that can be entered from more than one thread.
+
+## 4. Teardown and device-bound ownership
+
+This section describes the current contracts; it does not claim that ownership is organised as cleanly as it
+could be. The rules are what an extraction must preserve.
+
+### 4.1 The contract in plain words
+
+1. Device-bound objects are created in `own_objects`, `remake_own_objects`, `over_objects`, `pass_heaps`, the
+   HUD rebuild paths, or lazily on the present/over threads, always on the device in `g_list_device` / `g_device`.
+2. `release_device_objects(native)` (13985-14215) is the single function that lets go of the objects made on
+   that device. It runs stages (0) through (m) in a fixed order. Stages (0), (a) and (b) can fail; on failure the
+   helper `release_mark_pending(native)` (10118-10125) records the unfinished release and the function returns
+   false without releasing anything else. Once a stage past (b) is reached, the remaining stages are straight
+   releases and the function finishes with `g_release_pending = false` and `g_release_device.Reset()`.
+3. `finish_release_pending()` (10130-10141) retries a previously failed release. It is called at the entry of
+   `own_objects` (10146), `remake_own_objects` (10224), `on_destroy_device` (14221), and from `warp_at_present`
+   (10895) before making a new device object. While `g_release_pending` is true, no code may make a new
+   device-bound object; `over_thread_start` (9994) and `over_objects` (8670) refuse, and `over_thread_stop` is
+   called with a zero wait on retries so a thread that has already left is reaped without a new wait.
+4. `forget_picture()` (10040-10099) is the wait-then-release step for everything tied to the picture and the
+   NVIDIA feature. It takes `g_ngx_lock` for its whole body. It bumps the epoch, opens the gates, waits for
+   the layer fence, the plain fence and the main sent fence (each up to 2000 ms in `fence_wait`/`wait_for`).
+   If any wait fails it logs once and returns false **before releasing anything**. Only after all waits succeed
+   does it clear `g_queue_of_taken` (under `g_taken_lock`), call `g_warp.releaseFeature()`, reset the picture
+   textures and look state, call `hold_hud_forget()`, and reset the before-picture arrays.
+5. `on_destroy_device(device)` (14218-14258) is the ReShade callback that orchestrates a device's end:
+   `finish_release_pending()`; `release_device_objects(native)` (return on false); `forget_picture()` (return on
+   false); `g_warp.releaseDevice()` under `g_ngx_lock`; clear `g_failures`/`g_gave_up`; clear the device-bound
+   big readout resource if it belongs to this device; `hud_debug_clear()`; under `g_lock` clear `g_game_depth`,
+   `g_barrier_next`, `g_barrier_notes`; reset `g_depth_copy`, `g_depth_copy_like`, `g_last_sl_camera_us`.
+6. `on_destroy_swapchain` (14673-14679) calls `forget_picture()` when `g_fence != nullptr`, ignoring its result.
+   A failed wait leaves the release pending for a later call. `on_init_swapchain` (14632-14663) is not a
+   release of device objects: it updates window/size/format, calls `hud_debug_clear()`, and under `g_lock`
+   retires the old game depth record.
+7. `AddonUninit` (14835-14841) clears the base cap target (`g_cap.target`), calls `sl1_shutdown()` and
+   unregisters the add-on. It does not itself call `release_device_objects` or `forget_picture`. This assumes
+   ReShade has already sent the device-destroy callbacks; that ordering is supplied by ReShade and was not
+   verified here.
+
+### 4.2 `release_device_objects`: stages in order
+
+Do not reorder these stages without proving the dependency the new order would create. The letters are in the
+comments in the source.
+
+| Stage | Line | What happens | On failure |
+|---|---|---|---|
+| (0) | 13999 | Stop `over_thread` with `over_thread_stop(retry ? 0 : stop_ms)` (`OVER_STOP_MS`, or the test override `g_over_test_stop_ms` when `g_over_test`) | Log once, `release_mark_pending(native)`, return false |
+| (a) | 14015 | Stop `watch_the_card`: set `g_watch_stop`, signal `g_sent_event`, wait up to 3000 ms, close `g_watch_thread` and clear it | Log once, `release_mark_pending(native)`, return false |
+| (b) | 14031 | `forget_picture()`: waits for the card and releases the picture and the NVIDIA feature | Log once, `release_mark_pending(native)`, return false |
+| (b2) | 14040 | Under `g_lock`: reset `g_depth[]`, clear `g_depth_like` and `g_depth_tag`, clear `g_retired`, set `frame.depth = -1` for all `g_frames`. Then `over_forget_objects()` (8641-8657): close/reset the layer list and allocator and its upload buffer/own slot, reset `g_over_queue`, `g_over_fence`, `g_over_sent = 0`, `g_over_tried = false` | None (straight release) |
+| (c) | 14056 | Under `g_late_lock`: reset `g_list`, `g_list_inside`, each `g_own[4]` (views, upload buffer/map, allocator, sent marker); reset `g_fence`, `g_gate`; close and clear `g_done` and `g_sent_event`; clear the 64-entry sent rings (`g_sent_at_us`, `g_sent_simulated_us`, `g_sent_gate`, `g_sent_kind`, `g_sent_slot`, `g_completed_us`, `g_warp_report`); set `g_sent = 0`, `g_sent_known = 0`, `g_gates = 0`, `g_watch_stop = false` | None |
+| (d) | 14100 | Reset the twelve pass signature/pipeline pairs: cover, mask, apart, unhud, stretch, gate, gate_cover, full_scene, layer_full_scene, swap, pq_scene, last. Set `g_passes_tried = g_passes = false` | None |
+| (e) | 14126 | Reset the back-bridge object (`g_back_bridge = BackBridge{}`) | None |
+| (f) | 14128 | Reset the edge smear pass: signature, pipeline, `g_smeared`, `g_smeared_like`, `g_smear_tried` | None |
+| (g) | 14134 | `hold_hud_forget()`, clear `g_hold_tried` / `g_hold_ok`, reset the hold signature and pipeline | None |
+| (h) | 14139 | Reset the plain layer list/fence: `g_plain_list`, `g_plain_inside`, four allocators/views and their sent marks, `g_plain_fence`, `g_plain_sent = g_plains = 0` | None |
+| (i) | 14150 | Reset the bare-HUD experiment: list, eight allocators/views and sent marks, `g_bare_fence`, close `g_bare_done`, reset `g_bare_in`/`g_bare_out`, `g_bare_like`, counters, `g_bare_failed` | None |
+| (j) | 14170 | Reset the HUD debug experiment: list, four allocators/views and sent marks, `g_hud_fence`, close `g_hud_done`, reset `g_hud_in`/`g_hud_cand_copy`/`g_hud_out`, `g_hud_like`, flags, signature/pipeline; clear `g_hud_pipelines` under `g_hudlook_lock` | None |
+| (k) | 14196 | `cal_forget_all()` (the picture-measured turn calibration) | None |
+| (l) | 14198 | Release the device record if it is this device: `g_list_device`, `g_game_device`, `g_device` | None |
+| (m) | 14205 | One log line; `g_release_said_stage = 0`; `g_release_pending.store(false, release)`; `g_release_device.Reset()`; return true | None |
+
+The early gate at 13988-13996 deserves its own note: if a release is already pending for a **different**
+device, `release_device_objects` logs and returns false without touching this device. It will be retried later
+through `finish_release_pending`. If the device is unknown (not in `g_list_device`, `g_game_device`, `g_device`
+or `g_release_device`), it logs and returns false without doing anything.
+
+### 4.3 `forget_picture` order
+
+Verified order at this commit:
+
+1. Guard `g_ngx_lock` for the full call.
+2. `g_epoch++` (invalidates pictures handed to the layer).
+3. `open_gate(g_gates)` (lets the game's work waiting at the gate proceed so the waits can finish).
+4. Wait for `g_over_fence` / `g_over_sent` (2000 ms), `g_plain_fence` / `g_plain_sent` (2000 ms), and
+   `wait_for(g_sent)` (2000 ms).
+5. If any wait fails: log once via `g_said_forget_wait` and return false with nothing released. Once a later
+   call succeeds the latch is cleared.
+6. Under `g_taken_lock`: clear `g_queue_of_taken`.
+7. `g_warp.releaseFeature()`.
+8. Reset `g_colour`, `g_output`, `g_cover`, `g_fg_apart`, `g_fg_cover`, `g_fg_layer`, `g_fg_scene`, the
+   `g_fg_like` and `g_fg_apart_of` markers, `g_frozen`, `g_depth_copy`, `g_depth_copy_like`, `g_codes`,
+   `g_look`, `g_look_like`, `g_codes_filled`.
+9. `hold_hud_forget()`.
+10. Reset `g_colour_before[2]`, `g_cover_before[2]`, `g_cover_gate_before[2]`, `g_scene_full_before[2]`,
+    `g_cover_gate`, `g_scene_full`, `g_cover_gate_like`, `g_full_like`, `g_picture_like`. Return true.
+
+The waits must stay before step 6, and no release may be moved above step 5. The call is made from
+`release_device_objects` stage (b), `on_destroy_device` after stage release, `on_destroy_swapchain`, and
+`remake_own_objects` (10226); all rely on the "false means nothing released" property.
+
+### 4.4 Who creates and who releases each device-bound group
+
+| Group | Made in | Let go in | Notes |
+|---|---|---|---|
+| `g_fence`, `g_gate`, `g_done`, `g_list` (+ `g_list_inside`), `g_own[4]` (views, upload buffer + map, allocator, sent marker), `g_sent_event`, watcher thread | `own_objects` (10143-10220) | Watcher: stage (a). List/slots/fences/events/rings: stage (c). `remake_own_objects` (10222-10244) lets go only of the list and the `g_own` slots under `g_late_lock`, then calls `own_objects` and `pass_heaps`; fences, events and the watcher stay | `own_objects` begins with `finish_release_pending()`. `g_list` is created on `g_own[0].allocator`, closed immediately, and is at rest closed when stage (c) runs |
+| Layer queue, layer fence, layer list, layer allocator, layer upload buffer (`g_extra_list`, `g_extra_allocator`, `g_extra_own`, `g_over_queue`, `g_over_fence`) | `over_objects` (8660 onward) | `over_forget_objects()` (8641-8657), called in stage (b2) | The layer thread was stopped in stage (0), so its objects are safe to release here |
+| `g_warp` (NVIDIA runtime feature and device) | `g_warp.init` lazily (under `g_ngx_lock`, 11452) and `g_warp.evaluate` (under `g_ngx_lock`, 12122) | Feature: `forget_picture()` step 7. Device: `on_destroy_device` under `g_ngx_lock` (14234-14237) | `forget_picture` waits for the card before `releaseFeature`; `releaseDevice` happens only after both `release_device_objects` and `forget_picture` succeed |
+| Picture and warp textures/state (`g_colour`, `g_output`, `g_cover`, `g_fg_*`, `g_depth_copy`, `g_codes`, `g_look`, before-picture arrays, `g_cover_gate`, `g_scene_full`, markers) | Present and HUD paths under `g_lock` / `g_late_lock`, and `forget_picture`'s own reset | `forget_picture()` steps 8-10; `g_depth_copy` also reset in `on_destroy_device` | `g_epoch` guards the layer's taken pictures. Stage (b2) separately clears the per-frame depth copies kept in `g_frames`, `g_depth`, `g_retired` because those are kept by size/format |
+| Game depth record (`g_game_depth`, `g_barrier_next`, `g_barrier_notes`) | Present / game-depth path under `g_lock` | `on_destroy_device` under `g_lock` (14250-14254); `on_init_swapchain` under `g_lock` (14647-14653) | Not released through `release_device_objects`; it is a plain record with ComPtr members |
+| Twelve pass pipeline/signature pairs | Lazily in the pass-building paths (`pass_heaps` and friends) | Stage (d) | Listed in the stage table. If a pass is added, add it to stage (d) and to this table; do not rely on a ComPtr destructor at process exit |
+| Back bridge (`g_back_bridge`) | Present / bridge path | Stage (e) | Plain struct of ComPtrs |
+| Smear pass | Smear path | Stage (f) | |
+| HUD hold fallback (`hold_hud_forget`, `g_hold_tried`, `g_hold_ok`, hold signature/pipeline) | HUD hold path | Stage (g) and inside `forget_picture` step 9 | `hold_hud_forget` is called from both places |
+| Plain layer list/fence (`g_plain_list`, `g_plain_inside`, `g_plain_allocator[4]`, `g_plain_views[4]`, `g_plain_sent_of[4]`, `g_plain_fence`, counters) | Plain hand-over path | Stage (h) | |
+| Bare-HUD experiment (`g_bare_list`, `g_bare_allocator[8]`, `g_bare_views[8]`, `g_bare_sent_of[8]`, `g_bare_fence`, `g_bare_done`, `g_bare_in`, `g_bare_out`, `g_bare_like`, flags) | Bare-HUD experiment path | Stage (i) | |
+| HUD debug experiment (`g_hud_list`, `g_hud_allocator[4]`, `g_hud_views[4]`, `g_hud_sent_of[4]`, `g_hud_fence`, `g_hud_done`, `g_hud_in`, `g_hud_cand_copy`, `g_hud_out`, `g_hud_like`, flags, signature/pipeline, `g_hud_pipelines` map) | HUD debug path | Stage (j); `g_hud_pipelines` cleared under `g_hudlook_lock` | `hud_debug_clear()` is called separately in `on_destroy_device` and `on_init_swapchain`; it clears the debug record, not this experiment's pipeline objects |
+| Calibration (`cal_*`) | Picture-measured turn code | Stage (k) via `cal_forget_all()` | |
+| Device records (`g_list_device`, `g_game_device`, `g_device`) | During init / first sight of the device | Stage (l), only if they equal this device | `g_release_device` is reset in stage (m) |
+| Big readout (`g_big_device`, `g_big_texture`, `g_big_view`) | `draw_big` (lazily, 14265 onward) | `on_destroy_device` if `device == g_big_device` (14242-14246) | Not part of `release_device_objects`; cleared after the release succeeds. The GDI atlas behind it (`g_big`, built by `big_ready` via `g_big_once`) is process-lifetime and not device-bound |
+
+Process-lifetime or not-per-device state:
+
+- `mouse_thread` and its hidden window (started once at `AddonInit` 14831) are not stopped by
+  `release_device_objects` or `on_destroy_device`. `AddonUninit` does not stop them either in the code read.
+- The base FPS cap's atomics live in `g_cap` (see `src/base_cap.h`); `AddonInit`/`AddonUninit` set
+  `g_cap.target`, and `on_present_inner` uses `g_cap.pace` in the no-marker game path (13953 onward). The cap is
+  not a device-bound object.
+- `g_hud_pipelines` is cleared in stage (j) under `g_hudlook_lock`; its other readers take the same lock.
+
+### 4.5 Rules for changing teardown
+
+- Do not reorder stages (0)-(m) without showing why every earlier stage is not a precondition for the later
+  one. The load-bearing order is: stop threads (0, a); wait for the card and release the picture (b); release
+  depth copies and the layer's own objects (b2); release the watcher-read rings and late-warp objects under
+  `g_late_lock` (c); release the remaining device objects (d)-(l); only then clear the pending flag (m).
+- A new device-bound object must have exactly one release site in `release_device_objects` (or in
+  `forget_picture` if it belongs to the picture, or in `on_destroy_device` if it is device-record-only) before
+  stage (m). Add it to the table above.
+- Any creator that can run while a release is pending must either call `finish_release_pending()` first or
+  check `g_release_pending` and refuse, as `over_objects` does at 8670.
+- Do not move a `Reset()`, `releaseFeature()`, `releaseDevice()` or `CloseHandle()` above the wait that proves
+  the card or thread is done with it.
+- Keep the three waits in `forget_picture` ahead of every release. A failed wait must release nothing and leave
+  the retry path working.
+- Stage (0) and stage (a) must leave the thread handles and flags in their pending shape on timeout, so that a
+  later call can reap them. Do not clear `g_over_stop` or `g_watch_stop` on failure.
+- `g_hud_pipelines` must be cleared under `g_hudlook_lock`. `g_own` and the sent rings must be cleared under
+  `g_late_lock` in stage (c), after the watcher has left and the gate is closed.
+- The twelve-pass list, the plain/bare/HUD experiment lists and the back bridge are device-bound GPU objects even
+  though they are declared as global `ComPtr`s. Process exit is not their release point.
+
+### 4.6 Uncertain in teardown
+
+- ReShade's ordering of `on_destroy_device`, `on_destroy_swapchain` and `AddonUninit` is assumed, not verified
+  here. `AddonUninit` does not perform device release itself.
+- The release retry path can be entered from a present (`warp_at_present` 10895) as well as from device
+  callbacks. The code is written for that, but no concurrency test of simultaneous retries was part of this
+  audit. `g_release_device` is a `ComPtr` written without a lock in `release_mark_pending` and reset in stage
+  (m); the code relies on stage (0)-(b) failure gating and the pending flag to keep that safe. Do not add a
+  second writer without checking that argument.
+- `g_over_test_stop_ms` (test-only) changes the stage (0) wait. Its lifetime and who writes it were not audited;
+  treat it as test-only state.
+- `mouse_thread`'s hidden window and thread are process-lifetime. Whether Windows always runs the mouse window
+  teardown or whether the process exit handles it was not audited.
+
+## 5. Section map of `src/framewarp.cpp`
+
+The file's own banner comments at this commit, for orientation. Line numbers drift; the titles are stable.
+
+| Line | Section |
+|---|---|
+| 110 | Streamline's structures (2.x layout) |
+| 209 | Streamline 1.x structures |
+| 252 | Time, log, trace |
+| 316 | The mouse, as the game reads it |
+| 409 | The mouse, as it arrives |
+| 445 | A record of the mouse and the frames |
+| 485 | The pad, for the record |
+| 915 | What is known of each frame |
+| 1161 | How far a mouse count turns the camera, measured |
+| 1571 | The frame's depth, copied |
+| 1728 | The picture without the HUD, and the HUD |
+| 1763 | The HUD, laid on last |
+| 1840 | The HUD's cover, from the game's own step |
+| 1881 | Depth and camera from a game that does not go through Streamline |
+| 1968 | The HUD experiment |
+| 2587 | A few frames' steps, in the order they are recorded |
+| 2801 | The game's calls into Streamline |
+| 2824 | Drawing ahead |
+| 2922 | The game's own look code |
+| 2995 | The stick |
+| 3467 | The cameras of the game's rendering planes |
+| 4159 | Streamline 1.x: what the hooks in `sl1hook.cpp` hand over |
+| 4978 | Import table entries |
+| 5201 | The warp, at the present |
+| 5911 | The bridge to a BGRA back buffer |
+| 6294 | The turn per mouse count, measured from the picture |
+| 7158 | A look at the warp itself |
+| 8324 | Frames of the add-on's own, between the game's |
+| 10602 | Holding the HUD still without the game's help |
+| 12346 | The HUD, laid on last: at the present |
+| 12492 | The HUD experiment: at the present |
+| 12902 | A look at how the game presents |
+| 13117 | A look at how the game draws its HUD |
+| 13491 | What the screens show |
+| 14681 | The add-on |
+
+## 6. Keeping this file true
+
+- When a change adds, removes or moves a lock, an atomic publication pair, a thread, or a device-bound object,
+  update this file in the same change. A stale ownership note is worse than none.
+- Prefer citing function names. If you update line numbers, update the "Verified against" commit and date at
+  the top and re-run the lock scan (matching, overlap, call-following, cycle check) rather than editing the
+  edges by hand.
+- Every new lock edge must either fit the existing order (outer before inner) or come with a new graph and a
+  reason. If a callee starts taking a lock it did not take before, its callers' edges change even though the
+  callers' text did not.
+- Any change to `release_device_objects` stage order, `forget_picture` wait order, or the pending-release
+  contract must be checked against Section 4 and called out in the commit message.
+- Keep this file and changed source ASCII.

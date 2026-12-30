@@ -53,6 +53,7 @@ several ways of doing the warp:
 | `docs/base-fps.md` | How the Base FPS cap works |
 | `docs/gtx-software-warp.md` | Software warp: games without Streamline, GPUs without Reflex 2 |
 | `docs/manual-install.md` | Manual installation |
+| `docs/architecture-notes.md` | `src/framewarp.cpp` shared state: threads, locks and lock order, atomics by role, device teardown rules (verified against `e5a1b24`) |
 | `docs/plan-upscaler-games.md` | Plan for games with upscaling / frame generation; Bright Memory: Infinite findings |
 | `docs/log-report-2026-12-26.md` | Analysis of one session log |
 | `installer/README.md` | The setup app and its tests |
