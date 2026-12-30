@@ -217,6 +217,41 @@ static void test_device_lifecycle()
 	g_depth_tag.size[1] = 36;
 	for (Frame &frame : g_frames)
 		frame.depth = 0;
+	// The motion-vector ring, its tile buffer, the capture picture and a pending tag: the same rule for all of them.
+	ComPtr<ID3D12Resource> mv_tagged = texture(DXGI_FORMAT_R16G16_FLOAT, 64, 36, D3D12_RESOURCE_FLAG_NONE);
+	assert(mv_tagged != nullptr && lifecycle_on(mv_tagged.Get(), device1.Get()));
+	mv_tagged->SetName(L"lifecycle tagged motion vectors");
+	for (ComPtr<ID3D12Resource> &mv : g_mv)
+	{
+		mv = texture(DXGI_FORMAT_R16G16_FLOAT, 64, 36, D3D12_RESOURCE_FLAG_NONE);
+		assert(mv != nullptr && lifecycle_on(mv.Get(), device1.Get()));
+		mv->SetName(L"lifecycle motion vector ring");
+	}
+	g_mv_like[0] = 64;
+	g_mv_like[1] = 36;
+	g_mv_like[2] = static_cast<uint64_t>(DXGI_FORMAT_R16G16_FLOAT);
+	g_mv_tag.texture = mv_tagged.Get();
+	g_mv_tag.state = static_cast<uint32_t>(D3D12_RESOURCE_STATE_COPY_SOURCE);
+	g_mv_tag.format = DXGI_FORMAT_R16G16_FLOAT;
+	g_mv_tag.size[0] = 64;
+	g_mv_tag.size[1] = 36;
+	g_mv_pending = true;
+	g_mv_pending_now.store(true, std::memory_order_relaxed);
+	g_mv_tiles = texture(DXGI_FORMAT_R32G32B32A32_FLOAT, 4, 3, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+	assert(g_mv_tiles != nullptr && lifecycle_on(g_mv_tiles.Get(), device1.Get()));
+	g_mv_tiles_like[0] = 4;
+	g_mv_tiles_like[1] = 3;
+	g_mv_tiles_like[2] = static_cast<uint64_t>(DXGI_FORMAT_R32G32B32A32_FLOAT);
+	g_cap_output = texture(DXGI_FORMAT_R8G8B8A8_UNORM, 64, 36, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+	assert(g_cap_output != nullptr && lifecycle_on(g_cap_output.Get(), device1.Get()));
+	g_cap_like[0] = 64;
+	g_cap_like[1] = 36;
+	g_cap_like[2] = static_cast<uint64_t>(DXGI_FORMAT_R8G8B8A8_UNORM);
+	for (Frame &frame : g_frames)
+	{
+		frame.mv = 0;
+		frame.mv_fail = MV_BAD_FORMAT;
+	}
 
 	puts("  device lifecycle 3b: depth copies in place");
 
@@ -254,8 +289,15 @@ static void test_device_lifecycle()
 			assert(g_depth[i] == nullptr && g_depth_like[i] == 0);
 		assert(g_depth_tag.texture == nullptr && g_depth_tag.state == 0 && g_depth_tag.size[0] == 0 && g_depth_tag.size[1] == 0);
 		assert(g_retired.empty());
+		// The motion-vector copies, the tile buffer, the capture picture and a pending tag are gone too.
+		for (int i = 0; i < 3; i++)
+			assert(g_mv[i] == nullptr && g_mv_like[i] == 0);
+		assert(g_mv_tag.texture == nullptr && g_mv_tag.state == 0 && g_mv_tag.format == DXGI_FORMAT_UNKNOWN && !g_mv_pending && !g_mv_pending_now.load());
+		for (int i = 0; i < 3; i++)
+			assert(g_mv_tiles_like[i] == 0 && g_cap_like[i] == 0);
+		assert(g_mv_tiles == nullptr && g_cap_output == nullptr);
 		for (const Frame &frame : g_frames)
-			assert(frame.depth == -1);
+			assert(frame.depth == -1 && frame.mv == -1 && frame.mv_fail == 0);
 		assert(g_bare_list == nullptr && g_bare_inside == nullptr && g_bare_fence == nullptr && g_bare_done == nullptr);
 		assert(g_bare_in == nullptr && g_bare_out == nullptr && g_bare_sent == 0 && g_bare_lists == 0 && !g_bare_failed);
 		for (int i = 0; i < 8; i++)
@@ -336,6 +378,14 @@ static void test_device_lifecycle()
 	assert(g_depth_tag.size[0] == 64 && g_depth_tag.size[1] == 36 && !g_retired.empty() && g_retired.back().second != nullptr);
 	for (const Frame &frame : g_frames)
 		assert(frame.depth == 0);
+	for (int i = 0; i < 3; i++)
+		assert(g_mv[i] != nullptr);
+	assert(g_mv_like[0] == 64 && g_mv_like[1] == 36 && g_mv_like[2] == static_cast<uint64_t>(DXGI_FORMAT_R16G16_FLOAT));
+	assert(g_mv_tag.texture == mv_tagged.Get() && g_mv_tag.state == static_cast<uint32_t>(D3D12_RESOURCE_STATE_COPY_SOURCE) && g_mv_pending && g_mv_pending_now.load());
+	assert(g_mv_tiles != nullptr && g_mv_tiles_like[0] == 4 && g_mv_tiles_like[1] == 3);
+	assert(g_cap_output != nullptr && g_cap_like[0] == 64 && g_cap_like[1] == 36);
+	for (const Frame &frame : g_frames)
+		assert(frame.mv == 0 && frame.mv_fail == MV_BAD_FORMAT);
 	assert(g_list != nullptr && g_fence != nullptr && g_gate != nullptr);
 	for (int i = 0; i < 4; i++)
 		assert(g_own[i].views != nullptr && g_own[i].buffer != nullptr && g_own[i].allocator != nullptr && g_own[i].map != nullptr);
@@ -364,6 +414,7 @@ static void test_device_lifecycle()
 	assert(chain1.Get() != nullptr);
 	puts("  device lifecycle 4e: dropping the tagged depth");
 	tagged.Reset();
+	mv_tagged.Reset();
 	puts("  device lifecycle 4f: dropping the test colour");
 	g_over_test_colour.Reset();
 	puts("  device lifecycle 4g: dropping device 1");

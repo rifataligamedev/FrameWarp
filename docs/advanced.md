@@ -46,6 +46,15 @@ The layer is paced to the screen's refreshes: each extra picture is handed over 
 - **RTSS and OBS Game Capture** can crash the extra window ([issue 1](https://github.com/chasmlol/reflex2-framewarp-reshade/issues/1)). FrameWarp blocks Extra frames when it detects these hooks. Close the conflicting tool and restart the game. For OBS try Display Capture or Window Capture.
 - The base FPS cap limits the game independently of this window. Late extra pictures may show wider edge smears during rapid turns.
 
+## Motion-aware extra pictures (experimental)
+
+An experiment for extra-layer pictures with the software warp only: when a game tags its motion vectors through Streamline 1.x (Bright Memory: Infinite does), the add-on can use them to shift moving parts of the picture in extra pictures. It is off by default and is not part of v1.0. Put the keys under `[FrameWarp]` in the ReShade config:
+
+- `ExtraMotionAware=1` turns the experiment on (default `0`).
+- `ExtraMotionCapture=1` also saves a pair of pictures (today's warp and the motion-aware warp of the same frame) for every 60th extra picture, with a CSV line of times and counters, under `%TEMP%\FrameWarp-motion-capture`. Off by default, and does nothing while `ExtraMotionAware` is off. The saved pictures are game frames.
+
+The path stays off for a picture when the vectors were not copied, are not a two-channel float format or not the picture's size, match no decode case, the picture is more than 0.6 game frames stale, or the camera moved, changed field of view, or the game set the reset, orthographic, 3D-vector or not-rendering flags. The ReShade log has a `Frame Warp motion` report line and the reason the path last fell back. The experiment is judged by a separate play session (data, performance and visual checks); the off state is the shipped behaviour.
+
 ## DLSS 5 startup helper
 
 Use this only for the [RenoDX DLSS 5 startup problem](../README.md#hdr-and-renodx). With Cyberpunk closed, place `00-FrameWarp-NGX-Compat.addon64` next to `FrameWarp.addon64` and `renodx-dlss5.addon64` in `bin\x64`. Keep all three filenames exactly as shown. The helper checks for Cyberpunk and these two add-ons by filename.
