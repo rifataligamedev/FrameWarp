@@ -1,0 +1,101 @@
+# Movement reprojection (camera translation in the warp): feasibility note
+
+*2026-12-30 - Bright Memory: Infinite (Streamline 1.x), GTX 1050 Ti 4 GB, 1920x1080 SDR, 60 Hz display, game about 30 fps; FrameWarp at 2b54e78. Planning note only: no source was changed and the game was not run for this note. References are to the reference project (chasmlol/reflex2-framewarp-reshade, main read 30 Dec 2026), this repository, and the two local session logs (27 Dec "session 10" in docs/research/streamline-framewarp-research.md; 30 Dec 20:34:18-20:36:49 ReShade.log).*
+
+**Bottom line.**
+
+- The reference project does not reproject pixels itself. Its **Movement** option warps a frame to the camera the game has **already made for its next frame**: the newest camera the game handed over through Streamline, with its position read from the game's own camera memory (a Cyberpunk 2077 hook). NVIDIA's Frame Warp runtime does the depth reprojection with that camera as the target. Nothing is predicted ("as it is, with nothing guessed ahead").
+- This fork already contains that same Movement code (inherited from the reference), and its software-warp shader already does depth reprojection with a moved camera (offline-tested). Both only do anything when a newer camera exists before the present.
+- In Bright Memory: Infinite there is no newer camera at the present. The 30 Dec log: the game's next camera was the target at **0 presents**, the gate waited 88 presents in one window for one, and "no next camera was handed over at 151" in the last two windows. Every warp took the one-step pure-turn path ("mapped in one step, with no depth read, for 150 frames"). The frame's own camera is handed over only 0.6-1.2 ms before the present.
+- So the reference's exact technique cannot be ported to this game as it is: there is no newer camera position to warp to. What is technically possible is warping to a **predicted** position (extrapolated from the last few camera_pos values). That is new, speculative code: it first needs camera_pos proved real and moving for this game, and the depth path measured at about 6-10 ms per frame on this card against 0.7-1.5 ms for today's pure turn.
+
+## 1. How movement reprojection works
+
+Reprojection with a camera that translates is the same backward mapping the warp already runs for a camera that only turns, with the translation added to the camera matrix:
+
+- For each output pixel, take its view ray in the target camera (position moved, orientation turned), and find which pixel of the rendered picture shows the same world point, using the rendered camera's matrices and the depth buffer to know how far along the ray that point is. Sample the colour there (bicubic in the shader).
+- A pure rotation does not need depth: every point on a ray stays on the rotated ray. A translation does: the pixel shift depends on the distance (parallax), so depth is required, and the one-step 'pure turn' shortcut is off.
+- Pixels the target camera sees that the rendered picture never drew are **holes** (disocclusion: things behind a nearer object, or the strip at the screen edge). A single old frame holds no information there. This is an information limit, not a shader optimisation.
+
+In this repository the shader's `reach()` (`src/shaderwarp_shader.inl:95-141`) does exactly this: one depth read at its own pixel, then three refinement steps through M / inverseM (M maps target clip to rendered clip, built in `Latewarp::buildMatrixBuffer`), a depth-agreement test that rejects a mismatch as a hole, and the pure-turn branch `flags.z` that needs no depth. Holes, and a dithered set of pixels near them, keep the picture's own pixel at its own place (`src/shaderwarp_shader.inl:152-196`).
+
+## 2. What the reference project does (source facts)
+
+- A menu checkbox **Movement** and config key `[FrameWarp] Movement`, default off; README: "Include first-person position changes on real frames" (README.md:49; `src/framewarp.cpp:1082-1087`, menu at 8326-8329).
+- The newest camera the game hands over is kept in `g_next` (serial, time, position): "Movement in the warp. NVIDIA's plugin's way: a frame is warped to the camera the game has made for its next frame, as it is, with nothing guessed ahead" (`src/framewarp.cpp:1853-1863`).
+- The position is read from the game's own camera object, hooked once per frame: `frame + 0x330`, three 32-bit fixed-point numbers at 1/131072 metre (`src/framewarp.cpp:2407-2420`). That hook is a Cyberpunk 2077 function found by its first bytes.
+- At the present, a first-person, non-generated frame with `g_set_frame_camera != null`, `frame.handed != 0` and a position-agreement score `g_place_score >= PLACE_ON` takes `moved = next.pos - frame.handed_pos` (through `stepped()`, which ignores steps under 0.1 mm or over 1 m) and is warped while the camera has moved in the last 150 ms (`src/framewarp.cpp:6561-6577`).
+- The warp itself is NVIDIA's runtime: `world_to_view_at(target, moved, aimed)` builds the target camera at the moved position and `Latewarp::buildMatrixBuffer` hands the two cameras to `nvngx_latewarp.dll`. At the card's gate the position is re-aimed to the newest handed camera the same way (`src/framewarp.cpp:4791-4812`).
+- The reference repository has no software warp of its own (no shaderwarp files): all of its warping, Movement included, is the RTX-only runtime, which cannot run on a GTX 1050 Ti.
+
+## 3. How the reference obtains the newer camera position
+
+From the game's own next camera, through two hooks that exist for Cyberpunk 2077 (Streamline 2.x):
+
+1. `slSetConstants` (upstream's `on_set_constants`) is called once per frame by the game, ahead of presenting; each call records the handed camera in `g_handed[]` with its position, and updates `g_next`.
+2. The game's camera hand-over function (`on_set_frame_camera`, found by a byte pattern, log text "the game's hand-over of its camera to the frame it draws (Cyberpunk 2077's...)") gives the camera object the position is read from.
+
+A confidence score (`g_place_score`, 0..60, on at 30) is fed by comparing the game's own `clip_to_prev_clip` matrix with the matrix built from the hand-over positions: the hand-over position must agree with what Streamline is told within 2 px plus 0.3 of the translation's own effect. Movement is first-person only and real frames only (generated frames excluded); third-person cameras are handled separately by camera profiles, not by Movement (upstream docs/advanced.md:17).
+
+Interpretation: "newer" here means a real camera the game had already produced before the present (Cyberpunk is a frame or two ahead in handing its camera to Streamline). It is not a prediction and does not extrapolate.
+
+## 4. What this repository already has
+
+- The same Movement code, inherited from upstream: config read (`src/framewarp.cpp:1604-1609`), `g_next` (2846-2856), the present block (11104-11123), the gate re-aim (7826-7856), the menu checkbox (14171-14175). On this game it never runs: the log at 20:34:20 says "this game's hand-over of its camera is not known (0 places like Cyberpunk 2077's): no drawing ahead", so `g_set_frame_camera` is null; and `frame.handed` / `handed_pos` are set only in the Streamline 2.x `on_set_constants` (3822 onwards), never in the 1.x `sl1_set_constants` (4143 onwards).
+- The Streamline 1.x path stores everything else a translation warp needs: `frame.pos` from `c.camera_pos` (the 1.x Constants field at 0x158), `has_pos`, axes, `view_to_clip`, FOV, `depth_inverted`, depth (through the depth tag), the gun mask (`gun_mask_wanted`, 7211), the HUD mark. The 1.x Constants also carry `clip_to_prev_clip`, which the add-on currently does not store; the place-agreement check (`g_placed`, 3879-3886) exists only in the 2.x path and is not computed for 1.x.
+- The 1.x path can already warp translation when the game hands over the next camera early: `newest_camera_after` (1120), `next_here` (11176), `moved = next.pos - frame.pos` through `stepped()` (11180-11185), and `pure_turn()` (1030-1046) already returns false when `moved` is non-zero, so the depth path runs. This is machinery only; in Bright Memory it never fired (next camera handed over at 0 presents).
+- Software warp shader: depth-based reprojection with translation, offline-tested on the WARP device (`tests/cal_tests.h:795`, `test_shader_warp_translation`: a moved camera followed through the depth loop against a plane's geometry, holes keep their own pixel, a pure turn runs with no depth texture). The offline test proves the maths, not in-game behaviour.
+
+## 5. What Bright Memory: Infinite gives us (log facts, 30 Dec 20:34:18-20:36:49)
+
+- Streamline 1.x: "its camera, depth and frames come through the add-on's hooks on sl.interposer.dll (the guessed camera stays off)".
+- "Frame Warp next camera (Streamline 1.x): ... the gate aimed at the next camera at 0 presents ... no next camera was handed over at 151" and "88 presents waited at the gate for one" (20:36:39, 20:36:44). The game does not produce the next frame's camera before presenting the current one.
+- The frame's own camera is handed over 0.6-1.2 ms before the present ("with mouse motion 0.6-1.2 ms newer than the frame's own", i.e. the mean of now - frame.simulated_us; frame.simulated_us is the sl1_set_constants call).
+- Every warped frame was a pure turn: "the camera's place was in the warp for 0 frames ... each pixel's ray was mapped in one step, with no depth read, for 150 frames" (20:36:44).
+- `camera_pos` from the game has never been seen to move: the camera went 0.0 cm a frame in all logged windows. The place check that would prove it does not run on the 1.x path, so there is **no evidence yet** that Bright Memory's `camera_pos` is real, or tracks walking; the player may simply have been standing still (sessions were mouse-look only).
+
+## 6. The gap and the three options
+
+| Option | Source of a newer position | Status on Bright Memory |
+|---|---|---|
+| A. Warp to the game's own next camera (the reference's exact method) | Next camera handed over before the present | Blocked: the game hands over none before present (0 of ~150 presents, all logged windows) |
+| B. Predict the next position | Extrapolate `frame.pos` from the last frames (constant velocity or a few-sample fit), at warp time and again at the gate | Technically fits the existing shader and warp path; new prediction code; risk of error on stops, turns, collisions, slopes; needs camera_pos verified |
+| C. Read the game's newer position from memory | Per-game hook (Cyberpunk's way) | Not general, fragile; not recommended |
+
+For B, what exists already: `world_to_view_at(target, moved, aimed)` and the depth shader handle a moved eye; `stepped()` limits a step to under 1 m; `pure_turn()` disables the one-step path; the gate re-aim at the card reads `own.pos` / `next.pos` (7826-7856). What is missing: the predicted position, its velocity history (from `frame.pos`), gating (first person only, moving only, not frozen, not generated), and evidence that the game's position is usable at all.
+
+## 7. What we would need from the game
+
+| Input | Have it on Bright Memory? | Note |
+|---|---|---|
+| Depth buffer | Yes | Through the Streamline depth tag (session 10: 1920x1080 or 960x540, internal resolution; the shader's `scaled()` maps picture pixels to it; 0 depth copies) |
+| Rendered camera view / projection | Yes | `view_to_clip` and axes from the 1.x Constants (no TAA jitter in them, per the SDK note) |
+| Rendered camera position | Handed over (camera_pos, 0x158) | Validity unverified; never seen to change in logs |
+| Newer camera position (the next frame's) | No | The game does not hand it over before present |
+| Camera velocity (for B) | Derivable only from past positions | Not handed over by the game |
+| First-person / gun exclusion | Partly | Gun mask path exists (`gun_mask_wanted`, mode First); profile detection is Cyberpunk-oriented, so first-person gating for 1.x needs thought |
+| HUD | Yes | Existing HUD mark / hold path |
+
+## 8. Major limitations
+
+- **Disocclusion.** Translation reveals regions the old frame never drew: the width of the hole behind a nearer surface is the parallax shift between it and the background. With the existing hole rule those pixels keep the old frame's pixel at the same place (the near object appears stretched by the shift; a dithered seam hides the line). Nothing is invented, and the hole is one frame old. For 30 fps, a 10 cm sideways step at 2 m distance moves a point by about atan(0.1/2) = 2.9 deg, some 48 px at 90 deg FOV (16.76 px/deg), while a 20 m background moves about 5 px: the hole behind a near object is on the order of 40 px (estimate from geometry, not measured).
+- **Moving objects** (enemies, particles, projectiles) are reprojected as if static, exactly as with rotation warps and with NVIDIA's runtime: they smear or ghost. Motion vectors would be needed to separate them, which is a different feature.
+- **Held weapon / hands.** Fixed to the camera, so they must stay excluded by the existing gun mask; first-person profile detection for 1.x is unverified.
+- **Prediction error (option B).** An extrapolated position overshoots on stops, jumps, stair steps and wall slides; predicted-through-wall positions have no collision check (the same class of error the docs already note for Draw ahead in third person).
+- **Screen edges.** Pixels the old picture cannot reach keep the edge colour or are smeared if Edge blur is set.
+- **HUD.** Handled by the existing HUD hold/mark path; transparent or animated HUD parts are as limited as today.
+- **Third person.** The reference's Movement is first-person only; third-person pivot/arm handling is a separate mechanism.
+
+## 9. Cost on a GTX 1050 Ti
+
+- The depth path is already measured on this card and game: before the pure-turn path, warps at 1080p took **5.8-10.2 ms** "finished after it was aimed" (session 10, 27 Dec; docs/research/streamline-framewarp-research.md:22,51), with depth at 960x540. That is the cost of one depth-based warp per frame (2.07 M pixels x about 10 depth loads and 16 colour loads per pixel at 1080p: the frame ring of 3 depth reads per `reach` plus two dithered probes each calling `reach`, plus the 16-tap bicubic).
+- Today's pure-turn warp on the same card: **0.7-1.5 ms** "finished after it was aimed" (at most 0.8-2.2), warped 150 frames in the 20:36:44 window (30 Dec log).
+- So a translation warp (predicted or not) would turn every walking frame back into the depth path: roughly **+5 to +9 ms of GPU work per frame** at 1080p on this card (measured difference for the same shader path, not a new measurement). At 30 fps (33 ms budget) that is the dominant cost of the feature; whether it costs frame rate depends on how GPU-bound the game is at the time. The research note's depth-path savings ideas (a hole mask written in a first pass so the probes read a flag instead of re-running `reach`; cheaper filtering) would lower this; none is implemented.
+- The prediction itself (a few `frame.pos` samples, 3 doubles) is negligible.
+
+## 10. Suggested order of work (for a future plan; no code yet)
+
+1. **Diagnostic dev build** (not shipped): log Bright Memory's 1.x `camera_pos` steps per frame (how often it moves, cm per frame while walking/running, noise while standing), store `clip_to_prev_clip` and run the 2.x place-agreement check on 1.x frames too. A 30 s walking log answers whether option B is possible at all and gives the real step sizes and how good a one-frame extrapolation would be.
+2. **Offline check**: replay those camera_pos samples through a small velocity predictor and compare predicted vs actual (pixel error at 2 m and 20 m); the shader already has `test_shader_warp_translation`; add an offline case with a two-frame predicted position if the numbers look usable.
+3. **Prototype behind a setting**, off by default: in the 1.x present block, while first person and the position has moved in the last ~150 ms, set `moved` from the predicted next position (gated: not frozen, not generated, not looking, step under 1 m, and only if the place check agrees), which switches the frame to the depth path; mark the feature in the log so the session can be judged ("camera's place was in the warp for N frames", "finished X ms after it was aimed", frame rate).
+4. Decide from a real session log: visual artefacts (holes at edges while strafing, weapon ghosting) against the measured frame-rate cost.
