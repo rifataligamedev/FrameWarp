@@ -1611,6 +1611,10 @@ static int g_cap_choice = 8000; // Menu preference, retained when the cap is off
 static std::atomic<bool> g_move{false};
 
 static std::atomic<bool> g_mv_aware{false}, g_mv_capture{false};
+// The readback proof every copied frame (ExtraMotionCapture 2 or more) instead of sampled (1).
+static std::atomic<bool> g_mv_proof_all{false};
+// Copies made with capture on since the present copy's objects were made (the sampling phase).
+static uint32_t g_mv_proof_seen = 0;
 
 static void load_movement()
 {
@@ -1619,12 +1623,15 @@ static void load_movement()
 }
 
 // The motion-aware experiment (extra-layer pictures only, software warp only): both default off, read once at start.
+// ExtraMotionCapture: 1 samples the readback proof (the first 16 copied frames, then every 8th); 2 or more
+// proves every copied frame.
 static void load_motion_aware()
 {
 	int aware = 0, capture = 0;
 	const bool on = reshade::get_config_value(nullptr, "FrameWarp", "ExtraMotionAware", aware) && aware != 0;
 	g_mv_aware.store(on, std::memory_order_relaxed);
 	g_mv_capture.store(on && reshade::get_config_value(nullptr, "FrameWarp", "ExtraMotionCapture", capture) && capture != 0, std::memory_order_relaxed);
+	g_mv_proof_all.store(on && capture >= 2, std::memory_order_relaxed);
 }
 // A check of the whole path without anyone at the mouse: with a file
 // framewarp-selftest.on next to the add-on, the first frames that have a
@@ -1764,6 +1771,8 @@ static uint32_t g_cap_pair = 0;
 static uint64_t g_cap_stamp = 0;
 static std::atomic<uint64_t> g_mv_copies{0}, g_mv_copies_eval{0}, g_mv_copies_present{0}, g_mv_tagged{0}, g_mv_stale{0};
 static std::atomic<uint64_t> g_mv_missing{0}, g_mv_old{0}, g_mv_ahead{0}, g_mv_wait_failed{0};
+// The present copy's own cost on the presenting thread: calls, their total time, the longest single call.
+static std::atomic<uint64_t> g_mv_present_calls{0}, g_mv_present_us_sum{0}, g_mv_present_us_most{0};
 static std::atomic<uint64_t> g_mv_reasons[MV_REASON_COUNT];
 static std::atomic<uint64_t> g_mv_cap_seen{0}, g_mv_cap_pairs{0}, g_mv_cap_active_sum{0}, g_mv_cap_tiles_total{0};
 static std::atomic<uint64_t> g_mv_cap_invalid{0}, g_mv_cap_samples{0};
@@ -2126,17 +2135,16 @@ static MvPlan mv_plan(const Frame &frame, const Frame &before, uint32_t index, b
 
 // The present copy's own objects (made lazily on g_device the first time a tag is copied at a present): a ring of
 // three allocators, one command list and a fence. The list runs on the game's present queue, after the game's
-// commands for the frame being presented and before the next frame's commands; the card's completion is waited
-// for on the allocator's slot three copies later. (See mv_present_copy.)
+// commands for the frame being presented and before the next frame's commands; a slot is only reset again once
+// the fence shows its last copy finished, and a present whose slot is still busy copies nothing and never waits.
+// (See mv_present_copy.)
 static ComPtr<ID3D12GraphicsCommandList> g_mv_list;
 static ID3D12CommandList *g_mv_inside = nullptr;
 static thread_local bool t_making_mv = false;
 static ComPtr<ID3D12CommandAllocator> g_mv_allocator[3];
 static uint64_t g_mv_sent_of[3] = {}, g_mv_sent = 0, g_mv_presents = 0;
 static ComPtr<ID3D12Fence> g_mv_fence;
-static HANDLE g_mv_done = nullptr;
 static bool g_mv_list_open = false, g_mv_objects_failed = false;
-static bool fence_wait(ID3D12Fence *fence, uint64_t value, HANDLE done, DWORD ms);
 
 // The proof's readback buffers (one for each allocator slot), the entry waiting for each, and the previous
 // analysed capture's sampled vectors for the changed comparison. (Under g_lock, except the atomics.)
@@ -2180,12 +2188,8 @@ static void mv_forget_objects()
 		allocator.Reset();
 	memset(g_mv_sent_of, 0, sizeof(g_mv_sent_of));
 	g_mv_sent = g_mv_presents = 0;
+	g_mv_proof_seen = 0;
 	g_mv_fence.Reset();
-	if (g_mv_done != nullptr)
-	{
-		CloseHandle(g_mv_done);
-		g_mv_done = nullptr;
-	}
 	g_mv_objects_failed = false;
 	memset(g_mv_read_like, 0, sizeof(g_mv_read_like));
 	for (int i = 0; i < 3; i++)
@@ -2323,7 +2327,7 @@ static void copy_mv(uint32_t index, ID3D12GraphicsCommandList *list)
 		g_mv_copies_eval.fetch_add(1, std::memory_order_relaxed);
 }
 
-// The present copy's own list, allocators, fence and wait event, made on g_device the first time they are needed.
+// The present copy's own list, allocators and fence, made on g_device the first time they are needed.
 static bool mv_objects()
 {
 	if (g_mv_list != nullptr)
@@ -2331,11 +2335,6 @@ static bool mv_objects()
 	if (g_mv_objects_failed || g_device == nullptr)
 		return false;
 	if (g_mv_fence == nullptr && FAILED(g_device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&g_mv_fence))))
-	{
-		g_mv_objects_failed = true;
-		return false;
-	}
-	if (g_mv_done == nullptr && (g_mv_done = CreateEventW(nullptr, FALSE, FALSE, nullptr)) == nullptr)
 	{
 		g_mv_objects_failed = true;
 		return false;
@@ -2474,12 +2473,23 @@ static int mv_proof_drain()
 	return analysed;
 }
 
+// True when this copied frame's vectors should be read back for the proof: with ExtraMotionCapture 1 the first 16
+// copied frames and then every 8th; with 2 or more every one. Under g_lock.
+static bool mv_proof_due()
+{
+	if (!g_mv_capture.load(std::memory_order_relaxed))
+		return false;
+	const bool due = g_mv_proof_all.load(std::memory_order_relaxed) || g_mv_proof_seen < 16 || (g_mv_proof_seen & 7) == 0;
+	g_mv_proof_seen++;
+	return due;
+}
+
 // At the present: the pending MVec tag whose frame is the frame being presented is copied into the ring on the
 // add-on's own list, submitted on the game's present queue after the game's commands for that frame and before
 // the next frame's. Runs on every present while ExtraMotionAware is on; with ExtraMotionCapture on, the same list
-// also copies the ring slot into a readback buffer for mv_proof_drain. Under no lock on entry: the lock is taken
-// only to read the tag and update the frame record, and the wait for the slot's last copy happens before it.
-static void mv_present_copy(uint32_t index, ID3D12CommandQueue *queue)
+// also copies the ring slot into a readback buffer for mv_proof_drain (sampled, see mv_proof_due). Under no lock
+// on entry: the lock is taken only to read the tag and update the frame record. Nothing here waits for the card.
+static void mv_present_copy_inner(uint32_t index, ID3D12CommandQueue *queue)
 {
 	if (!g_mv_aware.load(std::memory_order_relaxed) || queue == nullptr || g_device == nullptr || index == 0xFFFFFFFFu)
 		return;
@@ -2536,25 +2546,29 @@ static void mv_present_copy(uint32_t index, ID3D12CommandQueue *queue)
 		return;
 	}
 	const int slot = static_cast<int>(g_mv_presents % 3);
-	if (!fence_wait(g_mv_fence.Get(), g_mv_sent_of[slot], g_mv_done, 2000))
+	const uint64_t need = g_mv_sent_of[slot];
+	if (need != 0 && (g_mv_fence == nullptr || g_mv_fence->GetCompletedValue() < need))
 	{
-		// (The card is not done with this slot's last copy: nothing is reset, this frame gets no copy, and the
-		// next present tries the next slot.)
+		// (The card is not done with this slot's last copy: nothing is reset and nothing is waited for. The
+		// tag belongs to this frame only, so it is dropped; this frame gets no copy; the next present tries
+		// the next slot.)
+		g_mv_pending = false;
+		g_mv_pending_now.store(false, std::memory_order_relaxed);
 		frame.mv_fail = MV_FAILED;
 		LeaveCriticalSection(&g_lock);
 		g_mv_wait_failed.fetch_add(1, std::memory_order_relaxed);
-		static bool said_wait = false;
-		if (!said_wait)
+		static bool said_busy = false;
+		if (!said_busy)
 		{
-			said_wait = true;
-			say("Frame Warp motion: the card did not finish the present copy on slot %d within 2 s (sent %llu, completed %llu); that frame gets no copy (counted)",
-				slot, static_cast<unsigned long long>(g_mv_sent_of[slot]),
+			said_busy = true;
+			say("Frame Warp motion: the card had not finished the present copy on slot %d (sent %llu, completed %llu); that frame gets no copy and its tag is dropped (counted; not waited for)",
+				slot, static_cast<unsigned long long>(need),
 				static_cast<unsigned long long>(g_mv_fence != nullptr ? g_mv_fence->GetCompletedValue() : 0));
 		}
 		return;
 	}
-	// (The wait may have finished the card after the drain at the top of this call: analyse that slot's proof now,
-	// before its readback buffer is reused. After this the slot has no proof waiting.)
+	// (The card may have finished the slot's last copy after the drain at the top of this call: analyse that
+	// slot's proof now, before its readback buffer is reused. After this the slot has no proof waiting.)
 	mv_proof_drain();
 	if (FAILED(g_mv_allocator[slot]->Reset()) || FAILED(g_mv_list->Reset(g_mv_allocator[slot].Get(), nullptr)))
 	{
@@ -2573,7 +2587,7 @@ static void mv_present_copy(uint32_t index, ID3D12CommandQueue *queue)
 	if (ring >= 0)
 	{
 		g_mv_copies_present.fetch_add(1, std::memory_order_relaxed);
-		if (g_mv_capture.load(std::memory_order_relaxed))
+		if (mv_proof_due())
 		{
 			const uint32_t w = frame.mv_size[0], h = frame.mv_size[1];
 			const DXGI_FORMAT format = frame.mv_format;
@@ -2686,6 +2700,22 @@ static void mv_present_copy(uint32_t index, ID3D12CommandQueue *queue)
 		say("Frame Warp motion: the present copy's command list did not close; that frame gets no copy and the list is made again");
 	}
 	LeaveCriticalSection(&g_lock);
+}
+
+// The present copy, timed: how many presents called it and how long they took on the presenting thread (reported
+// with the motion vector counts). Nothing in it waits for the card.
+static void mv_present_copy(uint32_t index, ID3D12CommandQueue *queue)
+{
+	if (!g_mv_aware.load(std::memory_order_relaxed) || queue == nullptr || g_device == nullptr || index == 0xFFFFFFFFu)
+		return;
+	const uint64_t from = now_us();
+	mv_present_copy_inner(index, queue);
+	const uint64_t took = now_us() - from;
+	g_mv_present_calls.fetch_add(1, std::memory_order_relaxed);
+	g_mv_present_us_sum.fetch_add(took, std::memory_order_relaxed);
+	uint64_t most = g_mv_present_us_most.load(std::memory_order_relaxed);
+	while (took > most && !g_mv_present_us_most.compare_exchange_weak(most, took, std::memory_order_relaxed))
+		;
 }
 
 static void hudlook_tagged(void *list, ID3D12Resource *picture);
@@ -11990,9 +12020,13 @@ static void line(uint64_t presents)
 				if (reasons[i] != 0)
 					length += snprintf(each + length, sizeof(each) - length, "%s%s %llu", length != 0 ? ", " : "", MV_REASON_NAME[i], static_cast<unsigned long long>(reasons[i]));
 			say("Frame Warp motion vectors (extra-layer pictures, software warp only): the game tagged MVec %llu times (replaced before a copy %llu), copied "
-				"on DLSS evaluation %llu times and at the present %llu times; at the present: no tag %llu, tag of an earlier frame %llu, tag of a later frame %llu, slot wait failed %llu; "
+				"on DLSS evaluation %llu times and at the present %llu times; at the present: no tag %llu, tag of an earlier frame %llu, tag of a later frame %llu, slot busy %llu; "
 				"extra pictures: %s; capture pairs %llu",
 				tagged, stale, copies_eval, copies_present, missing, old, ahead, wait_failed, any != 0 ? each : "none counted", pairs);
+			const uint64_t present_calls = g_mv_present_calls.exchange(0), present_sum = g_mv_present_us_sum.exchange(0), present_most = g_mv_present_us_most.exchange(0);
+			if (present_calls != 0)
+				say("Frame Warp motion present copy: %llu presents took %.3f ms on average and %.3f ms at most for the add-on to build and queue the list (the card's work is not waited for)",
+					present_calls, present_sum / 1e3 / present_calls, present_most / 1e3);
 			if (pairs != 0)
 				say("Frame Warp motion capture: %llu pairs; active tiles %.1f%% on average (%llu of %llu); of the raw vector samples, %.2f%% were invalid or not finite",
 					pairs, tiles != 0 ? 100.0 * active / tiles : 0.0, active, tiles, samples != 0 ? 100.0 * invalid / samples : 0.0);

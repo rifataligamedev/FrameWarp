@@ -283,11 +283,19 @@ static void test_motion_aware_parts()
 	test_motion_aware = 1;
 	test_motion_capture = 1;
 	load_motion_aware();
-	assert(g_mv_aware.load() && g_mv_capture.load());
+	assert(g_mv_aware.load() && g_mv_capture.load() && !g_mv_proof_all.load());
+	test_motion_aware = 1;
+	test_motion_capture = 2;
+	load_motion_aware();
+	assert(g_mv_aware.load() && g_mv_capture.load() && g_mv_proof_all.load());
+	test_motion_aware = 0;
+	test_motion_capture = 2;
+	load_motion_aware();
+	assert(!g_mv_aware.load() && !g_mv_capture.load() && !g_mv_proof_all.load());
 	test_motion_aware = -1;
 	test_motion_capture = -1;
 	load_motion_aware();
-	assert(!g_mv_aware.load() && !g_mv_capture.load());
+	assert(!g_mv_aware.load() && !g_mv_capture.load() && !g_mv_proof_all.load());
 
 	puts("PASS motion-aware parts: decode case, alpha, rotation, mv_plan gate and order, settings load path");
 	fflush(stdout);
@@ -1073,7 +1081,7 @@ static void test_motion_aware_present()
 
 	// 10. Let go: the present copy's own objects and the proof's readbacks are released with the ring.
 	mv_forget_objects();
-	assert(g_mv_list == nullptr && g_mv_fence == nullptr && g_mv_done == nullptr && g_mv_inside == nullptr && !g_mv_list_open);
+	assert(g_mv_list == nullptr && g_mv_fence == nullptr && g_mv_inside == nullptr && !g_mv_list_open && g_mv_proof_seen == 0);
 	for (int i = 0; i < 3; i++)
 		assert(g_mv[i] == nullptr && g_mv_allocator[i] == nullptr && g_mv_read[i] == nullptr && !g_mv_proofs[i].pending);
 	assert(g_mv_sent == 0 && g_mv_presents == 0 && !g_mv_proof_prev_valid);
@@ -1084,6 +1092,28 @@ static void test_motion_aware_present()
 	mv_present_copy(57, q);
 	wait_copy();
 	assert(g_mv_list != nullptr && g_mv_fence != nullptr && frame_for(57).mv == 57 % 3 && frame_for(57).mv_fail == 0);
+
+	// 11. A slot whose last copy the card has not finished is not waited for: the frame gets no copy, the waiting
+	//     tag is dropped and counted, nothing is submitted and the next present tries the same slot again.
+	{
+		const int slot = static_cast<int>(g_mv_presents % 3);
+		g_mv_sent_of[slot] = g_mv_sent + 1000;  // (as if that slot's last copy were still running)
+		const uint64_t sent_before = g_mv_sent, presents_before = g_mv_presents, copies_before = g_mv_copies_present.load();
+		g_sl1_constants_frame.store(58);
+		sl1_set_tag(tex_zero.Get(), static_cast<uint32_t>(REST), sl::BUFFER_MVEC, 64, whole);
+		assert(g_mv_pending && g_mv_tag.frame == 58);
+		mv_present_copy(58, q);
+		assert(frame_for(58).mv == -1 && frame_for(58).mv_fail == MV_FAILED && !g_mv_pending && !g_mv_pending_now.load());
+		assert(g_mv_copies_present.load() == copies_before && g_mv_wait_failed.load() == 1);
+		assert(g_mv_sent == sent_before && g_mv_presents == presents_before && g_mv_missing.load() == 1 && g_mv_old.load() == 0);
+		// (The slot's earlier copy is seen finished by now: a tag for the next frame is copied on the same slot.)
+		g_mv_sent_of[slot] = 0;
+		g_sl1_constants_frame.store(59);
+		sl1_set_tag(tex_zero.Get(), static_cast<uint32_t>(REST), sl::BUFFER_MVEC, 65, whole);
+		mv_present_copy(59, q);
+		wait_copy();
+		assert(frame_for(59).mv == 59 % 3 && frame_for(59).mv_fail == 0 && g_mv_copies_present.load() == copies_before + 1);
+	}
 
 	g_mv_aware.store(false);
 	g_mv_capture.store(false);

@@ -287,10 +287,35 @@ and the leading strip is rejected, so the new checks fail on the old code. The P
 Python on the local machine); its numbers were checked in a line-by-line mirror of the same functions.
 
 Still open, before any play session:
-- ~~How MVec gets copied on the GTX 1050 Ti.~~ Addressed by the addendum below (the copy at the present and the
-  readback proof); the real-log proof is still to be taken in a session. In the 30 Dec session log the game
-  tagged MVec (tag 1) every frame at 1920x1080, state 0xC0, but every slEvaluateFeature call was a Reflex
-  marker: no DLSS/DLSS-RR evaluate, so copy_mv never ran.
+- ~~How MVec gets copied on the GTX 1050 Ti.~~ Addressed by the copy at the present and the readback proof (see
+  `docs/advanced.md` and the addendum at the end of this file); the session that took the proof is described
+  there. In the 30 Dec earlier session log the game tagged MVec (tag 1) every frame at 1920x1080, state 0xC0,
+  but every slEvaluateFeature call was a Reflex marker: no DLSS/DLSS-RR evaluate, so copy_mv never ran.
 - The 2.x path (on_set_tag, on_evaluate_feature) neither stores the MVec tag nor copies it; motion-aware is 1.x
   only. Bright Memory is 1.x, so this does not block that game, but it must be wired or documented.
+
+## Addendum: the proof in a session, and the present copy's cost (30 Dec, evening)
+
+First session with the present copy and the readback proof on (Bright Memory: Infinite, GTX 1050 Ti, about four
+minutes, 3762 analysed frames): the copied vectors were valid and fresh. Verdicts: fresh 2402, still 1313,
+stale 4, bad 0. Every analysed frame's tag was that frame's own tag (no tag 0, tag of an earlier frame 0, tag of
+a later frame 0), no present found its slot busy, no tag was replaced before a copy. MVec was R16G16_FLOAT
+(format 34) at the game's internal resolution, which changed during the run (1920x1080, 1280x720, 960x540,
+1440x810, 1728x972). The user reported heavy stutter in that run.
+
+The proof ran on every frame (a full readback and a log line each), and the slot check could wait up to 2 s for
+the card, though the log shows that wait never timed out. Changed after that session:
+- `ExtraMotionCapture=1` samples the proof: the first 16 copied frames, then every 8th; `2` or more proves every
+  copied frame.
+- The slot check does not wait any more: a slot whose last copy the card has not finished gives that frame no
+  copy, drops its tag and is counted as slot busy; the wait event is gone.
+- The present copy is timed; the report gives the calls and the average and longest time on the presenting
+  thread.
+
+Still open: whether the stutter came from the every-frame readback and logging or from the game itself (in the
+session log the long present gaps cluster around 80-100 s and 140-160 s, where the field of view changed and
+the internal resolution changed). A new session with this build, first with `ExtraMotionCapture=0` and then with
+`1` or `2`, and the new present-copy times, decides it. Also unchanged: RG-MC extra pictures are refused
+"extent is not the picture size" because the picture is 1920x1080 while MVec is at the game's internal
+resolution; that is the RG-MC wiring's own issue, not part of this copy.
 
