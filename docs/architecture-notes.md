@@ -373,10 +373,14 @@ could be. The rules are what an extraction must preserve.
 
 1. Device-bound objects are created in `own_objects`, `remake_own_objects`, `over_objects`, `pass_heaps`, the
    HUD rebuild paths, or lazily on the present/over threads, always on the device in `g_list_device` / `g_device`.
-2. `release_device_objects(native)` (13985-14215) is the single function that lets go of the objects made on
-   that device. It runs stages (0) through (m) in a fixed order. Stages (0), (a) and (b) can fail; on failure the
-   helper `release_mark_pending(native)` (10118-10125) records the unfinished release and the function returns
-   false without releasing anything else. Once a stage past (b) is reached, the remaining stages are straight
+2. `release_device_objects(native)` (13985-14215) is the primary staged release path for the objects made by
+   `own_objects`, `remake_own_objects`, `over_objects`, `pass_heaps` and the HUD rebuild paths on the device
+   in `g_list_device` / `g_device`. It is not the only release site: `forget_picture()` lets go of the
+   picture and the NVIDIA feature, and `on_destroy_device()` directly releases the NVIDIA device, the big
+   readout and the game depth record (item 5 and the table in 4.4). `release_device_objects` runs stages (0)
+   through (m) in a fixed order. Stages (0), (a) and (b) can fail; on failure the helper
+   `release_mark_pending(native)` (10118-10125) records the unfinished release and the function returns false
+   without releasing anything else. Once a stage past (b) is reached, the remaining stages are straight
    releases and the function finishes with `g_release_pending = false` and `g_release_device.Reset()`.
 3. `finish_release_pending()` (10130-10141) retries a previously failed release. It is called at the entry of
    `own_objects` (10146), `remake_own_objects` (10224), `on_destroy_device` (14221), and from `warp_at_present`

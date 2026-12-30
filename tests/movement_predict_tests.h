@@ -1,12 +1,14 @@
 #pragma once
-// Offline replay of the option B movement predictor (src/movement_predict.h) over the profiles measured on
-// Bright Memory: Infinite (docs/research/movement-reprojection.md, section 11): a run from rest to a stop, a Shift
-// dash out of a run, standing still, a diagonal run and a run that turns 10 degrees twice. For every frame the
-// predictor sees the position so far and is asked where the camera will be 15, 20 or 27 ms later (the GPU gate's
-// aim, 14.0-15.0 ms after the present plus the 0.7 ms turn warp; with the depth path's 5.8-10.2 ms added for
-// moving the eye, 20 and 27 ms). The true place is the game's next position along the frame's own step. Each guess
-// is also set against leaving the picture at the frame's own position (the stale picture): the step the game is
-// about to make times the horizon. Arithmetic only: no device, no game.
+// Offline replay of the option B movement predictor (src/movement_predict.h) over simulated profiles built from
+// step sizes measured on Bright Memory: Infinite (docs/research/movement-reprojection.md, section 11): a run from
+// rest to a stop, a Shift dash out of a run, standing still, a diagonal run and a run that turns 10 degrees twice.
+// For every frame the predictor sees the position so far and is asked where the camera will be 15, 20 or 27 ms
+// later, measured to GPU warp completion (the GPU gate's aim, 14.0-15.0 ms after the present plus the 0.7 ms turn
+// warp; with the depth path's 5.8-10.2 ms added for moving the eye, 20 and 27 ms); display comes later and is not
+// modelled. The "modelled place" at the horizon is the next measured step extended over the horizon, assuming the
+// step in progress continues unchanged; it is an extrapolation, not a measured camera position. Each guess is also
+// set against leaving the picture at the frame's own position (the stale picture): the next step times the
+// horizon. Arithmetic only: no device, no game.
 
 #include "../src/movement_predict.h"
 #include <algorithm>
@@ -24,7 +26,7 @@ static constexpr double HORIZONS_US[3] = {15000.0, 20000.0, 27000.0};
 struct Replay
 {
 	int open = 0, frames = 0, worse = 0;
-	double worst_cm = 0;        // worst guess against the true place, on gate-open frames
+	double worst_cm = 0;        // worst guess against the modelled place, on gate-open frames
 	double stale_worst_cm = 0;  // worst error of leaving the picture at the frame's own position (no predictor)
 	double worse_most_cm = 0;   // most a guess was further off than the stale picture would have been
 	double mean_with_cm = 0, mean_without_cm = 0;  // over all frames: with the predictor (closed = stale) and without
@@ -123,8 +125,8 @@ static void run()
 		report("run", r, HORIZONS_US[i]);
 		// Open only over the steady part (the last two steps before each frame), closed through the ramp and the stop.
 		assert(r.open == 20 && r.worse == 0 && r.worse_most_cm == 0);
-		// Worst guess: the frame before the first stop step, where the newest speed was 16.65 cm a frame and the true
-		// step 8.92 cm (7.73 cm apart, 0.45 of the step at 15 ms). Stale there and on the steady frames: 16.65 cm.
+		// Worst guess: the frame before the first stop step, where the newest speed was 16.65 cm a frame and the next
+		// step was 8.92 cm (7.73 cm apart, 0.45 of the step at 15 ms). Stale there and on the steady frames: 16.65 cm.
 		assert(close_to(r.worst_cm, 3.4785 * scale[i]) && close_to(r.stale_worst_cm, 7.4925 * scale[i]));
 		assert(close_to(px_at(r.worst_cm, 2.0), 16.70 * scale[i], 0.01) && close_to(px_at(r.worst_cm, 20.0), 1.67 * scale[i], 0.01));
 		assert(close_to(px_at(r.stale_worst_cm, 2.0), 35.96 * scale[i], 0.01) && close_to(px_at(r.stale_worst_cm, 20.0), 3.60 * scale[i], 0.01));
