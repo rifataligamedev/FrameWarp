@@ -287,10 +287,10 @@ and the leading strip is rejected, so the new checks fail on the old code. The P
 Python on the local machine); its numbers were checked in a line-by-line mirror of the same functions.
 
 Still open, before any play session:
-- How MVec gets copied on the GTX 1050 Ti. In the 30 Dec session log the game tagged MVec (tag 1) every frame at
-  1920x1080, state 0xC0, but every slEvaluateFeature call was a Reflex marker: no DLSS/DLSS-RR evaluate, so
-  copy_mv never ran. A copy point that does not depend on a DLSS evaluate is needed, with a readback of the
-  copied buffer to prove the data before any visual gate.
+- ~~How MVec gets copied on the GTX 1050 Ti.~~ Addressed by the addendum below (the copy at the present and the
+  readback proof); the real-log proof is still to be taken in a session. In the 30 Dec session log the game
+  tagged MVec (tag 1) every frame at 1920x1080, state 0xC0, but every slEvaluateFeature call was a Reflex
+  marker: no DLSS/DLSS-RR evaluate, so copy_mv never ran.
 - The 2.x path (on_set_tag, on_evaluate_feature) neither stores the MVec tag nor copies it; motion-aware is 1.x
   only. Bright Memory is 1.x, so this does not block that game, but it must be wired or documented.
 

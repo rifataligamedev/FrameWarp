@@ -1,7 +1,8 @@
 #pragma once
 // Offline checks for the motion-aware experiment (extra-layer pictures only, software warp only): the pure gate
-// helpers and the setting's load path, and on D3D12 WARP the MVec tag and copy (pending tag, binding to the
-// evaluation's frameIndex, no evaluation, replaced tag, lifetime on size/format change, forget).
+// helpers and the setting's load path, on D3D12 WARP the MVec tag and copy (pending tag, binding to the
+// evaluation's frameIndex, no evaluation, replaced tag, lifetime on size/format change, forget), the copy at the
+// present with its frame association, and the readback proof's analysis (half decode, camera field, states).
 // Needs the add-on source included first (test_addon.cpp), g_lock initialised, cal_tests.h and hold.h.
 
 #include <cmath>
@@ -125,8 +126,8 @@ static void test_motion_aware_parts()
 		assert(mv_plan(no, before, 42, true, W, H).reason == MV_NO_COPY);
 		assert(mv_plan(cur, before, 42, false, W, H).reason == MV_NO_COPY);
 		no.mv = 1;
-		no.mv_fail = MV_NO_EVALUATE;
-		assert(mv_plan(no, before, 42, false, W, H).reason == MV_NO_EVALUATE);
+		no.mv_fail = MV_NO_PRESENT;
+		assert(mv_plan(no, before, 42, false, W, H).reason == MV_NO_PRESENT);
 		assert(mv_plan(no, before, 43, false, W, H).reason == MV_NO_COPY);
 		const MvPlan copied = mv_plan(no, before, 42, true, W, H);
 		assert(copied.reason == MV_OK && copied.decode == 1);
@@ -562,5 +563,542 @@ static void test_motion_aware_copy()
 	g_game_device.Reset();
 
 	puts("PASS motion-aware tag and copy on WARP: pending tag, evaluation binding, replaced tag, no evaluation, lifetime, forget");
+	fflush(stdout);
+}
+
+// Half-precision (R16G16_FLOAT) encoding for test vectors; only used with ordinary values.
+static uint16_t motion_test_half(float v)
+{
+	uint32_t bits = 0;
+	memcpy(&bits, &v, 4);
+	const uint32_t sign = (bits >> 16) & 0x8000u;
+	int exp = static_cast<int>((bits >> 23) & 0xFFu) - 127 + 15;
+	uint32_t mant = bits & 0x7FFFFFu;
+	if (exp <= 0)
+		return static_cast<uint16_t>(sign);
+	if (exp >= 31)
+		return static_cast<uint16_t>(sign | 0x7C00u);
+	mant += 0x1000u;
+	if ((mant & 0x800000u) != 0)
+	{
+		mant = 0;
+		exp++;
+	}
+	return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10) | (mant >> 13));
+}
+
+// One raw vector (fx, fy) at every texel of a buffer with pitch bytes a row.
+static void motion_test_fill_vectors(std::vector<uint8_t> &buf, uint32_t pitch, uint32_t W, uint32_t H, DXGI_FORMAT format, float fx, float fy)
+{
+	const bool half = format == DXGI_FORMAT_R16G16_FLOAT;
+	buf.assign(static_cast<size_t>(pitch) * H, 0);
+	for (uint32_t y = 0; y < H; y++)
+		for (uint32_t x = 0; x < W; x++)
+		{
+			const size_t at = static_cast<size_t>(y) * pitch + static_cast<size_t>(x) * (half ? 4 : 8);
+			if (half)
+			{
+				const uint16_t hx = motion_test_half(fx), hy = motion_test_half(fy);
+				memcpy(&buf[at], &hx, 2);
+				memcpy(&buf[at + 2], &hy, 2);
+			}
+			else
+			{
+				memcpy(&buf[at], &fx, 4);
+				memcpy(&buf[at + 4], &fy, 4);
+			}
+		}
+}
+
+// A camera turned to the right by angle radians from the identity axes.
+static Axes motion_test_yaw(double angle)
+{
+	return Axes{Vec3{std::cos(angle), 0, -std::sin(angle)}, Vec3{0, 1, 0}, Vec3{std::sin(angle), 0, std::cos(angle)}};
+}
+
+static void test_motion_aware_proof_parts()
+{
+	// 1. Half decode: zero, signed zero, normals, the largest normal, the smallest normal and subnormal, infinities, NaN.
+	assert(mv_half(0x0000) == 0.0f && !std::signbit(mv_half(0x0000)));
+	assert(mv_half(0x8000) == 0.0f && std::signbit(mv_half(0x8000)));
+	assert(mv_half(0x3C00) == 1.0f && mv_half(0xBC00) == -1.0f);
+	assert(mv_half(0x4000) == 2.0f && mv_half(0xC000) == -2.0f && mv_half(0x3800) == 0.5f);
+	assert(mv_half(0x7BFF) == 65504.0f && mv_half(0xFBFF) == -65504.0f);
+	assert(mv_half(0x0400) == std::ldexp(1.0f, -14));
+	assert(mv_half(0x0001) == std::ldexp(1.0f, -24));
+	assert(mv_half(0x8001) == -std::ldexp(1.0f, -24));
+	assert(std::isinf(mv_half(0x7C00)) && mv_half(0x7C00) > 0.0f);
+	assert(std::isinf(mv_half(0xFC00)) && mv_half(0xFC00) < 0.0f);
+	assert(std::isnan(mv_half(0x7E00)) && std::isnan(mv_half(0xFE00)));
+	for (int i = 0; i < 64; i++)
+	{
+		const float v = (i - 32) * 0.37f;
+		assert(std::fabs(mv_half(motion_test_half(v)) - v) < 1e-3f * (1.0f + std::fabs(v)));
+	}
+
+	// 2. The camera's own flow: none for the identity rotation, the yaw at the centre, none in front of the
+	//    previous camera, none with a zero projection.
+	const uint32_t FW = 1920, FH = 1080;
+	const float proj[2] = {1.0f, 1.5f};
+	float rot[16], flow[2];
+	const Axes plain = {Vec3{1, 0, 0}, Vec3{0, 1, 0}, Vec3{0, 0, 1}};
+	mv_rotation(plain, plain, rot);
+	assert(mv_proof_flow(proj, rot, FW, FH, 960.0f, 540.0f, flow) && flow[0] == 0.0f && flow[1] == 0.0f);
+	assert(mv_proof_flow(proj, rot, FW, FH, 10.5f, 900.5f, flow) && std::fabs(flow[0]) < 1e-3f && std::fabs(flow[1]) < 1e-3f);
+	const double yaw = 0.2;
+	mv_rotation(motion_test_yaw(yaw), plain, rot);
+	assert(mv_proof_flow(proj, rot, FW, FH, 960.0f, 540.0f, flow));
+	assert(std::fabs(flow[0] - 0.5 * FW * proj[0] * std::tan(yaw)) < 1e-3);
+	assert(std::fabs(flow[1]) < 1e-4);
+	const Axes behind = {Vec3{-1, 0, 0}, Vec3{0, 1, 0}, Vec3{0, 0, -1}};
+	mv_rotation(behind, plain, rot);
+	assert(!mv_proof_flow(proj, rot, FW, FH, 960.0f, 540.0f, flow) && flow[0] == 0.0f && flow[1] == 0.0f);
+	const float no_proj[2] = {0.0f, 1.0f};
+	mv_rotation(plain, plain, rot);
+	assert(!mv_proof_flow(no_proj, rot, FW, FH, 960.0f, 540.0f, flow));
+	assert(!mv_proof_flow(proj, rot, 0, FH, 0.0f, 0.0f, flow));
+
+	// 3. The analysis on a flat field of (2, -1.5) pixels: percentiles, the previous capture, in place.
+	const uint32_t PW = 64, PH = 36;
+	assert(MV_PROOF_SAMPLES == MV_PROOF_COLS * MV_PROOF_ROWS);
+	std::vector<uint8_t> buf, buf2;
+	float samples[MV_PROOF_SAMPLES * 2], samples2[MV_PROOF_SAMPLES * 2];
+	MvProofIn in;
+	MvProofOut out;
+	uint32_t cols = 0, rows = 0;
+	in.width = PW;
+	in.height = PH;
+	in.row_pitch = PW * 8;
+	in.format = DXGI_FORMAT_R32G32_FLOAT;
+	in.decode = 1;
+	motion_test_fill_vectors(buf, in.row_pitch, PW, PH, in.format, 2.0f, -1.5f);
+	in.data = buf.data();
+	mv_proof_analyze(in, out, samples, &cols, &rows);
+	assert(cols == PW && rows == PH && out.samples == MV_PROOF_SAMPLES && out.invalid == 0);
+	assert(std::fabs(out.p50 - 2.5f) < 1e-5f && std::fabs(out.p90 - 2.5f) < 1e-5f && std::fabs(out.p99 - 2.5f) < 1e-5f);
+	assert(out.near_zero == 0.0f && out.cam_now == 0.0f && out.cam_prev == 0.0f && out.moved == 0.0f && out.changed == 0.0f);
+	assert(samples[0] == 2.0f && samples[1] == -1.5f && samples[MV_PROOF_SAMPLES * 2 - 1] == -1.5f);
+	assert(out.state == MV_PROOF_FRESH);  // (no previous capture yet)
+	in.prev = samples;                   // the same values again: still, the previous capture read before the output is written
+	mv_proof_analyze(in, out, samples2, &cols, &rows);
+	assert(out.changed == 0.0f && out.state == MV_PROOF_STILL);
+	in.prev = samples2;
+	motion_test_fill_vectors(buf2, in.row_pitch, PW, PH, in.format, 3.0f, -1.5f);
+	in.data = buf2.data();
+	mv_proof_analyze(in, out, samples, &cols, &rows);
+	assert(std::fabs(out.changed - 1.0f) < 1e-6f && out.state == MV_PROOF_FRESH && samples[0] == 3.0f);
+	in.prev = samples;
+	mv_proof_analyze(in, out, samples2, &cols, &rows);
+	assert(out.changed == 0.0f && out.state == MV_PROOF_STILL && samples2[0] == 3.0f);
+
+	// 4. Jitter is taken out of the vectors (only when the frame says they are jittered).
+	in.prev = nullptr;
+	motion_test_fill_vectors(buf, in.row_pitch, PW, PH, in.format, 2.0f, -1.5f);
+	in.data = buf.data();
+	in.flags = MV_FLAG_JITTERED;
+	in.jitter[0] = 2.0f;
+	in.jitter[1] = -1.5f;
+	mv_proof_analyze(in, out, samples, &cols, &rows);
+	assert(samples[0] == 0.0f && samples[1] == 0.0f && out.p50 == 0.0f && out.near_zero == 1.0f && out.state == MV_PROOF_FRESH);
+	in.flags = 0;
+	mv_proof_analyze(in, out, samples, &cols, &rows);  // (jitter ignored without the flag)
+	assert(samples[0] == 2.0f && samples[1] == -1.5f && std::fabs(out.p50 - 2.5f) < 1e-5f && out.near_zero == 0.0f);
+	in.jitter[0] = in.jitter[1] = 0.0f;
+
+	// 5. The normalised decode: (1, 1) is half the width and half the height down the screen.
+	motion_test_fill_vectors(buf, in.row_pitch, PW, PH, in.format, 1.0f, 1.0f);
+	in.data = buf.data();
+	in.decode = 2;
+	mv_proof_analyze(in, out, samples, &cols, &rows);
+	assert(samples[0] == static_cast<float>(PW) * 0.5f && samples[1] == -static_cast<float>(PH) * 0.5f);
+	assert(std::fabs(out.p50 - std::sqrt(PW * PW * 0.25f + PH * PH * 0.25f)) < 1e-4f);
+	in.decode = 1;
+
+	// 6. R16G16_FLOAT readback with half the texels zero: the percentiles sort, the near-zero share is a half.
+	in.format = DXGI_FORMAT_R16G16_FLOAT;
+	in.row_pitch = PW * 4;
+	motion_test_fill_vectors(buf, in.row_pitch, PW, PH, in.format, 2.0f, -1.5f);
+	for (uint32_t y = 0; y < PH / 2; y++)
+		memset(&buf[static_cast<size_t>(y) * in.row_pitch], 0, PW * 4);
+	in.data = buf.data();
+	mv_proof_analyze(in, out, samples, &cols, &rows);
+	assert(out.samples == MV_PROOF_SAMPLES && out.invalid == 0);
+	assert(out.p50 == 0.0f && std::fabs(out.p90 - 2.5f) < 0.01f && std::fabs(out.p99 - 2.5f) < 0.01f);
+	assert(std::fabs(out.near_zero - 0.5f) < 1e-6f && out.state == MV_PROOF_FRESH);
+
+	// 7. Invalid samples: the invalid value and non-finite values. Over a quarter invalid is bad; a quarter is not.
+	in.format = DXGI_FORMAT_R32G32_FLOAT;
+	in.row_pitch = PW * 8;
+	in.invalid = -65504.0f;
+	motion_test_fill_vectors(buf, in.row_pitch, PW, PH, in.format, 1.0f, 1.0f);
+	for (uint32_t y = 0; y < PH; y += 2)
+		for (uint32_t x = 0; x < PW; x++)
+		{
+			const float bad = -65504.0f;
+			memcpy(&buf[static_cast<size_t>(y) * in.row_pitch + static_cast<size_t>(x) * 8], &bad, 4);
+		}
+	in.data = buf.data();
+	mv_proof_analyze(in, out, samples, &cols, &rows);
+	assert(out.invalid == MV_PROOF_SAMPLES / 2 && out.state == MV_PROOF_BAD && std::fabs(out.p50 - std::sqrt(2.0f)) < 1e-5f);
+	motion_test_fill_vectors(buf, in.row_pitch, PW, PH, in.format, 1.0f, 1.0f);
+	in.data = buf.data();
+	for (uint32_t y = 0; y < PH; y += 4)
+		for (uint32_t x = 0; x < PW; x++)
+		{
+			const float bad = -65504.0f;
+			memcpy(&buf[static_cast<size_t>(y) * in.row_pitch + static_cast<size_t>(x) * 8], &bad, 4);
+		}
+	mv_proof_analyze(in, out, samples, &cols, &rows);  // (exactly three quarters valid: not bad)
+	assert(out.invalid == MV_PROOF_SAMPLES / 4 && out.state == MV_PROOF_FRESH);
+	{
+		const float nan = std::numeric_limits<float>::quiet_NaN(), inf = std::numeric_limits<float>::infinity();
+		memcpy(&buf[in.row_pitch], &nan, 4);           // (pixel (0, 1): a valid row)
+		memcpy(&buf[in.row_pitch + 8 + 4], &inf, 4);   // (pixel (1, 1), the second part)
+		mv_proof_analyze(in, out, samples, &cols, &rows);
+		assert(out.invalid == MV_PROOF_SAMPLES / 4 + 2);
+	}
+	in.invalid = 0.0f;
+
+	// 8. The camera field: a still camera predicts no flow; a turned one predicts the yaw's flow.
+	const float cproj[2] = {0.5f, 0.5f};
+	float plain_rot[16], yaw_rot[16];
+	mv_rotation(plain, plain, plain_rot);
+	mv_rotation(motion_test_yaw(0.3), plain, yaw_rot);
+	in.width = PW;
+	in.height = PH;
+	in.format = DXGI_FORMAT_R32G32_FLOAT;
+	in.row_pitch = PW * 8;
+	in.decode = 1;
+	in.flags = MV_FLAG_CAMERA;
+	in.proj[0] = cproj[0];
+	in.proj[1] = cproj[1];
+	memcpy(in.rotation, yaw_rot, sizeof(yaw_rot));
+	in.prev_proj[0] = cproj[0];
+	in.prev_proj[1] = cproj[1];
+	memcpy(in.prev_rotation, plain_rot, sizeof(plain_rot));
+	in.have_field = true;
+	in.prev = nullptr;
+	// (Zeros: the previous frame's field, not this frame's turned one.)
+	motion_test_fill_vectors(buf, in.row_pitch, PW, PH, in.format, 0.0f, 0.0f);
+	in.data = buf.data();
+	mv_proof_analyze(in, out, samples, &cols, &rows);
+	assert(out.cam_now < 0.05f && out.cam_prev == 1.0f && out.moved > 1.0f);
+	assert(std::fabs(out.changed) < 1e-6f && out.state == MV_PROOF_STALE);  // (the field moved, the vectors did not)
+	in.prev = samples;  // (the same zeros as last capture)
+	mv_proof_analyze(in, out, samples2, &cols, &rows);
+	assert(out.changed == 0.0f && out.state == MV_PROOF_STALE);
+	in.flags = 0;  // (camera not in the vectors: unchanged is only still)
+	mv_proof_analyze(in, out, samples2, &cols, &rows);
+	assert(out.state == MV_PROOF_STILL);
+	in.have_field = false;
+	in.flags = MV_FLAG_CAMERA;
+	mv_proof_analyze(in, out, samples2, &cols, &rows);
+	assert(out.state == MV_PROOF_STILL);
+	// The turned frame's own field at every pixel centre.
+	in.have_field = true;
+	in.prev = samples2;  // (the previous capture was the zeros)
+	motion_test_fill_vectors(buf, in.row_pitch, PW, PH, in.format, 0.0f, 0.0f);
+	for (uint32_t y = 0; y < PH; y++)
+		for (uint32_t x = 0; x < PW; x++)
+		{
+			float f[2] = {};
+			assert(mv_proof_flow(cproj, yaw_rot, PW, PH, x + 0.5f, y + 0.5f, f));
+			const size_t at = static_cast<size_t>(y) * in.row_pitch + static_cast<size_t>(x) * 8;
+			memcpy(&buf[at], &f[0], 4);
+			memcpy(&buf[at + 4], &f[1], 4);
+		}
+	in.data = buf.data();
+	mv_proof_analyze(in, out, samples, &cols, &rows);
+	assert(out.cam_now == 1.0f && out.cam_prev == 0.0f && out.moved > 1.0f && out.changed > 0.9f);
+	assert(out.state == MV_PROOF_FRESH);
+	in.prev = samples;  // (unchanged while the field still moves: the vectors did not follow)
+	mv_proof_analyze(in, out, samples2, &cols, &rows);
+	assert(out.changed == 0.0f && out.state == MV_PROOF_STALE);
+
+	// 9. Refusals: no data, no size, an unknown format or decode case. The sample counts stay zero or bad.
+	{
+		MvProofIn bad = in;
+		bad.prev = nullptr;
+		bad.have_field = false;
+		bad.data = nullptr;
+		mv_proof_analyze(bad, out, samples, &cols, &rows);
+		assert(out.state == MV_PROOF_BAD && out.samples == 0);
+		bad = in;
+		bad.prev = nullptr;
+		bad.format = DXGI_FORMAT_R8G8B8A8_UNORM;
+		mv_proof_analyze(bad, out, samples, &cols, &rows);
+		assert(out.state == MV_PROOF_BAD && out.samples == 0);
+		bad = in;
+		bad.prev = nullptr;
+		bad.decode = 0;
+		mv_proof_analyze(bad, out, samples, &cols, &rows);
+		assert(out.state == MV_PROOF_BAD && out.samples == 0);
+		bad = in;
+		bad.prev = nullptr;
+		bad.width = 0;
+		mv_proof_analyze(bad, out, samples, &cols, &rows);
+		assert(out.state == MV_PROOF_BAD && cols == 0 && rows == 0 && out.samples == 0);
+	}
+	assert(strcmp(MV_PROOF_NAME[MV_PROOF_BAD], "bad") == 0 && strcmp(MV_PROOF_NAME[MV_PROOF_NONE], "none") == 0);
+	assert(strcmp(MV_PROOF_NAME[MV_PROOF_FRESH], "fresh") == 0 && strcmp(MV_PROOF_NAME[MV_PROOF_STILL], "still") == 0 && strcmp(MV_PROOF_NAME[MV_PROOF_STALE], "stale") == 0);
+
+	puts("PASS motion-aware proof parts: half decode, camera flow, analysis, states, refusals");
+	fflush(stdout);
+}
+
+static void test_motion_aware_present()
+{
+	CalGpu gpu;
+	g_device = gpu.device.Get();
+	g_list_device = gpu.device;
+	g_fence = gpu.fence;
+	g_depth_tag = DepthTag{};
+	g_mv_aware.store(false);
+	g_mv_capture.store(false);
+	mv_forget_objects();
+	g_retired.clear();
+	const uint32_t presenting = g_presenting.load();
+	const uint64_t evals = g_sl1_evals.load();
+	auto clear_frames = []() {
+		EnterCriticalSection(&g_lock);
+		for (Frame &f : g_frames)
+			f = Frame{};
+		LeaveCriticalSection(&g_lock);
+	};
+	auto reset_counts = []() {
+		g_mv_copies.store(0);
+		g_mv_copies_eval.store(0);
+		g_mv_copies_present.store(0);
+		g_mv_tagged.store(0);
+		g_mv_stale.store(0);
+		g_mv_missing.store(0);
+		g_mv_old.store(0);
+		g_mv_ahead.store(0);
+		g_mv_wait_failed.store(0);
+		g_mv_proof_total.store(0);
+		g_mv_proof_skipped.store(0);
+		for (int i = 0; i < MV_PROOF_STATE_COUNT; i++)
+			g_mv_proof_states[i].store(0);
+	};
+	clear_frames();
+	reset_counts();
+	g_sl1_constants_frame.store(0xFFFFFFFFu);
+
+	const uint32_t W = 64, H = 36;
+	const DXGI_FORMAT fmt = DXGI_FORMAT_R16G16_FLOAT;
+	const uint32_t whole[4] = {};
+	std::vector<uint8_t> zeros(static_cast<size_t>(W * 4) * H, 0);
+	ComPtr<ID3D12Resource> tex_zero = texture(fmt, W, H, D3D12_RESOURCE_FLAG_NONE);
+	assert(tex_zero != nullptr);
+	cal_upload(gpu, tex_zero.Get(), zeros.data(), W * 4, W, W * 4, H, fmt);
+	ID3D12CommandQueue *const q = gpu.queue.Get();
+	// Waits for the card to finish the last list handed over at the present (and its fence signal).
+	auto wait_copy = [&]() {
+		uint64_t sent = 0;
+		EnterCriticalSection(&g_lock);
+		sent = g_mv_sent;
+		ID3D12Fence *const fence = g_mv_fence.Get();
+		LeaveCriticalSection(&g_lock);
+		assert(fence != nullptr && sent != 0);
+		assert(SUCCEEDED(fence->SetEventOnCompletion(sent, gpu.done)));
+		assert(WaitForSingleObject(gpu.done, 30000) == WAIT_OBJECT_0);
+	};
+	// A tag that follows a camera hand-over for frame `frame`.
+	auto tag = [&](ID3D12Resource *tex, uint32_t frame, uint32_t id) {
+		g_sl1_constants_frame.store(frame, std::memory_order_relaxed);
+		sl1_set_tag(tex, static_cast<uint32_t>(REST), sl::BUFFER_MVEC, id, whole);
+		assert(g_mv_pending && g_mv_pending_now.load() && g_mv_tag.frame == frame && g_mv_tag.id == id && g_mv_tag.at_us != 0);
+	};
+
+	// 1. The setting off: the present copy touches nothing.
+	mv_present_copy(40, q);
+	assert(frame_for(40).mv == -1 && frame_for(40).mv_fail == 0 && g_mv_copies.load() == 0 && g_mv_missing.load() == 0);
+
+	// 2. On, a present with no tag waiting: no copy, the reason on the frame, counted as a missing capture.
+	g_mv_aware.store(true);
+	mv_present_copy(40, q);
+	assert(frame_for(40).mv == -1 && frame_for(40).mv_fail == MV_NO_PRESENT);
+	assert(g_mv_copies.load() == 0 && g_mv_copies_present.load() == 0 && g_mv_missing.load() == 1 && g_mv_old.load() == 0 && g_mv_ahead.load() == 0);
+
+	// 3. A tag of the frame being presented is copied into its ring slot; the tag is then taken.
+	tag(tex_zero.Get(), 41, 50);
+	mv_present_copy(41, q);
+	wait_copy();
+	{
+		const Frame &f = frame_for(41);
+		assert(f.mv == 41 % 3 && f.mv_fail == 0 && f.mv_format == fmt && f.mv_size[0] == W && f.mv_size[1] == H);
+	}
+	assert(!g_mv_pending && !g_mv_pending_now.load());
+	assert(g_mv_copies.load() == 1 && g_mv_copies_present.load() == 1 && g_mv_copies_eval.load() == 0);
+	{
+		const std::vector<uint8_t> back = hold_download(gpu, g_mv[41 % 3].Get(), W, H);
+		assert(back.size() == zeros.size() && memcmp(back.data(), zeros.data(), zeros.size()) == 0);
+	}
+	// A repeated present of the same frame copies nothing and counts nothing.
+	mv_present_copy(41, q);
+	assert(g_mv_copies_present.load() == 1 && g_mv_missing.load() == 1 && g_mv_old.load() == 0 && g_mv_ahead.load() == 0 && g_mv_stale.load() == 0);
+
+	// 4. A tag for a later frame is kept for that frame's own present.
+	tag(tex_zero.Get(), 43, 51);
+	mv_present_copy(42, q);
+	assert(g_mv_ahead.load() == 1 && g_mv_pending && g_mv_tag.frame == 43);
+	assert(frame_for(42).mv == -1 && frame_for(42).mv_fail == 0 && g_mv_copies_present.load() == 1);
+	mv_present_copy(43, q);
+	wait_copy();
+	assert(g_mv_copies_present.load() == 2 && frame_for(43).mv == 43 % 3 && frame_for(43).mv_fail == 0 && !g_mv_pending);
+	mv_present_copy(43, q);
+	assert(g_mv_copies_present.load() == 2 && g_mv_ahead.load() == 1 && g_mv_stale.load() == 0);
+
+	// 5. Later presents with nothing waiting are missing captures, counted once per frame.
+	mv_present_copy(44, q);
+	mv_present_copy(44, q);
+	mv_present_copy(45, q);
+	assert(g_mv_missing.load() == 3 && g_mv_copies_present.load() == 2);
+	assert(frame_for(44).mv == -1 && frame_for(44).mv_fail == MV_NO_PRESENT && frame_for(45).mv_fail == MV_NO_PRESENT);
+
+	// 6. A waiting tag replaced before its copy is counted; a tag of nothing drops the waiting tag; neither copies.
+	tag(tex_zero.Get(), 46, 52);
+	tag(tex_zero.Get(), 46, 53);
+	assert(g_mv_stale.load() == 1 && g_mv_tag.id == 53);
+	sl1_set_tag(nullptr, 0, sl::BUFFER_MVEC, 0, nullptr);
+	assert(!g_mv_pending && g_mv_tag.texture == nullptr);
+	mv_present_copy(46, q);
+	assert(frame_for(46).mv == -1 && frame_for(46).mv_fail == MV_NO_PRESENT && g_mv_missing.load() == 4 && g_mv_copies_present.load() == 2);
+
+	// 7. A waiting tag for an earlier frame is dropped at a later present, and that present gets no copy.
+	tag(tex_zero.Get(), 47, 54);
+	mv_present_copy(48, q);
+	assert(g_mv_old.load() == 1 && !g_mv_pending && !g_mv_pending_now.load());
+	assert(frame_for(48).mv == -1 && frame_for(48).mv_fail == MV_NO_PRESENT && g_mv_copies_present.load() == 2);
+	mv_present_copy(48, q);  // (the frame is already resolved: a repeated present counts nothing)
+	assert(g_mv_old.load() == 1);
+	mv_present_copy(47, q);
+	assert(frame_for(47).mv == -1 && frame_for(47).mv_fail == MV_NO_PRESENT && g_mv_missing.load() == 5);
+
+	// 8. slSetConstants names the frame; the MVec tag that follows belongs to it and is copied at its present.
+	{
+		sl1::Constants c{};
+		c.camera_right[0] = 1.0f;
+		c.camera_up[1] = 1.0f;
+		c.camera_fwd[2] = 1.0f;
+		c.camera_fov = 1.2f;
+		c.mvec_scale[0] = 1.0f / W;
+		c.mvec_scale[1] = 1.0f / H;
+		c.motion_vectors_invalid_value = -65504.0f;
+		c.camera_motion_included = 1;
+		sl1_set_constants(&c, 49, 1);
+	}
+	assert(g_sl1_constants_frame.load() == 49);
+	sl1_set_tag(tex_zero.Get(), static_cast<uint32_t>(REST), sl::BUFFER_MVEC, 55, whole);
+	assert(g_mv_pending && g_mv_tag.frame == 49 && g_mv_tag.id == 55);
+	mv_present_copy(49, q);
+	wait_copy();
+	assert(frame_for(49).mv == 49 % 3 && frame_for(49).mv_fail == 0 && g_mv_copies_present.load() == 3 && !g_mv_pending);
+	assert(frame_for(49).has_camera && frame_for(49).mv_scale[0] == 1.0f / W && (frame_for(49).mv_flags & MV_FLAG_CAMERA) != 0);
+	assert(g_mv_stale.load() == 1 && g_mv_old.load() == 1 && g_mv_ahead.load() == 1 && g_mv_wait_failed.load() == 0 && g_mv_proof_total.load() == 0);
+
+	// 9. The proof with capture on: the same list reads the ring back; each frame's proof is analysed at the next
+	//    present after the card's fence. A still camera with unchanged vectors is "still"; a turned camera whose
+	//    vectors follow its field is "fresh".
+	mv_forget_objects();
+	reset_counts();
+	clear_frames();
+	g_mv_aware.store(true);
+	g_mv_capture.store(true);
+	const float cproj[2] = {0.5f, 0.5f};
+	const Axes plain = {Vec3{1, 0, 0}, Vec3{0, 1, 0}, Vec3{0, 0, 1}};
+	const Axes yawed = motion_test_yaw(0.3);
+	auto set_camera = [&](uint32_t index, const Axes &a) {
+		EnterCriticalSection(&g_lock);
+		Frame &f = frame_for(index);
+		f.has_camera = f.has_pos = true;
+		f.axes = a;
+		f.fov = 0.6f;
+		f.pos[0] = f.pos[1] = f.pos[2] = 0.0;
+		memset(f.view_to_clip, 0, sizeof(f.view_to_clip));
+		f.view_to_clip[0] = cproj[0];
+		f.view_to_clip[5] = cproj[1];
+		f.view_to_clip[10] = 1.0f;
+		f.view_to_clip[15] = 1.0f;
+		f.mv_scale[0] = 1.0f / W;
+		f.mv_scale[1] = 1.0f / H;
+		f.mv_invalid = 0.0f;
+		f.mv_jitter[0] = f.mv_jitter[1] = 0.0f;
+		f.mv_flags = MV_FLAG_CAMERA;
+		LeaveCriticalSection(&g_lock);
+	};
+	set_camera(51, plain);
+	set_camera(52, plain);
+	set_camera(53, yawed);
+	std::vector<uint8_t> turned(static_cast<size_t>(W * 4) * H, 0);
+	{
+		float rot[16], f[2];
+		mv_rotation(yawed, plain, rot);
+		for (uint32_t y = 0; y < H; y++)
+			for (uint32_t x = 0; x < W; x++)
+			{
+				if (!mv_proof_flow(cproj, rot, W, H, x + 0.5f, y + 0.5f, f))
+					f[0] = f[1] = 0.0f;
+				const uint16_t hx = motion_test_half(f[0]), hy = motion_test_half(f[1]);
+				const size_t at = (static_cast<size_t>(y) * W + x) * 4;
+				memcpy(&turned[at], &hx, 2);
+				memcpy(&turned[at + 2], &hy, 2);
+			}
+	}
+	ComPtr<ID3D12Resource> tex_turned = texture(fmt, W, H, D3D12_RESOURCE_FLAG_NONE);
+	assert(tex_turned != nullptr);
+	cal_upload(gpu, tex_turned.Get(), turned.data(), W * 4, W, W * 4, H, fmt);
+
+	tag(tex_zero.Get(), 51, 60);
+	mv_present_copy(51, q);
+	wait_copy();
+	assert(g_mv_read[0] != nullptr && g_mv_proofs[0].pending && g_mv_proofs[0].ready == g_mv_sent && g_mv_proof_total.load() == 0);
+	tag(tex_zero.Get(), 52, 61);
+	mv_present_copy(52, q);  // (drains the proof of 51)
+	wait_copy();
+	assert(g_mv_proof_total.load() == 1 && g_mv_proof_states[MV_PROOF_FRESH].load() == 1 && g_mv_proof_states[MV_PROOF_STILL].load() == 0);
+	tag(tex_turned.Get(), 53, 62);
+	mv_present_copy(53, q);  // (drains the proof of 52)
+	wait_copy();
+	assert(g_mv_proof_total.load() == 2 && g_mv_proof_states[MV_PROOF_FRESH].load() == 1 && g_mv_proof_states[MV_PROOF_STILL].load() == 1);
+	{
+		const std::vector<uint8_t> back = hold_download(gpu, g_mv[53 % 3].Get(), W, H);
+		assert(back.size() == turned.size() && memcmp(back.data(), turned.data(), turned.size()) == 0);
+	}
+	mv_present_copy(54, q);  // (no tag for 54; drains the proof of 53, then counts 54 as missing)
+	assert(g_mv_proof_total.load() == 3 && g_mv_proof_states[MV_PROOF_FRESH].load() == 2);
+	assert(g_mv_proof_states[MV_PROOF_STILL].load() == 1 && g_mv_proof_states[MV_PROOF_STALE].load() == 0 && g_mv_proof_states[MV_PROOF_BAD].load() == 0);
+	assert(g_mv_proof_skipped.load() == 0 && g_mv_proof_prev_valid);
+	assert(frame_for(54).mv == -1 && frame_for(54).mv_fail == MV_NO_PRESENT && g_mv_missing.load() == 1 && !g_mv_pending);
+
+	// 10. Let go: the present copy's own objects and the proof's readbacks are released with the ring.
+	mv_forget_objects();
+	assert(g_mv_list == nullptr && g_mv_fence == nullptr && g_mv_done == nullptr && g_mv_inside == nullptr && !g_mv_list_open);
+	for (int i = 0; i < 3; i++)
+		assert(g_mv[i] == nullptr && g_mv_allocator[i] == nullptr && g_mv_read[i] == nullptr && !g_mv_proofs[i].pending);
+	assert(g_mv_sent == 0 && g_mv_presents == 0 && !g_mv_proof_prev_valid);
+	// (A new object is made on the next tagged present.)
+	g_mv_capture.store(false);
+	g_sl1_constants_frame.store(57);
+	sl1_set_tag(tex_zero.Get(), static_cast<uint32_t>(REST), sl::BUFFER_MVEC, 63, whole);
+	mv_present_copy(57, q);
+	wait_copy();
+	assert(g_mv_list != nullptr && g_mv_fence != nullptr && frame_for(57).mv == 57 % 3 && frame_for(57).mv_fail == 0);
+
+	g_mv_aware.store(false);
+	g_mv_capture.store(false);
+	mv_forget_objects();
+	clear_frames();
+	reset_counts();
+	g_retired.clear();
+	g_sl1_constants_frame.store(0xFFFFFFFFu);
+	g_presenting.store(presenting);
+	g_sl1_evals.store(evals);
+	g_device = nullptr;
+	g_list_device.Reset();
+	g_fence.Reset();
+	g_game_device.Reset();
+
+	puts("PASS motion-aware present copy on WARP: frame association, repeats, ahead/old/missing, proof states, forget");
 	fflush(stdout);
 }

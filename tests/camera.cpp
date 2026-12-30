@@ -360,4 +360,6 @@ int main(int argc, char **argv)
 	test_sl1_next_camera();
 	test_motion_aware_parts();
 	test_motion_aware_copy();
+	test_motion_aware_proof_parts();
+	test_motion_aware_present();
 }
