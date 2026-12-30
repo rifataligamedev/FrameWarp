@@ -36,6 +36,7 @@ static void test_say(const char *text)
 #include "hold.h"
 #include "sl1_next_tests.h"
 #include "sl1_hud_tests.h"
+#include "movement_predict_tests.h"
 using namespace views;
 // A crash in the test program must say which exception it was and where, and the lines before it must already be
 // in the log: CI runs this with its output sent to a file.
@@ -344,4 +345,5 @@ int main(int argc, char **argv)
 	test_sl1_hud_and_gun_warp();
 	test_hud();
 	test_sl1_next_camera();
+	movement_predict_tests::run();
 }

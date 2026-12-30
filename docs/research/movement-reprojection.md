@@ -121,3 +121,14 @@ Unit: in this game's 1.x Constants `camera_pos` is in centimetres (Unreal units)
 
 **Plan change (user's decision, 30 Dec):** no further test runs. The offline check (section 10, step 2) replays sequences built from the measured profiles above instead of a traced session; the prototype (step 3) stays behind a setting, off by default, and is judged offline only. A real session to judge artefacts and frame-rate cost (step 4) is left to the user.
 
+**Offline predictor check (step 2), done the same evening, arithmetic only, no game run.** Candidate predictor in `src/movement_predict.h` (`movepredict::Predictor`): keeps the last 4 positions with their times; the gate opens only when the last two steps both lie between 150 and 1200 cm/s (a run is 499.5 cm/s, the dash's first frame 3,906 cm/s), their speeds differ by at most 10% of the faster one, and their directions agree to a cosine of 0.995 (about 5.7 degrees); the guess is the newest position plus the newest speed times the horizon. `tests/movement_predict_tests.h` replays the measured profiles at 30 fps (positions along one unit direction, the true place at the horizon is the game's next position along the frame's own step) and is part of the offline test run (42 PASS, 0 FAIL). Pixels for a 1920 px wide picture at 90 degrees FOV (focal 960 px, 4.8 px per cm at 2 m, 0.48 at 20 m):
+
+| Profile (frames) | Gate open | Worst 1 ms ahead | Worst 16 ms ahead |
+|---|---|---|---|
+| Run: stand, ramp, 20 steps of 16.65 cm, coast to rest (44) | 20, the steady frames only | 0.232 cm = 1.11 px at 2 m, 0.11 px at 20 m (the frame before the first stop step) | 3.710 cm = 17.81 px at 2 m, 1.78 px at 20 m |
+| Dash out of a run: 10 run steps, 130.2 cm first dash step, decay, back to run (29) | 16: the 9 run frames before the dash and 7 settled frames after; closed through the decay | 3.406 cm = 16.35 px at 2 m, 1.64 px at 20 m (the dash's first frame, still guessed as a run step) | 54.504 cm = 261.62 px at 2 m, 26.16 px at 20 m |
+| Standing still (30) | 0 | - | - |
+| Diagonal run, steady (15) | 13 | 0 | - |
+| Run turning 10 degrees twice (20) | 16; closed on the two frames where the turn happens | 0.087 cm = 0.42 px at 2 m, 0.04 px at 20 m (the frame before each turn) | - |
+
+On the steady frames the guess is exact (the step before equals the step to come). Every non-zero error sits on the one frame before a sudden change (stop, dash, turn), which no gate reading past positions can foresee. At 1 ms the errors are small except the dash onset; at 16 ms they are large at a stop or dash, so a gate alone would not make a 16 ms horizon safe. With the aim as it is today (horizon about zero with the 16 ms input delay, about 1 ms without) the replay reinforces the paragraph above: step 3 (a prototype behind a setting) is only worth writing if the input delay is lowered; nothing calls the predictor yet.
