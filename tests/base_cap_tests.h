@@ -1,17 +1,13 @@
 #pragma once
+// Pure logic tests for src/base_cap.h: rate() and Schedule. Built into build\logic_test.exe without
+// framewarp.cpp. The add-on's use of the limiter (g_cap, the Reflex feature lookup and the sleep wrapper) is
+// tested in tests/camera.cpp.
 
 namespace cap_tests
 {
-struct Token : sl::FrameToken
-{
-	uint32_t id = 0;
-	operator uint32_t() const override { return id; }
-};
-
 static void run()
 {
 	using namespace base_cap;
-	assert(!g_cap.target.load());
 	assert(!rate(0) && !rate(-1) && !rate(NAN) && !rate(INFINITY) && !rate(501));
 	assert(rate(10) == 1000 && rate(500) == 50000 && rate(59.94f) == 5994);
 	constexpr int64_t hz = 10000000, start = 80000000;
@@ -43,33 +39,12 @@ static void run()
 	s.finish(late + hz, hz);
 	assert(s.begin(4, true, 12000, late + hz + 3456, hz));
 	assert(s.due == late + hz + 3456);
-	// Call the actual Streamline lookup/wrapper, including failed lookups.
-	static int calls = 0;
-	static ReflexSleep *real = [](const sl::FrameToken &) -> uint32_t { ++calls; return 19; };
-	g_get_feature_function = [](uint32_t feature, const char *, void *&fn) -> uint32_t {
-		fn = reinterpret_cast<void *>(real);
-		return feature == sl::FEATURE_REFLEX ? 0 : 31;
-	};
-	void *fn = nullptr;
-	assert(on_get_feature_function(42, "slReflexSleep", fn) == 31 && fn == reinterpret_cast<void *>(real));
-	assert(on_get_feature_function(sl::FEATURE_REFLEX, "slReflexSleep", fn) == 0);
-	assert(fn == reinterpret_cast<void *>(&on_reflex_sleep));
-	Token token;
-	auto sleep = reinterpret_cast<ReflexSleep *>(fn);
-	assert(sleep(token) == 19 && calls == 1 && g_cap.measured == 0);
-	g_cap.target = 8000;
-	assert(sleep(token) == 19 && calls == 2 && g_cap.measured == -1);
-	g_cap.target = 0;
-	assert(sleep(token) == 19 && calls == 3 && g_cap.measured == 0);
-	g_reflex_sleep = nullptr;
-	g_get_feature_function = nullptr;
-	puts("PASS base cap: 800000 deadlines, fractional rates, duplicate tokens, wrap, stall, rate changes, fallback, Reflex passthrough");
+	puts("PASS base cap: 800000 deadlines, fractional rates, duplicate tokens, wrap, stall, rate changes");
 }
 
-// Opt in with tests\run.bat --bench. No game, GPU, or change to timer resolution.
-static void bench()
+// Opt in with tests\run.bat --bench or build\camera_test.exe --bench. No game, GPU, or change to timer resolution.
+static void bench(int64_t hz)
 {
-	const int64_t hz = g_frequency.QuadPart;
 	HANDLE work = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, SYNCHRONIZE | TIMER_MODIFY_STATE);
 	assert(work);
 	for (int rate : {8000, 5994, 12000, 24000})

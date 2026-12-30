@@ -1,7 +1,7 @@
 #pragma once
 // Offline checks for aiming at the game's own next camera (Streamline 1.x): newest_camera_after, aim_next_camera (the
 // write at the card's gate) and aim_again's order (the next camera first, the mouse only when there is none and the
-// frame asked for it). Needs the add-on source included first (test_addon.cpp) and g_lock initialised. No device.
+// frame asked for it). Needs the add-on source included first (tests/camera.cpp) and g_lock initialised. No device.
 
 #include <limits>
 

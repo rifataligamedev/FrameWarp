@@ -4,7 +4,7 @@
 // and on D3D12 WARP the whole layering: the game's frame is copied into a depth of the stencil family, the mask is
 // filled from it, the HUD's cover is worked out, and the shader warp leaves the HUD's and the gun's pixels as the
 // game drew them while everything else is the HUD-less picture warped.
-// Needs the add-on source (test_addon.cpp) and cal_tests.h, hold.h (CalGpu, cal_upload, cal_bicubic, hold_download).
+// Needs the add-on source (included by tests/camera.cpp) and cal_tests.h, hold.h (CalGpu, cal_upload, cal_bicubic, hold_download).
 
 static void test_sl1_hud_and_gun_parts()
 {

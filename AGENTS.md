@@ -27,6 +27,7 @@ several ways of doing the warp:
 | Path | Contents |
 |---|---|
 | `src/framewarp.cpp` | The add-on itself (one file, about 620 KB): config, ReShade overlay, hooks, present loop, passes, HUD and Extra-frames layers. Most changes land here. |
+| `src/host.h` | Host seam for `framewarp.cpp`: the log line, setting get/save and the folder next to the module, behind hooks that default to ReShade's calls. The offline camera test replaces the hooks instead of rewriting the source (Step 1). |
 | `src/latewarp.cpp`, `latewarp.h` | Thin wrapper over NVIDIA's Frame Warp runtime (`nvngx_latewarp.dll`), called through NGX on D3D12. |
 | `src/shaderwarp.cpp`, `shaderwarp.h`, `shaderwarp_shader.inl` | Software warp compute shader; the HLSL lives in the `.inl`. |
 | `src/sl1hook.cpp`, `sl1hook.h` | Streamline 1.x function hooks, chained on top of other mods' hooks (e.g. OptiScaler); a partly placed set keeps its hooks and retries the missing essential ones about once a second. |
@@ -37,7 +38,7 @@ several ways of doing the warp:
 | `src/spaced_2x.h` | "Spaced" 2x output bookkeeping (frame markers). |
 | `src/ngx_compat.cpp` | Separate small add-on built with `build.bat --ngx-compat` (startup-crash workaround for RenoDX DLSS 5). |
 | `third_party/detours/` | Microsoft Detours 4.0.1 (MIT, Copyright (c) Microsoft Corporation): `detours.cpp`, `detours.h`, `disasm.cpp`, `modules.cpp`, `LICENSE.md`. Compiled into the add-on for `src/sl1hook.cpp`. |
-| `tests/` | Offline tests (no game, no GPU): `run.bat`, `prepare.py`, `shaderwarp_math_check.py`, `camera.cpp`, the `*_tests.h` suites, `hold.h`, `hud.h`, `sl1_stubs.cpp`, and `setup/` (.NET tests of installer logic). |
+| `tests/` | Offline tests (no game, no GPU): `run.bat`, `logic.cpp` with the pure suites (`base_cap_tests.h`, `pc_latency_tests.h`, `spaced_2x_tests.h`, `movement_predict_tests.h`), `shaderwarp_math_check.py`, `camera.cpp` and the add-on-source suites, `hold.h`, `hud.h`, `sl1_stubs.cpp`, and `setup/` (.NET tests of installer logic). |
 | `tools/` | `hud_rebuild_test` - standalone check of `src/hud_rebuild.h` against one of the game's shader files. |
 | `installer/` | .NET 10 WPF setup / updater app (`FrameWarp-Setup.csproj`). See `installer/README.md`. |
 | `scripts/` | `fetch-deps.bat` (third-party headers into `deps/`) and helpers for runtime-only files. |
@@ -81,7 +82,7 @@ with C++"; Git with Git LFS; Python 3 on PATH for the tests; .NET 10 SDK only fo
 | `build.bat` | `build\FrameWarp.addon64` - the main add-on (calls `scripts\fetch-deps.bat`) |
 | `build.bat --ngx-compat` | `build\00-FrameWarp-NGX-Compat.addon64` - the separate small workaround add-on |
 | `python tests\shaderwarp_math_check.py` | Offline maths check of the software warp's gather loop; pure Python, no compiler; also the first CI step |
-| `tests\run.bat` | Runs `tests\prepare.py` (writes `build\test_addon.cpp` from `src\framewarp.cpp`), builds `build\camera_test.exe` and runs it. Success: exit code 0 and every check PASS |
+| `tests\run.bat` | Builds and runs `build\logic_test.exe` (pure logic headers only, no add-on source) and `build\camera_test.exe` (includes `src\framewarp.cpp` directly with a test host). Success: exit code 0 and every check PASS |
 | `tools\build.bat` | `build\hud_rebuild_test.exe`; run it with a folder holding `dxcompiler.dll` (or `-` for the Windows SDK's) and one of the game's shader blobs |
 | `dotnet publish installer -c Release -o build/publish` | The setup executable |
 | `dotnet run -c Release --project tests/setup` | Installer logic tests |

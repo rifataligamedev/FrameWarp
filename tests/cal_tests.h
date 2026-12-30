@@ -1514,7 +1514,7 @@ static void test_cal_state()
 // --- v1.0: a steady new rate takes over the window ---------------------------------------------
 
 // True when any line the add-on said since `from` holds `part` (the test program keeps every line of say() in
-// test_lines; see test_say in tests/camera.cpp).
+// test_lines; see test_log_info in tests/camera.cpp).
 static bool cal_said_since(size_t from, const char *part)
 {
 	for (size_t i = from; i < test_lines.size(); i++)

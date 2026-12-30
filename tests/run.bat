@@ -1,5 +1,6 @@
 @echo off
-rem Offline camera and Draw Ahead tests. Run with Python 3 on PATH.
+rem Offline tests: build\logic_test.exe (pure logic headers only) and build\camera_test.exe (the add-on's source
+rem with a test host), then runs both.
 rem Needs Visual Studio 2022 or newer (or its Build Tools) with "Desktop development with C++",
 rem plus Git with Git LFS.
 setlocal
@@ -24,7 +25,8 @@ call "%VSDIR%\VC\Auxiliary\Build\vcvars64.bat" >nul || exit /b 1
 cd /d "%~dp0.."
 if not exist build mkdir build
 set "NGX=deps\Streamline\external\ngx-sdk"
-python tests\prepare.py || exit /b 1
-cl /nologo /std:c++20 /O2 /EHsc /MD /W3 /permissive- /D_CRT_SECURE_NO_WARNINGS /I deps\reshade\include /I "%NGX%\include" /I deps\imgui /I src /I build tests\camera.cpp src\latewarp.cpp src\shaderwarp.cpp tests\sl1_stubs.cpp /Fo:build\ /Fe:build\camera_test.exe /link /NOLOGO "%NGX%\lib\Windows_x86_64\nvsdk_ngx_d.lib" d3d12.lib d3dcompiler.lib dxgi.lib dxguid.lib user32.lib advapi32.lib version.lib || exit /b 1
+cl /nologo /std:c++20 /O2 /EHsc /MD /W3 /permissive- /I src /I tests tests\logic.cpp /Fo:build\ /Fe:build\logic_test.exe || exit /b 1
+build\logic_test.exe || exit /b 1
+cl /nologo /std:c++20 /O2 /EHsc /MD /W3 /permissive- /D_CRT_SECURE_NO_WARNINGS /I deps\reshade\include /I "%NGX%\include" /I deps\imgui /I src /I tests tests\camera.cpp src\latewarp.cpp src\shaderwarp.cpp tests\sl1_stubs.cpp /Fo:build\ /Fe:build\camera_test.exe /link /NOLOGO "%NGX%\lib\Windows_x86_64\nvsdk_ngx_d.lib" d3d12.lib d3dcompiler.lib dxgi.lib dxguid.lib user32.lib advapi32.lib version.lib || exit /b 1
 build\camera_test.exe %*
 exit /b %errorlevel%

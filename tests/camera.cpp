@@ -1,43 +1,187 @@
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
 #include <cassert>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <string>
 #include <vector>
+// The test program puts these functions into the host seam (src/host.h) in main, before any add-on code runs.
 static int test_movement = -1;
-static bool test_get_movement(bool &value)
-{
-	if (test_movement == -1) return false;
-	value = test_movement != 0;
-	return true;
-}
 static int saved_timing = -1;
-static bool test_get_timing(int &value)
-{
-	if (saved_timing == -1) return false;
-	value = saved_timing;
-	return true;
-}
-// The add-on's say() calls this in the test program: the last line written is kept, and every line, so that the
-// tests can look for what the add-on said (see cal_said_since).
+// The add-on's log lines: the last line written is kept, and every line, so that the tests can look for what the
+// add-on said (see cal_said_since).
 static std::string test_last_line;
 static std::vector<std::string> test_lines;
-static void test_say(const char *text)
+static std::wstring test_beside(HMODULE, const wchar_t *name)
+{
+	// A fresh folder for this test run; nothing is written next to the test program.
+	static const auto folder = [] {
+		auto dir = std::filesystem::temp_directory_path() / (L"FrameWarpTest-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64()));
+		if (!std::filesystem::create_directory(dir)) std::abort();
+		return dir;
+	}();
+	return (folder / name).wstring();
+}
+static void test_log_info(const char *text)
 {
 	test_last_line = text != nullptr ? text : "";
 	test_lines.push_back(test_last_line);
 }
-#include "test_addon.cpp"
+static bool test_get_bool(const char *key, bool &value)
+{
+	if (strcmp(key, "Movement") != 0 || test_movement == -1) return false;
+	value = test_movement != 0;
+	return true;
+}
+static bool test_get_int(const char *key, int &value)
+{
+	if (strcmp(key, "FrameGenTiming") != 0 || saved_timing == -1) return false;
+	value = saved_timing;
+	return true;
+}
+// No other setting has a saved value in the test program, and saving a setting is only noted, never written.
+static bool test_get_float(const char *, float &) { return false; }
+static void test_set_bool(const char *, bool) {}
+static void test_set_int(const char *, int) {}
+static void test_set_float(const char *, float) {}
+#include "../src/framewarp.cpp"
 #include "hud.h"
 #include "base_cap_tests.h"
 #include "refresh_slot_tests.h"
-#include "spaced_2x_tests.h"
 #include "cal_tests.h"
 #include "device_lifecycle_tests.h"
 #include "hold.h"
 #include "sl1_next_tests.h"
 #include "sl1_hud_tests.h"
-#include "movement_predict_tests.h"
 using namespace views;
+static void install_test_host()
+{
+	host::hooks.beside = test_beside;
+	host::hooks.log_info = test_log_info;
+	host::hooks.get_bool = test_get_bool;
+	host::hooks.get_int = test_get_int;
+	host::hooks.get_float = test_get_float;
+	host::hooks.set_bool = test_set_bool;
+	host::hooks.set_int = test_set_int;
+	host::hooks.set_float = test_set_float;
+}
+// The add-on's use of base_cap: the limiter off by default and the Streamline Reflex lookup and sleep wrapper.
+// (The pure limiter tests, tests/base_cap_tests.h, run in build\logic_test.exe.)
+struct CapToken : sl::FrameToken
+{
+	uint32_t id = 0;
+	operator uint32_t() const override { return id; }
+};
+static void test_base_cap_hooks()
+{
+	assert(!g_cap.target.load());
+	// Call the actual Streamline lookup/wrapper, including failed lookups.
+	static int calls = 0;
+	static ReflexSleep *real = [](const sl::FrameToken &) -> uint32_t { ++calls; return 19; };
+	g_get_feature_function = [](uint32_t feature, const char *, void *&fn) -> uint32_t {
+		fn = reinterpret_cast<void *>(real);
+		return feature == sl::FEATURE_REFLEX ? 0 : 31;
+	};
+	void *fn = nullptr;
+	assert(on_get_feature_function(42, "slReflexSleep", fn) == 31 && fn == reinterpret_cast<void *>(real));
+	assert(on_get_feature_function(sl::FEATURE_REFLEX, "slReflexSleep", fn) == 0);
+	assert(fn == reinterpret_cast<void *>(&on_reflex_sleep));
+	CapToken token;
+	auto sleep = reinterpret_cast<ReflexSleep *>(fn);
+	assert(sleep(token) == 19 && calls == 1 && g_cap.measured == 0);
+	g_cap.target = 8000;
+	assert(sleep(token) == 19 && calls == 2 && g_cap.measured == -1);
+	g_cap.target = 0;
+	assert(sleep(token) == 19 && calls == 3 && g_cap.measured == 0);
+	g_reflex_sleep = nullptr;
+	g_get_feature_function = nullptr;
+	puts("PASS base cap hooks: off by default, Reflex feature lookup, failed lookup passes through, sleep wrapper keeps the count");
+}
+
+// The add-on's use of spaced_2x: the saved timing choice, on_dlssg_set_options' request, observe_spaced and the
+// camera fallback. (The pure marker phase tests, tests/spaced_2x_tests.h, run in build\logic_test.exe.)
+static void test_spaced_2x_glue()
+{
+	using namespace spaced_2x;
+	assert(!g_spaced.load());
+	for (int value : {-1,1,0,1,2,1,-1})
+	{
+		saved_timing = value;
+		load_fg_timing();
+		assert(g_spaced.load() == (value == 1));
+	}
+	struct Options { sl::BaseStructure base; uint32_t mode, count; } options{{},1,1};
+	g_dlssg_set_options = [](const sl::ViewportHandle &, const sl::BaseStructure &) -> uint32_t { return 0; };
+	g_fg_test = 3;
+	g_fg_mult = 2;
+	for (unsigned most : {0u, 1u, 3u, 5u})
+	for (auto format : {DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R10G10B10A2_UNORM})
+	{
+		g_fg_most = most;
+		g_hud_format = format;
+		g_ui_native = format == DXGI_FORMAT_R10G10B10A2_UNORM;
+		assert(on_dlssg_set_options({},options.base) == 0 && g_fg_requested.load() == 1);
+		for (int mode : {0, 1})
+		{
+			saved_timing = mode;
+			load_fg_timing();
+			for (unsigned n = 0; n < 80; ++n)
+			{
+				const auto p = observe_spaced(n/2,1000+n*9250);
+				assert(p.active == (mode == 1));
+				if (mode && n >= 4) assert(p.step == int(n%2));
+			}
+			// No timing pattern should override a saved choice.
+			for (unsigned n = 0; n < 80; ++n)
+				assert(observe_spaced(40+n/2,741000+n/2*12600+(n%2)*500).active == (mode == 1));
+		}
+	}
+	++g_swapchain_generation;
+	assert(observe_spaced(80,1245000).step == unknown);
+	g_on = false;
+	assert(!observe_spaced(80,1250000).active);
+	g_on = true;
+	assert(observe_spaced(81,1260000).active);
+	g_fg_mult = 4;
+	assert(!on_dlssg_set_options({}, options.base) && options.count == 1 && g_fg_requested == 3);
+	for (unsigned n = 0; n < 48; ++n)
+	{
+		auto p = observe_spaced(82+n/4,1270000+n*5000);
+		assert(p.active && p.step == unknown);
+	}
+	g_fg_mult = 0;
+	assert(!on_dlssg_set_options({},options.base) && g_fg_requested == 1);
+	options.mode = 0;
+	assert(!on_dlssg_set_options({},options.base) && !observe_spaced(95,1520000).active);
+	g_dlssg_set_options = nullptr;
+	g_fg_test = 0;
+	g_fg_most = 0;
+	g_hud_format = DXGI_FORMAT_UNKNOWN;
+	g_ui_native = false;
+	saved_timing = -1;
+	load_fg_timing();
+
+	// A missing next camera must fall back without borrowing another view.
+	const Axes a{{1,0,0},{0,0,1},{0,1,0}};
+	Frame prev, cur, next;
+	prev.index = 9; prev.has_camera = true; prev.axes = a;
+	cur.index = 10; cur.has_camera = true; cur.axes = turned(a,.1,0);
+	next.index = 11; next.axes = turned(a,.2,0);
+	Axes drawn = cur.axes;
+	views::Pose orbit;
+	const Picture p{true,10,2,0};
+	assert(spaced_camera(p,prev,cur,next,1.0,drawn,orbit) == 0);
+	assert(between(drawn.fwd,turned(a,.05,0).fwd) < 1e-6);
+	next.has_camera = true;
+	assert(spaced_camera(p,prev,cur,next,1.0,drawn,orbit) == 2);
+	assert(between(drawn.fwd,turned(a,.15,0).fwd) < 1e-6);
+	next.profile.mode = views::Drive;
+	assert(spaced_camera(p,prev,cur,next,1.0,drawn,orbit) == 0);
+	puts("PASS manual Original and Spaced settings, SDR/HDR, 2x/4x, camera continuity, fallbacks and resets");
+}
+
 // A crash in the test program must say which exception it was and where, and the lines before it must already be
 // in the log: CI runs this with its output sent to a file.
 static LONG WINAPI test_crash(EXCEPTION_POINTERS *info)
@@ -65,6 +209,7 @@ int main(int argc, char **argv)
 {
 	setvbuf(stdout, nullptr, _IONBF, 0);
 	setvbuf(stderr, nullptr, _IONBF, 0);
+	install_test_host();
 	SetUnhandledExceptionFilter(test_crash);
 	// Switch the D3D12 debug layer on before any device is created. It has to come first: calling EnableDebugLayer
 	// once a device exists removes that device, and the later D3D12CreateDevice on the same (WARP) adapter then
@@ -140,11 +285,10 @@ int main(int argc, char **argv)
 	QueryPerformanceFrequency(&g_frequency);
 	QueryPerformanceCounter(&g_started);
 	g_started.QuadPart-=g_frequency.QuadPart;
-	cap_tests::run();
-	test_spaced_2x();
-	test_turn_latency();
+	test_base_cap_hooks();
+	test_spaced_2x_glue();
 	if (argc == 2 && strcmp(argv[1], "--bench") == 0)
-		cap_tests::bench();
+		cap_tests::bench(g_frequency.QuadPart);
 	g_set_frame_camera=copy_camera;
 	// The test build redirects beside() into its own fresh settings directory.
 	const auto distance_file = beside(VIEWMODEL_FILE);
@@ -345,5 +489,4 @@ int main(int argc, char **argv)
 	test_sl1_hud_and_gun_warp();
 	test_hud();
 	test_sl1_next_camera();
-	movement_predict_tests::run();
 }

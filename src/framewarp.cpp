@@ -102,6 +102,7 @@
 #include "pc_latency.h"
 #include "sl1hook.h"
 #include "spaced_2x.h"
+#include "host.h"
 #pragma comment(lib, "gdi32.lib")
 #pragma comment(lib, "dwmapi.lib")
 
@@ -270,7 +271,7 @@ static void say(const char *format, ...)
 	va_start(args, format);
 	_vsnprintf_s(text, sizeof(text), _TRUNCATE, format, args);
 	va_end(args);
-	reshade::log::message(reshade::log::level::info, text);
+	host::log_info(text);
 }
 
 void logf(const char *format, ...)
@@ -280,7 +281,7 @@ void logf(const char *format, ...)
 	va_start(args, format);
 	_vsnprintf_s(text, sizeof(text), _TRUNCATE, format, args);
 	va_end(args);
-	reshade::log::message(reshade::log::level::info, text);
+	host::log_info(text);
 }
 
 // A line of the trace (only written when a file framewarp-trace.on lies
@@ -303,14 +304,10 @@ static void row(const char *format, ...)
 	LeaveCriticalSection(&g_trace_lock);
 }
 
+// (The host seam's file-next-to-the-module hook; by default the folder of g_module, see src/host.h.)
 static std::wstring beside(const wchar_t *name)
 {
-	wchar_t path[MAX_PATH] = L"";
-	GetModuleFileNameW(g_module, path, MAX_PATH);
-	wchar_t *slash = wcsrchr(path, L'\\');
-	if (slash != nullptr)
-		slash[name[0] != 0 ? 1 : 0] = 0;
-	return std::wstring(path) + name;
+	return host::hooks.beside(g_module, name);
 }
 
 // --- The mouse, as the game reads it ----------------------------------------
@@ -1632,7 +1629,7 @@ static std::atomic<bool> g_move{false};
 static void load_movement()
 {
 	bool move = false;
-	g_move.store(reshade::get_config_value(nullptr, "FrameWarp", "Movement", move) && move);
+	g_move.store(host::get_config("Movement", move) && move);
 }
 // A check of the whole path without anyone at the mouse: with a file
 // framewarp-selftest.on next to the add-on, the first frames that have a
@@ -1896,22 +1893,22 @@ static std::atomic<uint64_t> g_last_sl_camera_us{0};
 static void load_generic()
 {
 	bool on = true;
-	if (reshade::get_config_value(nullptr, "FrameWarp", "GenericFallback", on))
+	if (host::get_config("GenericFallback", on))
 		g_generic_on.store(on);
 	float turn = 0.03f, fov = 60.f;
-	if (reshade::get_config_value(nullptr, "FrameWarp", "TurnDegreesPerCount", turn))
+	if (host::get_config("TurnDegreesPerCount", turn))
 		g_generic_turn.store(std::clamp(turn, 0.002f, 1.f));
-	if (reshade::get_config_value(nullptr, "FrameWarp", "VerticalFov", fov))
+	if (host::get_config("VerticalFov", fov))
 		g_generic_fov.store(std::clamp(fov, 20.f, 140.f));
 	int dir = 0;
-	if (reshade::get_config_value(nullptr, "FrameWarp", "DepthDirection", dir))
+	if (host::get_config("DepthDirection", dir))
 		g_generic_dir.store(std::clamp(dir, 0, 2));
 	bool auto_cal = true;
-	if (reshade::get_config_value(nullptr, "FrameWarp", "TurnAutoCalibrate", auto_cal))
+	if (host::get_config("TurnAutoCalibrate", auto_cal))
 		g_generic_auto.store(auto_cal);
 	// (The old HoldHud key belonged to a parked experiment and is ignored; this new key is on by default.)
 	bool hold_hud = true;
-	if (reshade::get_config_value(nullptr, "FrameWarp", "HoldHudAuto", hold_hud))
+	if (host::get_config("HoldHudAuto", hold_hud))
 		g_hold_hud.store(hold_hud);
 }
 
@@ -4575,7 +4572,7 @@ static std::atomic<unsigned> g_swapchain_generation{0};
 static void load_fg_timing()
 {
 	int timing = 0;
-	g_spaced.store(reshade::get_config_value(nullptr, "FrameWarp", "FrameGenTiming", timing) && timing == 1);
+	g_spaced.store(host::get_config("FrameGenTiming", timing) && timing == 1);
 }
 
 // How much earlier than now the mouse is read for this present's picture (experiment 3).
@@ -6812,7 +6809,7 @@ static bool cal_use(const float *old_grid, const float *new_grid, const double c
 			g_cal.saved = next;
 			g_cal.saved_us = now;
 			g_cal.have_saved = true;
-			reshade::set_config_value(nullptr, "FrameWarp", "TurnDegreesPerCount", static_cast<float>(next));
+			host::set_config("TurnDegreesPerCount", static_cast<float>(next));
 		}
 	}
 	if (now - g_cal.said_us > 1000000 && std::fabs(next - g_cal.said) > 0.02 * std::max(g_cal.said, 0.001))
@@ -14359,7 +14356,7 @@ static void draw_settings(reshade::api::effect_runtime *)
 		if (ImGui::Checkbox("Movement", &move))
 		{
 			g_move.store(move);
-			reshade::set_config_value(nullptr, "FrameWarp", "Movement", move);
+			host::set_config("Movement", move);
 			say("Frame Warp: the camera's movement is %s the warp (menu)", move ? "in" : "left out of");
 		}
 		tip("Walking is in the warp too: the picture is moved to the game's newest camera position.");
@@ -14370,7 +14367,7 @@ static void draw_settings(reshade::api::effect_runtime *)
 		if (ImGui::Checkbox("Controller", &pad))
 		{
 			g_stick_on.store(pad);
-			reshade::set_config_value(nullptr, "FrameWarp", "Controller", pad);
+			host::set_config("Controller", pad);
 			say("Frame Warp: a pad's stick is %s (menu)", pad ? "followed" : "not followed");
 		}
 		tip("The warp and draw ahead follow a controller's stick too.");
@@ -14379,7 +14376,7 @@ static void draw_settings(reshade::api::effect_runtime *)
 	if (ImGui::Checkbox("Base FPS cap", &cap))
 	{
 		g_cap.target.store(cap ? g_cap_choice : 0);
-		reshade::set_config_value(nullptr, "FrameWarp", "BaseFpsCap", cap);
+		host::set_config("BaseFpsCap", cap);
 	}
 	tip("Limits how fast the game draws its own frames; extra frames or frame generation make more shown frames from them. Turn off other FPS caps. F10 only toggles the warp.");
 	if (cap)
@@ -14391,7 +14388,7 @@ static void draw_settings(reshade::api::effect_runtime *)
 			{
 				g_cap_choice = choice;
 				g_cap.target.store(choice);
-				reshade::set_config_value(nullptr, "FrameWarp", "BaseFpsLimit", choice / 100.0f);
+				host::set_config("BaseFpsLimit", choice / 100.0f);
 			}
 		}
 		tip("10 to 500 FPS. Press Enter to apply. The cap is on the game's own frames; extra frames are shown on top.");
@@ -14413,7 +14410,7 @@ static void draw_settings(reshade::api::effect_runtime *)
 			g_fg_test.store(fg);
 			g_latency_reset.store(true);
 			g_latency_at.store(0);
-			reshade::set_config_value(nullptr, "FrameWarp", "FrameGen", fg);
+			host::set_config("FrameGen", fg);
 			say("Frame Warp: the experiment with frame generation is set to %d (menu)", fg);
 		}
 		tip("Keep DLSS Frame Generation ON in Cyberpunk. This optional switch enables generated frames under the warp. Extra frames are off while it is on.");
@@ -14429,7 +14426,7 @@ static void draw_settings(reshade::api::effect_runtime *)
 				g_fg_mult.store(mult);
 				g_latency_reset.store(true);
 				g_latency_at.store(0);
-				reshade::set_config_value(nullptr, "FrameWarp", "FrameGenMult", mult);
+				host::set_config("FrameGenMult", mult);
 				say("Frame Warp: frame generation is asked for %d pictures to a frame (menu; 0: what the game asks)", mult);
 			}
 			tip("How many pictures are shown for each frame the game draws.");
@@ -14437,7 +14434,7 @@ static void draw_settings(reshade::api::effect_runtime *)
 			if (ImGui::Combo("Frame generation timing", &timing, "Original\0Spaced\0"))
 			{
 				g_spaced.store(timing == 1);
-				reshade::set_config_value(nullptr, "FrameWarp", "FrameGenTiming", timing);
+				host::set_config("FrameGenTiming", timing);
 				g_latency_reset.store(true);
 				g_latency_at.store(0);
 			}
@@ -14453,7 +14450,7 @@ static void draw_settings(reshade::api::effect_runtime *)
 	{
 		extra = std::clamp(extra, 0, EXTRA_MOST + 1);
 		g_extra_fps.store(extra);
-		reshade::set_config_value(nullptr, "FrameWarp", "ExtraFps", extra);
+		host::set_config("ExtraFps", extra);
 	}
 	tip("The game's newest frame shown again, aimed at the mouse. 0 = off, far right = no limit. Paused while this menu is open.");
 	if (const char *const breaker = !generate ? layer_breaker() : nullptr)
@@ -14465,7 +14462,7 @@ static void draw_settings(reshade::api::effect_runtime *)
 		g_input_delay_ms.store(delay);
 		g_latency_reset.store(true);
 		g_latency_at.store(0);
-		reshade::set_config_value(nullptr, "FrameWarp", "InputDelay", delay);
+		host::set_config("InputDelay", delay);
 		say("Frame Warp: input delay %d ms (menu)", delay);
 	}
 	tip("Aims the warp where the mouse pointed this many ms ago instead of now: a smaller warp to make up (less stretched at the edges), at the cost of that much more picture lag. 0 = off. Works with the Streamline warp and with Games without Streamline. With Games without Streamline the mouse is only known as the game read it: if the game reads it in one go once a frame, the warp shrinks smoothly over that frame's turn and reaches none at the frame's own mouse position. Turn latency includes the applied delay. The slider has no effect while Frame Warp is off.");
@@ -14491,7 +14488,7 @@ static void draw_settings(reshade::api::effect_runtime *)
 	}
 	if (ImGui::IsItemDeactivatedAfterEdit())
 	{
-		reshade::set_config_value(nullptr, "FrameWarp", "EdgeBlur", g_smear.load());
+		host::set_config("EdgeBlur", g_smear.load());
 		say("Frame Warp: edge blur %.1f (menu)", g_smear.load());
 	}
 	tip("Smears the strip at the screen's edge that the warp has to make up when you turn. 0 = off.");
@@ -14502,7 +14499,7 @@ static void draw_settings(reshade::api::effect_runtime *)
 		if (ImGui::Checkbox("Fallback when the game does not use Streamline", &fallback))
 		{
 			g_generic_on.store(fallback);
-			reshade::set_config_value(nullptr, "FrameWarp", "GenericFallback", fallback);
+			host::set_config("GenericFallback", fallback);
 			say("Frame Warp: the fallback for games without Streamline switched %s (menu)", fallback ? "on" : "off");
 		}
 		tip("When the game does not hand its camera to Streamline, the warp turns the picture by how far the mouse\n"
@@ -14515,14 +14512,14 @@ static void draw_settings(reshade::api::effect_runtime *)
 			// (Set by hand: the measurement from the picture stops following it.)
 			if (g_generic_auto.exchange(false))
 			{
-				reshade::set_config_value(nullptr, "FrameWarp", "TurnAutoCalibrate", false);
+				host::set_config("TurnAutoCalibrate", false);
 				say("Frame Warp: fallback auto-calibration switched off (the turn slider was set by hand)");
 			}
 		}
 		if (ImGui::IsItemDeactivatedAfterEdit())
 		{
-			reshade::set_config_value(nullptr, "FrameWarp", "TurnDegreesPerCount", g_generic_turn.load());
-			reshade::set_config_value(nullptr, "FrameWarp", "TurnAutoCalibrate", false);
+			host::set_config("TurnDegreesPerCount", g_generic_turn.load());
+			host::set_config("TurnAutoCalibrate", false);
 			say("Frame Warp: fallback turn %.3f degrees per count (menu)", static_cast<double>(g_generic_turn.load()));
 		}
 		tip("How far the view turns for one count of mouse movement. Too low: the picture lags behind the mouse.\nToo high: it runs ahead.");
@@ -14530,7 +14527,7 @@ static void draw_settings(reshade::api::effect_runtime *)
 		if (ImGui::Checkbox("Learn the turn from the picture (auto-calibrate)", &auto_cal))
 		{
 			g_generic_auto.store(auto_cal);
-			reshade::set_config_value(nullptr, "FrameWarp", "TurnAutoCalibrate", auto_cal);
+			host::set_config("TurnAutoCalibrate", auto_cal);
 			say("Frame Warp: fallback auto-calibration switched %s (menu)", auto_cal ? "on" : "off");
 		}
 		tip("Measures how far the view turns for a count of mouse movement from the game's own frames over several\nframes at once (so a rough first guess quickly settles on the measured value), and keeps the slider above\non it. Dragging the slider switches this off.");
@@ -14542,7 +14539,7 @@ static void draw_settings(reshade::api::effect_runtime *)
 		}
 		if (ImGui::IsItemDeactivatedAfterEdit())
 		{
-			reshade::set_config_value(nullptr, "FrameWarp", "VerticalFov", g_generic_fov.load());
+			host::set_config("VerticalFov", g_generic_fov.load());
 			say("Frame Warp: fallback vertical field of view %.0f degrees (menu)", static_cast<double>(g_generic_fov.load()));
 		}
 		tip("The game's vertical field of view in the picture. Match it to the game's own setting.");
@@ -14551,7 +14548,7 @@ static void draw_settings(reshade::api::effect_runtime *)
 		{
 			dir = std::clamp(dir, 0, 2);
 			g_generic_dir.store(dir);
-			reshade::set_config_value(nullptr, "FrameWarp", "DepthDirection", dir);
+			host::set_config("DepthDirection", dir);
 			say("Frame Warp: fallback depth direction %d (menu; 0 auto, 1 normal, 2 reversed)", dir);
 		}
 		tip("Which way the game's depth runs. Auto reads it from the value the game clears its depth buffer with;\nset it by hand if the picture warps the wrong way.");
@@ -14559,7 +14556,7 @@ static void draw_settings(reshade::api::effect_runtime *)
 		if (ImGui::Checkbox("Keep the HUD still while the world turns", &hold_hud))
 		{
 			g_hold_hud.store(hold_hud);
-			reshade::set_config_value(nullptr, "FrameWarp", "HoldHudAuto", hold_hud);
+			host::set_config("HoldHudAuto", hold_hud);
 			say("Frame Warp: keeping the HUD still switched %s (menu)", hold_hud ? "on" : "off");
 		}
 		tip("Leaves the HUD and other pixels that stay put where they are while the world behind them turns.\nStarts once the turn per count has been measured. The warp never samples the HUD: where the scene behind it was\nhidden, the game's own pixel is kept for a frame. Extra frames use the same HUD and the same mark.");
@@ -14608,14 +14605,14 @@ static void draw_settings(reshade::api::effect_runtime *)
 	if (ImGui::Checkbox("Hide the small counters", &hide))
 	{
 		g_osd_hide.store(hide);
-		reshade::set_config_value(nullptr, "FrameWarp", "HideCounters", hide ? 1 : 0);
+		host::set_config("HideCounters", hide ? 1 : 0);
 	}
 	tip("Hides the fps and mouse delay lines ReShade draws, and the fps box of the extra frames.");
 	bool big = g_osd_big.load();
 	if (ImGui::Checkbox("Big fps and latency", &big))
 	{
 		g_osd_big.store(big);
-		reshade::set_config_value(nullptr, "FrameWarp", "BigCounter", big ? 1 : 0);
+		host::set_config("BigCounter", big ? 1 : 0);
 	}
 	tip("Move the mouse to measure turn latency. Tracks the input used by each warp or the game. Turn to GPU excludes presentation delay. Mouse hardware and monitor response are excluded.");
 	bool record = g_rec.load();
@@ -14721,47 +14718,47 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE addon_module, HMODULE re
 	if constexpr (!HUD_EXPERIMENT_PARKED)
 	{
 		bool show = false;
-		if (reshade::get_config_value(nullptr, "FrameWarp", "HudShow", show))
+		if (host::get_config("HudShow", show))
 			g_hud_show.store(show);
 		float threshold = 0.03f;
-		if (reshade::get_config_value(nullptr, "FrameWarp", "HudThreshold", threshold))
+		if (host::get_config("HudThreshold", threshold))
 			g_hud_threshold.store(std::clamp(threshold, 0.003f, 0.50f));
 		int view = 0;
-		if (reshade::get_config_value(nullptr, "FrameWarp", "HudView", view))
+		if (host::get_config("HudView", view))
 			g_hud_view.store(std::clamp(view, 0, 1));
 		int pick = 0;
-		if (reshade::get_config_value(nullptr, "FrameWarp", "HudCandidate", pick))
+		if (host::get_config("HudCandidate", pick))
 			g_hud_pick.store(std::clamp(pick, 0, HUD_CANDS - 1));
 	}
 	float limit = 80.f;
-	reshade::get_config_value(nullptr, "FrameWarp", "BaseFpsLimit", limit);
+	host::get_config("BaseFpsLimit", limit);
 	bool cap = false;
-	reshade::get_config_value(nullptr, "FrameWarp", "BaseFpsCap", cap);
+	host::get_config("BaseFpsCap", cap);
 	const int choice = base_cap::rate(limit);
 	g_cap_choice = choice ? choice : 8000;
 	g_cap.target.store(cap ? choice : 0);
 	bool pad = true;
-	if (reshade::get_config_value(nullptr, "FrameWarp", "Controller", pad))
+	if (host::get_config("Controller", pad))
 		g_stick_on.store(pad);
 	int extra = 60; // (60 when ReShade.ini has no ExtraFps)
 	int counters = 0;
-	if (reshade::get_config_value(nullptr, "FrameWarp", "HideCounters", counters))
+	if (host::get_config("HideCounters", counters))
 		g_osd_hide.store(counters != 0);
-	if (reshade::get_config_value(nullptr, "FrameWarp", "BigCounter", counters))
+	if (host::get_config("BigCounter", counters))
 		g_osd_big.store(counters != 0);
-	if (reshade::get_config_value(nullptr, "FrameWarp", "ExtraFps", extra))
+	if (host::get_config("ExtraFps", extra))
 		g_extra_fps.store(std::clamp(extra, 0, EXTRA_MOST + 1));
 	int delay = 0;
-	if (reshade::get_config_value(nullptr, "FrameWarp", "InputDelay", delay))
+	if (host::get_config("InputDelay", delay))
 		g_input_delay_ms.store(std::clamp(delay, 0, INPUT_DELAY_MOST));
 	int fg = 0;
-	if (reshade::get_config_value(nullptr, "FrameWarp", "FrameGen", fg))
+	if (host::get_config("FrameGen", fg))
 		g_fg_test.store(std::clamp(fg, 0, 3));
 	float smear = 0;
-	if (reshade::get_config_value(nullptr, "FrameWarp", "EdgeBlur", smear))
+	if (host::get_config("EdgeBlur", smear))
 		g_smear.store(smear < 0.05f ? 0.0f : std::clamp(smear, 0.0f, 2.0f));
 	int mult = 0;
-	if (reshade::get_config_value(nullptr, "FrameWarp", "FrameGenMult", mult))
+	if (host::get_config("FrameGenMult", mult))
 		g_fg_mult.store(mult >= 2 && mult <= FG_MULT_MOST ? mult : 0);
 	load_fg_timing();
 	reshade::register_event<reshade::addon_event::reshade_open_overlay>(on_open_overlay);
