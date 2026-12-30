@@ -40,7 +40,6 @@ private:
     ID3D12Device* device_ = nullptr;
     Microsoft::WRL::ComPtr<ID3D12RootSignature> signature_;
     Microsoft::WRL::ComPtr<ID3D12PipelineState> pipeline_;
-    Microsoft::WRL::ComPtr<ID3D12PipelineState> tile_pipeline_;
     Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> heap_;
     Microsoft::WRL::ComPtr<ID3D12Resource> upload_;
     uint8_t* upload_map_ = nullptr;

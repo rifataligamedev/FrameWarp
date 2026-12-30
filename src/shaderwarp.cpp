@@ -9,8 +9,8 @@
 #include "shaderwarp_shader.inl"
 
 namespace {
-constexpr uint32_t kRing = 16;                 // descriptor sets and camera buffers in flight
-constexpr uint32_t kDescriptors = kRing * 9;  // 7 SRVs (t0..t6) + 2 UAVs (u0, u1) per set
+constexpr uint32_t kRing = 16;              // descriptor sets and camera buffers in flight
+constexpr uint32_t kDescriptors = kRing * 6; // 5 SRVs (t0..t4) + 1 UAV (u0) per set
 
 // The shader sees four float4s at b0..b3 (size.xy, depth_size.xy, mask_size.xy, flags), so each field here must take
 // four slots: the sizes live in .xy and .zw is padding. (Packed as 2-float arrays, flags[2] would be read as
@@ -20,26 +20,6 @@ struct How
     float size[4], depth_size[4], mask_size[4], flags[4];
 };
 static_assert(sizeof(How) == 64, "16 root constants expected");
-
-// The optional motion-vector constants at b1 (40 root constants). The byte order matches the CBUFFER in
-// shaderwarp_shader.inl: extent.xy, decode, alpha; invalid, jittered, camera-included; jitter delta; rotation;
-// projection diagonal; tile/acceptance constants.
-struct MvGpu
-{
-    float extent[4], pars[4], jitter[4], rotation[16], proj[4], gate[4], gate2[4];
-};
-static_assert(sizeof(MvGpu) == 160, "40 root constants expected");
-
-D3D12_RESOURCE_BARRIER transition(ID3D12Resource* resource, D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after)
-{
-    D3D12_RESOURCE_BARRIER barrier = {};
-    barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-    barrier.Transition.pResource = resource;
-    barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-    barrier.Transition.StateBefore = before;
-    barrier.Transition.StateAfter = after;
-    return barrier;
-}
 }  // namespace
 
 ShaderWarp::ShaderWarp() = default;
@@ -48,7 +28,7 @@ ShaderWarp::~ShaderWarp() = default;
 bool ShaderWarp::build()
 {
     ID3D12Device* device = device_;
-    Microsoft::WRL::ComPtr<ID3DBlob> code, tile_code, errors, blob;
+    Microsoft::WRL::ComPtr<ID3DBlob> code, errors, blob;
     if (FAILED(D3DCompile(WARP_SOURCE, sizeof(WARP_SOURCE) - 1, "shaderwarp", nullptr, nullptr, "main", "cs_5_0", 0, 0, &code, &errors)))
     {
         char buf[400];
@@ -58,39 +38,26 @@ bool ShaderWarp::build()
         logf("Frame Warp: shader warp: %s", buf);
         return false;
     }
-    errors.Reset();
-    if (FAILED(D3DCompile(WARP_SOURCE, sizeof(WARP_SOURCE) - 1, "shaderwarp", nullptr, nullptr, "tile_main", "cs_5_0", 0, 0, &tile_code, &errors)))
-    {
-        char buf[400];
-        snprintf(buf, sizeof(buf), "the warp tile shader did not compile: %s",
-                 errors != nullptr ? static_cast<const char*>(errors->GetBufferPointer()) : "?");
-        status_ = buf;
-        logf("Frame Warp: shader warp: %s", buf);
-        return false;
-    }
 
     D3D12_DESCRIPTOR_RANGE ranges[2] = {};
     ranges[0].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
-    ranges[0].NumDescriptors = 7;
+    ranges[0].NumDescriptors = 5;
     ranges[0].OffsetInDescriptorsFromTableStart = 0;
     ranges[1].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
-    ranges[1].NumDescriptors = 2;
-    ranges[1].OffsetInDescriptorsFromTableStart = 7;
+    ranges[1].NumDescriptors = 1;
+    ranges[1].OffsetInDescriptorsFromTableStart = 5;
 
-    // (The target camera comes from the b2 buffer alone, which the add-on can rewrite at the gate after the present,
-    // so the shader has no present-time copy of it. b1 holds the optional motion-vector constants.)
-    D3D12_ROOT_PARAMETER parameters[4] = {};
+    // (b1 is not used: the target camera comes from the b2 buffer alone, which the add-on can rewrite at the gate
+    // after the present, so the shader has no present-time copy of it.)
+    D3D12_ROOT_PARAMETER parameters[3] = {};
     parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
     parameters[0].DescriptorTable.NumDescriptorRanges = 2;
     parameters[0].DescriptorTable.pDescriptorRanges = ranges;
     parameters[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
     parameters[1].Constants.ShaderRegister = 0;  // b0: sizes and flags
     parameters[1].Constants.Num32BitValues = 16;
-    parameters[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-    parameters[2].Constants.ShaderRegister = 1;  // b1: motion-vector constants
-    parameters[2].Constants.Num32BitValues = 40;
-    parameters[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
-    parameters[3].Descriptor.ShaderRegister = 2;  // b2: M and inverse(M), 128 bytes
+    parameters[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+    parameters[2].Descriptor.ShaderRegister = 2;  // b2: M and inverse(M), 128 bytes
 
     D3D12_STATIC_SAMPLER_DESC sampler = {};
     sampler.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
@@ -106,7 +73,7 @@ bool ShaderWarp::build()
     sampler.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
 
     D3D12_ROOT_SIGNATURE_DESC desc = {};
-    desc.NumParameters = 4;
+    desc.NumParameters = 3;
     desc.pParameters = parameters;
     desc.NumStaticSamplers = 1;
     desc.pStaticSamplers = &sampler;
@@ -126,13 +93,6 @@ bool ShaderWarp::build()
     if (FAILED(device->CreateComputePipelineState(&state, IID_PPV_ARGS(&pipeline_))))
     {
         status_ = "pipeline state failed";
-        logf("Frame Warp: shader warp: %s", status_.c_str());
-        return false;
-    }
-    state.CS = {tile_code->GetBufferPointer(), tile_code->GetBufferSize()};
-    if (FAILED(device->CreateComputePipelineState(&state, IID_PPV_ARGS(&tile_pipeline_))))
-    {
-        status_ = "tile pipeline state failed";
         logf("Frame Warp: shader warp: %s", status_.c_str());
         return false;
     }
@@ -177,7 +137,6 @@ void ShaderWarp::drop()
     upload_map_ = nullptr;
     upload_.Reset();
     heap_.Reset();
-    tile_pipeline_.Reset();
     pipeline_.Reset();
     signature_.Reset();
     slot_ = 0;
@@ -272,29 +231,22 @@ bool ShaderWarp::evaluate(ID3D12GraphicsCommandList* list, const WarpInputs& in)
     const uint32_t step = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
     const bool hud = in.backbuffer != nullptr && in.uiColorAlpha != nullptr;
     const bool masked = in.noWarpMask != nullptr;
-    const bool motion = in.motionVectors != nullptr && in.motionTiles != nullptr && in.motion.decode != 0 && in.motion.alpha > 0.0f &&
-                        in.motion.width > 0.0f && in.motion.height > 0.0f;
     // Never leave a descriptor empty: unused slots read a texture that is bound anyway. (With no depth on a pure
     // turn, the depth slot reads the colour texture too; the shader does not sample it then.)
     ID3D12Resource* const depth_texture = in.depth != nullptr ? in.depth : in.colour;
-    ID3D12Resource* const reads[7] = {in.colour, depth_texture, hud ? in.backbuffer : in.colour, hud ? in.uiColorAlpha : in.colour,
-                                      masked ? in.noWarpMask : depth_texture, motion ? in.motionVectors : in.colour,
-                                      motion ? in.motionTiles : in.colour};
+    ID3D12Resource* const reads[5] = {in.colour, depth_texture, hud ? in.backbuffer : in.colour, hud ? in.uiColorAlpha : in.colour,
+                                      masked ? in.noWarpMask : depth_texture};
     D3D12_CPU_DESCRIPTOR_HANDLE at = heap_->GetCPUDescriptorHandleForHeapStart();
-    at.ptr += static_cast<SIZE_T>(slot) * 9 * step;
+    at.ptr += static_cast<SIZE_T>(slot) * 6 * step;
     for (ID3D12Resource* one : reads)
     {
         device->CreateShaderResourceView(one, nullptr, at);
         at.ptr += step;
     }
     device->CreateUnorderedAccessView(in.output, nullptr, nullptr, at);
-    at.ptr += step;
-    // (The second UAV is the tile buffer for the tile-statistics pass; with no motion data it may name the output
-    // because that pass is not dispatched.)
-    device->CreateUnorderedAccessView(motion ? in.motionTiles : in.output, nullptr, nullptr, at);
 
     D3D12_GPU_DESCRIPTOR_HANDLE table = heap_->GetGPUDescriptorHandleForHeapStart();
-    table.ptr += static_cast<SIZE_T>(slot) * 9 * step;
+    table.ptr += static_cast<SIZE_T>(slot) * 6 * step;
 
     How how = {};
     how.size[0] = static_cast<float>(in.width);
@@ -327,53 +279,13 @@ bool ShaderWarp::evaluate(ID3D12GraphicsCommandList* list, const WarpInputs& in)
         cameras = upload_->GetGPUVirtualAddress() + static_cast<size_t>(slot) * 256;
     }
 
-    MvGpu mv = {};
-    mv.extent[0] = in.motion.width;
-    mv.extent[1] = in.motion.height;
-    mv.extent[2] = static_cast<float>(in.motion.decode);
-    mv.extent[3] = in.motion.alpha;
-    mv.pars[0] = in.motion.invalid;
-    mv.pars[1] = (in.motion.flags & 1u) != 0 ? 1.0f : 0.0f;
-    mv.pars[2] = (in.motion.flags & 2u) != 0 ? 1.0f : 0.0f;
-    mv.jitter[0] = in.motion.jitterDelta[0];
-    mv.jitter[1] = in.motion.jitterDelta[1];
-    memcpy(mv.rotation, in.motion.rotation, sizeof(mv.rotation));
-    mv.proj[0] = in.motion.proj[0];
-    mv.proj[1] = in.motion.proj[1];
-    // Fixed RG-MC constants: 32 px applied cap at 1080p (scaled in the shader), 1.5 px/frame tile threshold,
-    // agreement max(1 px, 0.25 * |r_tile|), 75% of a tile's samples valid and agreeing, 45 degree direction reject.
-    mv.gate[0] = 32.0f;
-    mv.gate[1] = 1.5f;
-    mv.gate[2] = 1.0f;
-    mv.gate[3] = 0.25f;
-    mv.gate2[0] = 0.75f;
-    mv.gate2[1] = 0.70710678f;
-    mv.gate2[2] = 16.0f;
-
-    const D3D12_RESOURCE_STATES rest = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
     ID3D12DescriptorHeap* heaps[] = {heap_.Get()};
     list->SetDescriptorHeaps(1, heaps);
     list->SetComputeRootSignature(signature_.Get());
+    list->SetPipelineState(pipeline_.Get());
     list->SetComputeRootDescriptorTable(0, table);
     list->SetComputeRoot32BitConstants(1, 16, &how, 0);
-    list->SetComputeRoot32BitConstants(2, 40, &mv, 0);
-    list->SetComputeRootConstantBufferView(3, cameras);
-    if (motion)
-    {
-        // (a) The tile-statistics pass: one 8x8 group per 16x16 tile, written to the add-on's tile buffer.
-        D3D12_RESOURCE_BARRIER barrier = transition(in.motionTiles, rest, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-        list->ResourceBarrier(1, &barrier);
-        list->SetPipelineState(tile_pipeline_.Get());
-        list->Dispatch((in.width + 15) / 16, (in.height + 15) / 16, 1);
-        D3D12_RESOURCE_BARRIER uav = {};
-        uav.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
-        uav.UAV.pResource = in.motionTiles;
-        list->ResourceBarrier(1, &uav);
-        barrier = transition(in.motionTiles, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, rest);
-        list->ResourceBarrier(1, &barrier);
-    }
-    // (b) The colour pass: today's single dispatch when motion is off or missing.
-    list->SetPipelineState(pipeline_.Get());
+    list->SetComputeRootConstantBufferView(2, cameras);
     list->Dispatch((in.width + 7) / 8, (in.height + 7) / 8, 1);
     status_ = "ok";
     return true;

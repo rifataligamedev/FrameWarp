@@ -17,19 +17,6 @@ static bool test_get_timing(int &value)
 	value = saved_timing;
 	return true;
 }
-static int test_motion_aware = -1, test_motion_capture = -1;
-static bool test_get_motion_aware(int &value)
-{
-	if (test_motion_aware == -1) return false;
-	value = test_motion_aware;
-	return true;
-}
-static bool test_get_motion_capture(int &value)
-{
-	if (test_motion_capture == -1) return false;
-	value = test_motion_capture;
-	return true;
-}
 // The add-on's say() calls this in the test program: the last line written is kept, and every line, so that the
 // tests can look for what the add-on said (see cal_said_since).
 static std::string test_last_line;
@@ -49,7 +36,6 @@ static void test_say(const char *text)
 #include "hold.h"
 #include "sl1_next_tests.h"
 #include "sl1_hud_tests.h"
-#include "motion_aware_tests.h"
 using namespace views;
 // A crash in the test program must say which exception it was and where, and the lines before it must already be
 // in the log: CI runs this with its output sent to a file.
@@ -358,8 +344,4 @@ int main(int argc, char **argv)
 	test_sl1_hud_and_gun_warp();
 	test_hud();
 	test_sl1_next_camera();
-	test_motion_aware_parts();
-	test_motion_aware_copy();
-	test_motion_aware_proof_parts();
-	test_motion_aware_present();
 }

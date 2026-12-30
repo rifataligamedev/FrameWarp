@@ -194,7 +194,7 @@ namespace sl
 	};
 
 	const uint32_t FEATURE_DLSS = 0, FEATURE_DLSS_RR = 1001;
-	const uint32_t BUFFER_DEPTH = 0, BUFFER_MVEC = 1, BUFFER_HUDLESS = 2, BUFFER_UI = 23;
+	const uint32_t BUFFER_DEPTH = 0, BUFFER_HUDLESS = 2, BUFFER_UI = 23;
 	const uint32_t VALID_UNTIL_PRESENT = 1;
 	const uint32_t FEATURE_DLSS_G = 1000, FEATURE_REFLEX = 3;
 	const uint32_t MARKER_SIMULATION_START = 0, MARKER_PRESENT_START = 4;
@@ -1088,13 +1088,6 @@ struct Frame
 	// Which of our copies holds its depth, and the part of it that counts.
 	int depth = -1;
 	uint32_t depth_size[2] = {};
-	// Which of our copies holds its motion vectors (MVec), the part that counts, and why a copy was not made.
-	int mv = -1;
-	uint32_t mv_size[2] = {};
-	DXGI_FORMAT mv_format = DXGI_FORMAT_UNKNOWN;
-	// Streamline's motion-vector constants, stored for the RG-MC gate and log (the clip matrices are logged only).
-	float mv_clip_to_prev[16] = {}, mv_prev_to_clip[16] = {}, mv_jitter[2] = {}, mv_scale[2] = {}, mv_invalid = 0, mv_near = 0, mv_far = 0;
-	uint8_t mv_flags = 0, mv_fail = 0;
 	// How far ahead of the game's own camera the frame was drawn (heading and pitch, radians; see "Drawing ahead").
 	double lead[2] = {};
 	bool has_lead = false;
@@ -1610,28 +1603,10 @@ static int g_cap_choice = 8000; // Menu preference, retained when the cap is off
 // Whether the camera's going through the world (walking) is in the warp, or its turning alone.
 static std::atomic<bool> g_move{false};
 
-static std::atomic<bool> g_mv_aware{false}, g_mv_capture{false};
-// The readback proof every copied frame (ExtraMotionCapture 2 or more) instead of sampled (1).
-static std::atomic<bool> g_mv_proof_all{false};
-// Copies made with capture on since the present copy's objects were made (the sampling phase).
-static uint32_t g_mv_proof_seen = 0;
-
 static void load_movement()
 {
 	bool move = false;
 	g_move.store(reshade::get_config_value(nullptr, "FrameWarp", "Movement", move) && move);
-}
-
-// The motion-aware experiment (extra-layer pictures only, software warp only): both default off, read once at start.
-// ExtraMotionCapture: 1 samples the readback proof (the first 16 copied frames, then every 8th); 2 or more
-// proves every copied frame.
-static void load_motion_aware()
-{
-	int aware = 0, capture = 0;
-	const bool on = reshade::get_config_value(nullptr, "FrameWarp", "ExtraMotionAware", aware) && aware != 0;
-	g_mv_aware.store(on, std::memory_order_relaxed);
-	g_mv_capture.store(on && reshade::get_config_value(nullptr, "FrameWarp", "ExtraMotionCapture", capture) && capture != 0, std::memory_order_relaxed);
-	g_mv_proof_all.store(on && capture >= 2, std::memory_order_relaxed);
 }
 // A check of the whole path without anyone at the mouse: with a file
 // framewarp-selftest.on next to the add-on, the first frames that have a
@@ -1720,1002 +1695,6 @@ static void copy_depth(uint32_t index, ID3D12GraphicsCommandList *list)
 	frame.depth_size[0] = tag.size[0] != 0 ? tag.size[0] : static_cast<uint32_t>(desc.Width);
 	frame.depth_size[1] = tag.size[1] != 0 ? tag.size[1] : desc.Height;
 	g_depth_copies.fetch_add(1, std::memory_order_relaxed);
-}
-
-// --- Motion vectors (MVec): the tag, the copy, the plan -------------------------------
-//
-// The extra layer's motion-aware experiment (ExtraMotionAware, default off) uses Streamline's MVec tag (1). The
-// tagged part is copied into a ring of the add-on's own textures, on the add-on's command list at the present
-// (mv_present_copy: the path for games whose upscaler is not DLSS) or on the game's list at the next DLSS/DLSS-RR
-// evaluation (copy_mv, the way the depth buffer is copied). The decode, camera subtraction and acceptance happen
-// in shaderwarp_shader.inl; the pure helpers here decide whether the copied vectors may be used, and what
-// constants the shader gets.
-static const uint8_t MV_FLAG_CAMERA = 1, MV_FLAG_3D = 2, MV_FLAG_RESET = 4, MV_FLAG_DILATED = 8, MV_FLAG_JITTERED = 16,
-	MV_FLAG_NOT_RENDERING = 32, MV_FLAG_ORTHO = 64;
-
-enum MvReason : uint8_t
-{
-	MV_OK = 0, MV_OFF, MV_NGX, MV_NO_COPY, MV_NO_PRESENT, MV_BAD_FORMAT, MV_BAD_EXTENT, MV_NO_DECODE, MV_NO_PREV, MV_NO_CAMERA,
-	MV_RESET, MV_ORTHO, MV_3D, MV_NOT_RENDERING, MV_TRANSLATED, MV_FOV, MV_ALPHA, MV_NO_GAME, MV_TILE_FAIL, MV_FAILED,
-	MV_REASON_COUNT
-};
-static const char *const MV_REASON_NAME[MV_REASON_COUNT] = {
-	"ok", "off", "NVIDIA runtime in use", "no tag or no copy", "no copy at the present", "format not RG16F/RG32F",
-	"extent is not the picture size", "no decode case matched", "no previous frame", "no usable camera", "reset flag",
-	"orthographic projection", "3D motion vectors", "not rendering game frames", "camera translated", "field of view changed",
-	"alpha off (or over 0.6 game frames)", "not a game frame", "tile buffer could not be made", "warp failed"
-};
-
-struct MvTag
-{
-	ID3D12Resource *texture = nullptr;
-	uint32_t state = 0, size[2] = {}, id = 0, extent[4] = {};
-	DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
-	// The frame slSetConstants last named when the tag came, and when it came. The present copy only copies a
-	// tag whose frame is the frame being presented.
-	uint32_t frame = 0xFFFFFFFFu;
-	uint64_t at_us = 0;
-};
-static MvTag g_mv_tag;
-static bool g_mv_pending = false;
-static std::atomic<bool> g_mv_pending_now{false};
-// The frame slSetConstants last named (the game sets the camera, then tags the frame's vectors).
-static std::atomic<uint32_t> g_sl1_constants_frame{0xFFFFFFFFu};
-static ComPtr<ID3D12Resource> g_mv[3];
-static uint64_t g_mv_like[3] = {};
-static ComPtr<ID3D12Resource> g_mv_tiles;
-static uint64_t g_mv_tiles_like[3] = {};
-static ComPtr<ID3D12Resource> g_cap_output;
-static uint64_t g_cap_like[3] = {};
-static uint32_t g_cap_pair = 0;
-static uint64_t g_cap_stamp = 0;
-static std::atomic<uint64_t> g_mv_copies{0}, g_mv_copies_eval{0}, g_mv_copies_present{0}, g_mv_tagged{0}, g_mv_stale{0};
-static std::atomic<uint64_t> g_mv_missing{0}, g_mv_old{0}, g_mv_ahead{0}, g_mv_wait_failed{0};
-// The present copy's own cost on the presenting thread: calls, their total time, the longest single call.
-static std::atomic<uint64_t> g_mv_present_calls{0}, g_mv_present_us_sum{0}, g_mv_present_us_most{0};
-static std::atomic<uint64_t> g_mv_reasons[MV_REASON_COUNT];
-static std::atomic<uint64_t> g_mv_cap_seen{0}, g_mv_cap_pairs{0}, g_mv_cap_active_sum{0}, g_mv_cap_tiles_total{0};
-static std::atomic<uint64_t> g_mv_cap_invalid{0}, g_mv_cap_samples{0};
-
-static bool mv_format_ok(DXGI_FORMAT format)
-{
-	return format == DXGI_FORMAT_R16G16_FLOAT || format == DXGI_FORMAT_R32G32_FLOAT;
-}
-
-// The decode case fixed by mvec_scale and the copied extent: 1 pixel-space (1/w, 1/h), 2 normalised (1, 1), 0 neither.
-static uint32_t mv_decode_case(float sx, float sy, uint32_t width, uint32_t height)
-{
-	if (!std::isfinite(sx) || !std::isfinite(sy) || width == 0 || height == 0)
-		return 0;
-	const bool pixel = std::fabs(sx - 1.0f / static_cast<float>(width)) <= 1e-4f && std::fabs(sy - 1.0f / static_cast<float>(height)) <= 1e-4f;
-	const bool normal = std::fabs(sx - 1.0f) <= 1e-4f && std::fabs(sy - 1.0f) <= 1e-4f;
-	return pixel != normal ? (pixel ? 1u : 2u) : 0u;
-}
-
-// alpha = dt / T_game, clamped to [0, 0.5]; negative when the path is off (no game interval, or over 0.6 game frames).
-static float mv_alpha(uint64_t dt_us, uint64_t game_us)
-{
-	if (game_us == 0)
-		return -1.0f;
-	const double ratio = static_cast<double>(dt_us) / static_cast<double>(game_us);
-	if (ratio > 0.6)
-		return -1.0f;
-	return static_cast<float>(std::min(ratio, 0.5));
-}
-
-// R_prev^T * R_cur in the row-vector convention: out[j*4+i] = dot(cur_basis[j], prev_basis[i]).
-static void mv_rotation(const Axes &cur, const Axes &prev, float out[16])
-{
-	const Vec3 a[3] = {cur.right, cur.up, cur.fwd}, b[3] = {prev.right, prev.up, prev.fwd};
-	for (int j = 0; j < 3; j++)
-		for (int i = 0; i < 3; i++)
-			out[j * 4 + i] = static_cast<float>(dot(a[j], b[i]));
-	for (int k = 0; k < 4; k++)
-		out[3 * 4 + k] = out[k * 4 + 3] = 0.0f;
-	out[15] = 1.0f;
-}
-
-// --- Readback proof of the copied vectors (ExtraMotionCapture, only with ExtraMotionAware) -----------
-//
-// With capture on, the present copy also copies each copied frame's ring slot into a readback buffer, on the same
-// list right after the ring copy, and the CPU analyses it at a later present without waiting for it. It proves
-// what the copy holds: raw magnitude percentiles, the invalid share, how well the camera's own field explains
-// the vectors (this frame's field against the previous frame's), and how much changed since the previous
-// captured frame. It is a check only: nothing here feeds the warp or RG-MC.
-
-static const int MV_PROOF_COLS = 64, MV_PROOF_ROWS = 36, MV_PROOF_SAMPLES = MV_PROOF_COLS * MV_PROOF_ROWS;
-enum MvProofState : uint8_t
-{
-	MV_PROOF_NONE = 0, MV_PROOF_FRESH, MV_PROOF_STILL, MV_PROOF_STALE, MV_PROOF_BAD, MV_PROOF_STATE_COUNT
-};
-static const char *const MV_PROOF_NAME[MV_PROOF_STATE_COUNT] = {"none", "fresh", "still", "stale", "bad"};
-
-// A half-precision float (R16G16_FLOAT), as a float.
-static float mv_half(uint16_t h)
-{
-	const uint32_t sign = (h >> 15) & 1u, exponent = (h >> 10) & 0x1Fu, mantissa = h & 0x3FFu;
-	uint32_t bits = 0;
-	if (exponent == 0)
-	{
-		if (mantissa != 0)
-		{
-			int e = -1;
-			uint32_t m = mantissa;
-			do
-			{
-				m <<= 1;
-				e++;
-			} while ((m & 0x400u) == 0);
-			bits = (sign << 31) | (static_cast<uint32_t>(127 - 15 - e) << 23) | ((m & 0x3FFu) << 13);
-		}
-		else
-			bits = sign << 31;
-	}
-	else if (exponent == 31)
-		bits = (sign << 31) | 0x7F800000u | (mantissa << 13);
-	else
-		bits = (sign << 31) | ((exponent + (127 - 15)) << 23) | (mantissa << 13);
-	float out = 0;
-	memcpy(&out, &bits, sizeof(out));
-	return out;
-}
-
-// The camera's own flow at pixel centre (px, py): where the ray through that pixel of this frame's view lands
-// in the previous frame's view, minus the pixel's place (pixels, current to previous like the vectors). False
-// when it faces behind the previous camera. The same formula as camera_q in shaderwarp_shader.inl.
-static bool mv_proof_flow(const float proj[2], const float rot[16], uint32_t width, uint32_t height, float px, float py, float out[2])
-{
-	out[0] = out[1] = 0;
-	if (width == 0 || height == 0 || std::fabs(proj[0]) < 1e-9f || std::fabs(proj[1]) < 1e-9f)
-		return false;
-	const float ndcx = px / static_cast<float>(width) * 2.0f - 1.0f, ndcy = 1.0f - py / static_cast<float>(height) * 2.0f;
-	const float rx = ndcx / proj[0], ry = ndcy / proj[1], rz = 1.0f;
-	const float vx = rx * rot[0] + ry * rot[4] + rz * rot[8];
-	const float vy = rx * rot[1] + ry * rot[5] + rz * rot[9];
-	const float vz = rx * rot[2] + ry * rot[6] + rz * rot[10];
-	if (vz <= 1e-6f)
-		return false;
-	const float n2x = vx * proj[0] / vz, n2y = vy * proj[1] / vz;
-	const float qx = (n2x * 0.5f + 0.5f) * static_cast<float>(width), qy = (0.5f - n2y * 0.5f) * static_cast<float>(height);
-	out[0] = qx - px;
-	out[1] = qy - py;
-	return std::isfinite(out[0]) && std::isfinite(out[1]);
-}
-
-struct MvProofIn
-{
-	const uint8_t *data = nullptr;  // the copied extent: row_pitch bytes a row, w x h texels
-	uint32_t row_pitch = 0, width = 0, height = 0;
-	DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
-	uint8_t decode = 0, flags = 0;  // decode: 1 pixel-space, 2 normalised; flags: the frame's MV_FLAG_* bits
-	float invalid = 0, jitter[2] = {};
-	float proj[2] = {}, rotation[16] = {};
-	float prev_proj[2] = {}, prev_rotation[16] = {};
-	bool have_field = false;  // the previous frame's camera field is known (for the comparison)
-	const float *prev = nullptr;  // sampled raw values of the previous analysed capture (MV_PROOF_SAMPLES * 2), or null
-};
-struct MvProofOut
-{
-	uint64_t samples = 0, invalid = 0;
-	float p50 = 0, p90 = 0, p99 = 0;  // raw decoded magnitude percentiles, pixels
-	float near_zero = 0;              // share of valid samples with |d| < 0.25 px (the background share when the camera is not in the vectors)
-	float cam_now = 0, cam_prev = 0;  // share of valid samples within 1 px of this / the previous frame's camera field
-	float moved = 0;                  // mean |this frame's field - the previous frame's field| over the samples, pixels
-	float changed = 0;                // share of valid samples whose decoded value differs from the previous capture by more than 0.01 px
-	uint8_t state = MV_PROOF_NONE;
-};
-
-// Analyses one copied frame's readback (pure: no GPU calls). Fills samples_out with the sampled decoded vectors
-// (cols x rows pairs, row-major; cols = min(width, 64), rows = min(height, 36)) for the next call's comparison.
-static void mv_proof_analyze(const MvProofIn &in, MvProofOut &out, float *samples_out, uint32_t *cols_out, uint32_t *rows_out)
-{
-	out = MvProofOut{};
-	const uint32_t cols = std::min<uint32_t>(in.width, MV_PROOF_COLS), rows = std::min<uint32_t>(in.height, MV_PROOF_ROWS);
-	if (cols_out != nullptr)
-		*cols_out = cols;
-	if (rows_out != nullptr)
-		*rows_out = rows;
-	if (samples_out != nullptr)
-		memset(samples_out, 0, sizeof(float) * MV_PROOF_SAMPLES * 2);
-	const bool half = in.format == DXGI_FORMAT_R16G16_FLOAT, full = in.format == DXGI_FORMAT_R32G32_FLOAT;
-	if (in.data == nullptr || in.width == 0 || in.height == 0 || cols == 0 || rows == 0 || !(half || full) || (in.decode != 1 && in.decode != 2))
-	{
-		if (cols_out != nullptr)
-			*cols_out = 0;
-		if (rows_out != nullptr)
-			*rows_out = 0;
-		out.state = MV_PROOF_BAD;
-		return;
-	}
-	const bool jittered = (in.flags & MV_FLAG_JITTERED) != 0, camera = (in.flags & MV_FLAG_CAMERA) != 0;
-	float magnitude[MV_PROOF_SAMPLES] = {};
-	size_t valid_n = 0;  // (only the valid samples' magnitudes go into the percentiles)
-	uint64_t changed = 0, changed_valid = 0;
-	for (uint32_t ry = 0; ry < rows; ry++)
-		for (uint32_t rx = 0; rx < cols; rx++)
-		{
-			const uint32_t x = (2 * rx + 1) * in.width / (2 * cols), y = (2 * ry + 1) * in.height / (2 * rows);
-			const size_t at = static_cast<size_t>(y) * in.row_pitch + static_cast<size_t>(x) * (half ? 4 : 8);
-			float rawx, rawy;
-			if (half)
-			{
-				uint16_t hx, hy;
-				memcpy(&hx, in.data + at, 2);
-				memcpy(&hy, in.data + at + 2, 2);
-				rawx = mv_half(hx);
-				rawy = mv_half(hy);
-			}
-			else
-			{
-				memcpy(&rawx, in.data + at, 4);
-				memcpy(&rawy, in.data + at + 4, 4);
-			}
-			out.samples++;
-			const size_t sample = static_cast<size_t>(ry) * cols + rx;
-			const bool bad = !std::isfinite(rawx) || !std::isfinite(rawy) || (in.invalid != 0.0f && (rawx == in.invalid || rawy == in.invalid));
-			if (bad)
-			{
-				out.invalid++;
-				continue;
-			}
-			float dx, dy;
-			if (in.decode == 1)
-				dx = rawx, dy = rawy;
-			else
-				dx = rawx * static_cast<float>(in.width) * 0.5f, dy = -rawy * static_cast<float>(in.height) * 0.5f;
-			if (jittered)
-			{
-				dx -= in.jitter[0];
-				dy -= in.jitter[1];
-			}
-			if (!std::isfinite(dx) || !std::isfinite(dy))
-			{
-				out.invalid++;
-				continue;
-			}
-			const float len = std::sqrt(dx * dx + dy * dy);
-			magnitude[valid_n++] = len;
-			if (len < 0.25f)
-				out.near_zero += 1.0f;
-			if (in.prev != nullptr)
-			{
-				const float px = in.prev[sample * 2], py = in.prev[sample * 2 + 1];
-				changed_valid++;
-				if (std::fabs(px - dx) > 0.01f || std::fabs(py - dy) > 0.01f)
-					changed++;
-			}
-			if (samples_out != nullptr)
-			{
-				samples_out[sample * 2] = dx;
-				samples_out[sample * 2 + 1] = dy;
-			}
-			const float pf[2] = {static_cast<float>(x) + 0.5f, static_cast<float>(y) + 0.5f};
-			if (in.have_field)
-			{
-				float q[2], p[2];
-				if (mv_proof_flow(in.proj, in.rotation, in.width, in.height, pf[0], pf[1], q) &&
-					mv_proof_flow(in.prev_proj, in.prev_rotation, in.width, in.height, pf[0], pf[1], p))
-				{
-					const float ex = dx - q[0], ey = dy - q[1];
-					if (ex * ex + ey * ey <= 1.0f)
-						out.cam_now += 1.0f;
-					const float fx = dx - p[0], fy = dy - p[1];
-					if (fx * fx + fy * fy <= 1.0f)
-						out.cam_prev += 1.0f;
-					const float mx = q[0] - p[0], my = q[1] - p[1];
-					out.moved += std::sqrt(mx * mx + my * my);
-				}
-			}
-		}
-	const uint64_t valid = valid_n;
-	if (valid == 0)
-	{
-		out.state = MV_PROOF_BAD;
-		return;
-	}
-	const float fvalid = static_cast<float>(valid);
-	out.near_zero /= fvalid;
-	out.cam_now /= fvalid;
-	out.cam_prev /= fvalid;
-	out.moved /= fvalid;
-	out.changed = changed_valid != 0 ? static_cast<float>(changed) / static_cast<float>(changed_valid) : 0.0f;
-	// The percentiles over the valid samples' magnitudes only.
-	std::sort(magnitude, magnitude + valid_n);
-	const uint64_t n = valid;
-	out.p50 = magnitude[(n - 1) * 50 / 100];
-	out.p90 = magnitude[(n - 1) * 90 / 100];
-	out.p99 = magnitude[(n - 1) * 99 / 100];
-	// Classification: mostly invalid is bad; the same raw values as the last capture while the camera field moved
-	// (or matching the previous frame's field better than this frame's) is stale; unchanged with a still field is
-	// still; anything else is fresh.
-	const bool have_changed = in.prev != nullptr && changed_valid != 0;
-	const bool camera_field = in.have_field && camera;
-	if (static_cast<float>(valid) < 0.75f * static_cast<float>(out.samples))
-		out.state = MV_PROOF_BAD;
-	else if (camera_field && have_changed && out.moved > 0.25f && out.changed < 0.01f)
-		out.state = MV_PROOF_STALE;
-	else if (camera_field && out.cam_prev > out.cam_now + 0.20f && out.cam_now < 0.50f)
-		out.state = MV_PROOF_STALE;
-	else if (have_changed && out.changed < 0.01f)
-		out.state = MV_PROOF_STILL;
-	else
-		out.state = MV_PROOF_FRESH;
-}
-
-struct MvPlan
-{
-	uint8_t reason = MV_OK, decode = 0, flags = 0;
-	float invalid = 0, jitter[2] = {}, rotation[16] = {}, proj[2] = {};
-};
-
-// Whether a frame's copied vectors may be used, and the constants they are used with. Pure: no GPU calls, so the
-// offline tests exercise the same gate as the game.
-static MvPlan mv_plan(const Frame &frame, const Frame &before, uint32_t index, bool has_copy, uint32_t width, uint32_t height)
-{
-	MvPlan plan;
-	if (!has_copy || frame.mv < 0 || frame.index != index)
-	{
-		plan.reason = frame.index == index && frame.mv_fail != 0 ? frame.mv_fail : static_cast<uint8_t>(MV_NO_COPY);
-		return plan;
-	}
-	if (!mv_format_ok(frame.mv_format))
-	{
-		plan.reason = MV_BAD_FORMAT;
-		return plan;
-	}
-	if (frame.mv_size[0] != width || frame.mv_size[1] != height || width == 0 || height == 0)
-	{
-		plan.reason = MV_BAD_EXTENT;
-		return plan;
-	}
-	plan.decode = static_cast<uint8_t>(mv_decode_case(frame.mv_scale[0], frame.mv_scale[1], width, height));
-	if (plan.decode == 0)
-	{
-		plan.reason = MV_NO_DECODE;
-		return plan;
-	}
-	if (before.index != index - 1)
-	{
-		plan.reason = MV_NO_PREV;
-		return plan;
-	}
-	const float p00 = frame.view_to_clip[0], p11 = frame.view_to_clip[5];
-	if (!frame.has_camera || !before.has_camera || !frame.has_pos || !before.has_pos || !std::isfinite(p00) || !std::isfinite(p11) ||
-		std::fabs(p00) < 1e-9f || std::fabs(p11) < 1e-9f)
-	{
-		plan.reason = MV_NO_CAMERA;
-		return plan;
-	}
-	if ((frame.mv_flags & MV_FLAG_RESET) != 0)
-	{
-		plan.reason = MV_RESET;
-		return plan;
-	}
-	if ((frame.mv_flags & MV_FLAG_ORTHO) != 0)
-	{
-		plan.reason = MV_ORTHO;
-		return plan;
-	}
-	if ((frame.mv_flags & MV_FLAG_3D) != 0)
-	{
-		plan.reason = MV_3D;
-		return plan;
-	}
-	if ((frame.mv_flags & MV_FLAG_NOT_RENDERING) != 0)
-	{
-		plan.reason = MV_NOT_RENDERING;
-		return plan;
-	}
-	double moved = 0;
-	for (int i = 0; i < 3; i++)
-	{
-		const double d = frame.pos[i] - before.pos[i];
-		moved += d * d;
-	}
-	if (std::sqrt(moved) > 1e-4)
-	{
-		plan.reason = MV_TRANSLATED;
-		return plan;
-	}
-	if (!std::isfinite(frame.fov) || !std::isfinite(before.fov) || std::fabs(static_cast<double>(frame.fov) - before.fov) > 1e-4 * 57.29577951308232)
-	{
-		plan.reason = MV_FOV;
-		return plan;
-	}
-	plan.reason = MV_OK;
-	plan.flags = static_cast<uint8_t>(((frame.mv_flags & MV_FLAG_JITTERED) != 0 ? 1 : 0) | ((frame.mv_flags & MV_FLAG_CAMERA) != 0 ? 2 : 0));
-	plan.invalid = frame.mv_invalid;
-	for (int i = 0; i < 2; i++)
-		plan.jitter[i] = frame.mv_jitter[i] - before.mv_jitter[i];
-	mv_rotation(frame.axes, before.axes, plan.rotation);
-	plan.proj[0] = p00;
-	plan.proj[1] = p11;
-	return plan;
-}
-
-// The present copy's own objects (made lazily on g_device the first time a tag is copied at a present): a ring of
-// three allocators, one command list and a fence. The list runs on the game's present queue, after the game's
-// commands for the frame being presented and before the next frame's commands; a slot is only reset again once
-// the fence shows its last copy finished, and a present whose slot is still busy copies nothing and never waits.
-// (See mv_present_copy.)
-static ComPtr<ID3D12GraphicsCommandList> g_mv_list;
-static ID3D12CommandList *g_mv_inside = nullptr;
-static thread_local bool t_making_mv = false;
-static ComPtr<ID3D12CommandAllocator> g_mv_allocator[3];
-static uint64_t g_mv_sent_of[3] = {}, g_mv_sent = 0, g_mv_presents = 0;
-static ComPtr<ID3D12Fence> g_mv_fence;
-static bool g_mv_list_open = false, g_mv_objects_failed = false;
-
-// The proof's readback buffers (one for each allocator slot), the entry waiting for each, and the previous
-// analysed capture's sampled vectors for the changed comparison. (Under g_lock, except the atomics.)
-struct MvProof
-{
-	bool pending = false, have_field = false;
-	uint64_t seq = 0, ready = 0, tag_ptr = 0, tag_at_us = 0;
-	uint32_t present_frame = 0xFFFFFFFFu, ring_slot = 0, tag_frame = 0xFFFFFFFFu, tag_id = 0, tag_state = 0;
-	uint32_t tag_size[2] = {}, tag_extent[4] = {}, width = 0, height = 0, row_pitch = 0, sample_cols = 0, sample_rows = 0;
-	DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
-	uint8_t decode = 0, flags = 0;
-	float invalid = 0, jitter[2] = {}, proj[2] = {}, rotation[16] = {}, prev_proj[2] = {}, prev_rotation[16] = {};
-	uint32_t prev_frame = 0xFFFFFFFFu;
-	bool cam_valid = false;  // all three cameras (this, previous, the one before) were there for the field comparison
-};
-static ComPtr<ID3D12Resource> g_mv_read[3];
-static uint64_t g_mv_read_like[3][3] = {};  // per slot: {width, height, format}
-static MvProof g_mv_proofs[3];
-static uint64_t g_mv_proof_seq = 0;
-static std::atomic<uint64_t> g_mv_proof_total{0};
-static bool g_mv_proof_prev_valid = false;
-static float g_mv_proof_prev[MV_PROOF_SAMPLES * 2] = {};
-static std::atomic<uint64_t> g_mv_proof_skipped{0}, g_mv_proof_states[MV_PROOF_STATE_COUNT];
-
-// Let go of the copied vectors, the tile buffer, the present copy's own objects and the proof readbacks. (Under
-// g_lock; a frame's tag goes with them.)
-static void mv_forget_objects()
-{
-	EnterCriticalSection(&g_lock);
-	for (ComPtr<ID3D12Resource> &one : g_mv)
-		one.Reset();
-	memset(g_mv_like, 0, sizeof(g_mv_like));
-	g_mv_tiles.Reset();
-	memset(g_mv_tiles_like, 0, sizeof(g_mv_tiles_like));
-	if (g_mv_list != nullptr && g_mv_list_open)
-		g_mv_list->Close();
-	g_mv_list_open = false;
-	g_mv_list.Reset();
-	g_mv_inside = nullptr;
-	for (ComPtr<ID3D12CommandAllocator> &allocator : g_mv_allocator)
-		allocator.Reset();
-	memset(g_mv_sent_of, 0, sizeof(g_mv_sent_of));
-	g_mv_sent = g_mv_presents = 0;
-	g_mv_proof_seen = 0;
-	g_mv_fence.Reset();
-	g_mv_objects_failed = false;
-	memset(g_mv_read_like, 0, sizeof(g_mv_read_like));
-	for (int i = 0; i < 3; i++)
-	{
-		g_mv_read[i].Reset();
-		g_mv_proofs[i] = MvProof{};
-	}
-	g_mv_proof_prev_valid = false;
-	memset(g_mv_proof_prev, 0, sizeof(g_mv_proof_prev));
-	g_mv_tag = MvTag{};
-	g_mv_pending = false;
-	g_mv_pending_now.store(false, std::memory_order_relaxed);
-	for (Frame &frame : g_frames)
-	{
-		frame.mv = -1;
-		frame.mv_fail = 0;
-	}
-	LeaveCriticalSection(&g_lock);
-}
-
-// Copies the tagged MVec (or the tagged part of it) into the ring texture for frame `index`, on `list`.
-// Under g_lock. Returns the ring slot used, or -1 with frame.mv_fail set.
-static int mv_copy_into_ring(uint32_t index, ID3D12GraphicsCommandList *list, const MvTag &tag)
-{
-	Frame &frame = frame_for(index);
-	frame.mv = -1;
-	frame.mv_fail = 0;
-	frame.mv_size[0] = frame.mv_size[1] = 0;
-	frame.mv_format = DXGI_FORMAT_UNKNOWN;
-	if (tag.texture == nullptr || g_device == nullptr || list == nullptr)
-	{
-		frame.mv_fail = MV_NO_COPY;
-		return -1;
-	}
-	const D3D12_RESOURCE_DESC desc = tag.texture->GetDesc();
-	const DXGI_FORMAT format = tag.format != DXGI_FORMAT_UNKNOWN ? tag.format : desc.Format;
-	if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.SampleDesc.Count != 1 || !mv_format_ok(format))
-	{
-		frame.mv_fail = MV_BAD_FORMAT;
-		return -1;
-	}
-	// (No extent in the tag: the whole resource. A tagged part must lie inside it.)
-	const bool no_extent = tag.extent[2] == 0 || tag.extent[3] == 0;
-	uint32_t x = tag.extent[1], y = tag.extent[0], w = tag.extent[2], h = tag.extent[3];
-	if (no_extent)
-	{
-		x = y = 0;
-		w = static_cast<uint32_t>(std::min<uint64_t>(desc.Width, 0xFFFFFFFFull));
-		h = desc.Height;
-	}
-	if (w == 0 || h == 0 || static_cast<uint64_t>(x) + w > desc.Width || static_cast<uint64_t>(y) + h > desc.Height)
-	{
-		frame.mv_fail = MV_BAD_EXTENT;
-		return -1;
-	}
-	const int slot = static_cast<int>(index % 3);
-	// (One size and format for all three ring slots: a change retires every copy and drops the frames that used them.)
-	const uint64_t like[3] = {w, h, static_cast<uint64_t>(format)};
-	if (memcmp(like, g_mv_like, sizeof(like)) != 0)
-	{
-		for (int i = 0; i < 3; i++)
-		{
-			if (g_mv[i] != nullptr)
-				g_retired.emplace_back(g_presents.load(std::memory_order_relaxed) + 600, std::move(g_mv[i]));
-		}
-		memcpy(g_mv_like, like, sizeof(like));
-		for (Frame &one : g_frames)
-			if (one.mv >= 0)
-				one.mv = -1;
-	}
-	if (g_mv[slot] == nullptr)
-	{
-		g_mv[slot] = texture(format, w, h, D3D12_RESOURCE_FLAG_NONE);
-		if (g_mv[slot] == nullptr)
-		{
-			frame.mv_fail = MV_FAILED;
-			return -1;
-		}
-	}
-	ID3D12Resource *const ours = g_mv[slot].Get();
-	const D3D12_RESOURCE_STATES tagged = static_cast<D3D12_RESOURCE_STATES>(tag.state);
-	const bool readable = (tagged & D3D12_RESOURCE_STATE_COPY_SOURCE) != 0;
-	D3D12_RESOURCE_BARRIER to = transition(ours, REST, D3D12_RESOURCE_STATE_COPY_DEST);
-	list->ResourceBarrier(1, &to);
-	if (!readable)
-	{
-		to = transition(tag.texture, tagged, D3D12_RESOURCE_STATE_COPY_SOURCE);
-		list->ResourceBarrier(1, &to);
-	}
-	D3D12_TEXTURE_COPY_LOCATION source = {}, target = {};
-	source.pResource = tag.texture;
-	source.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-	target.pResource = ours;
-	target.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-	if (x == 0 && y == 0 && static_cast<uint64_t>(w) == desc.Width && h == desc.Height)
-		list->CopyTextureRegion(&target, 0, 0, 0, &source, nullptr);
-	else
-	{
-		D3D12_BOX box = {};
-		box.left = x;
-		box.top = y;
-		box.front = 0;
-		box.right = x + w;
-		box.bottom = y + h;
-		box.back = 1;
-		list->CopyTextureRegion(&target, 0, 0, 0, &source, &box);
-	}
-	if (!readable)
-	{
-		to = transition(tag.texture, D3D12_RESOURCE_STATE_COPY_SOURCE, tagged);
-		list->ResourceBarrier(1, &to);
-	}
-	to = transition(ours, D3D12_RESOURCE_STATE_COPY_DEST, REST);
-	list->ResourceBarrier(1, &to);
-	frame.mv = slot;
-	frame.mv_size[0] = w;
-	frame.mv_size[1] = h;
-	frame.mv_format = format;
-	frame.mv_fail = MV_OK;
-	g_mv_copies.fetch_add(1, std::memory_order_relaxed);
-	return slot;
-}
-
-// On the game's own list, at the frame's DLSS/DLSS-RR evaluation: the pending MVec tag is copied into our
-// texture for that frame. (Under g_lock. Kept beside the present copy so a game that does evaluate DLSS still
-// gets its copy before the evaluation's own work; the ring is shared.)
-static void copy_mv(uint32_t index, ID3D12GraphicsCommandList *list)
-{
-	if (!g_mv_aware.load(std::memory_order_relaxed) || !g_mv_pending)
-		return;
-	const MvTag tag = g_mv_tag;
-	g_mv_pending = false;
-	g_mv_pending_now.store(false, std::memory_order_relaxed);
-	if (mv_copy_into_ring(index, list, tag) >= 0)
-		g_mv_copies_eval.fetch_add(1, std::memory_order_relaxed);
-}
-
-// The present copy's own list, allocators and fence, made on g_device the first time they are needed.
-static bool mv_objects()
-{
-	if (g_mv_list != nullptr)
-		return true;
-	if (g_mv_objects_failed || g_device == nullptr)
-		return false;
-	if (g_mv_fence == nullptr && FAILED(g_device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&g_mv_fence))))
-	{
-		g_mv_objects_failed = true;
-		return false;
-	}
-	for (ComPtr<ID3D12CommandAllocator> &allocator : g_mv_allocator)
-		if (FAILED(g_device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator))))
-		{
-			g_mv_objects_failed = true;
-			return false;
-		}
-	t_making_mv = true;
-	const HRESULT made = g_device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, g_mv_allocator[0].Get(), nullptr, IID_PPV_ARGS(&g_mv_list));
-	t_making_mv = false;
-	if (FAILED(made) || FAILED(g_mv_list->Close()))
-	{
-		g_mv_list.Reset();
-		g_mv_list_open = false;
-		g_mv_objects_failed = true;
-		return false;
-	}
-	g_mv_list_open = false;
-	if (g_mv_inside == nullptr)
-		g_mv_inside = g_mv_list.Get();
-	say("Frame Warp motion: the present copy's command list was made on the add-on's device (the list %s wrapped)",
-		g_mv_inside == static_cast<ID3D12CommandList *>(g_mv_list.Get()) ? "is not" : "is");
-	return true;
-}
-
-// A readback buffer for a copied extent, its rows aligned to 256 bytes. Null on failure.
-static ComPtr<ID3D12Resource> mv_readback(DXGI_FORMAT format, uint32_t width, uint32_t height, uint32_t *pitch_out)
-{
-	const uint32_t row = (width * (format == DXGI_FORMAT_R32G32_FLOAT ? 8u : 4u) + 255u) & ~255u;
-	D3D12_HEAP_PROPERTIES heap = {};
-	heap.Type = D3D12_HEAP_TYPE_READBACK;
-	D3D12_RESOURCE_DESC desc = {};
-	desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-	desc.Width = static_cast<uint64_t>(row) * height;
-	desc.Height = 1;
-	desc.DepthOrArraySize = 1;
-	desc.MipLevels = 1;
-	desc.SampleDesc.Count = 1;
-	desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-	ComPtr<ID3D12Resource> made;
-	if (g_device == nullptr || pitch_out == nullptr ||
-		FAILED(g_device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&made))))
-		return nullptr;
-	*pitch_out = row;
-	return made;
-}
-
-// One line of the proof's running totals (with capture on). Under g_lock.
-static void mv_proof_summary(const char *when)
-{
-	const uint64_t total = g_mv_proof_total.load(std::memory_order_relaxed), skipped = g_mv_proof_skipped.load(std::memory_order_relaxed);
-	say("Frame Warp motion proof summary (%s): %llu analysed: fresh %llu, still %llu, stale %llu, bad %llu; readbacks skipped %llu; at the present: copied %llu, no tag %llu, tag of an earlier frame %llu, tag of a later frame %llu; replaced before a copy %llu",
-		when, static_cast<unsigned long long>(total),
-		static_cast<unsigned long long>(g_mv_proof_states[MV_PROOF_FRESH].load(std::memory_order_relaxed)),
-		static_cast<unsigned long long>(g_mv_proof_states[MV_PROOF_STILL].load(std::memory_order_relaxed)),
-		static_cast<unsigned long long>(g_mv_proof_states[MV_PROOF_STALE].load(std::memory_order_relaxed)),
-		static_cast<unsigned long long>(g_mv_proof_states[MV_PROOF_BAD].load(std::memory_order_relaxed)),
-		static_cast<unsigned long long>(skipped),
-		static_cast<unsigned long long>(g_mv_copies_present.load(std::memory_order_relaxed)),
-		static_cast<unsigned long long>(g_mv_missing.load(std::memory_order_relaxed)),
-		static_cast<unsigned long long>(g_mv_old.load(std::memory_order_relaxed)),
-		static_cast<unsigned long long>(g_mv_ahead.load(std::memory_order_relaxed)),
-		static_cast<unsigned long long>(g_mv_stale.load(std::memory_order_relaxed)));
-}
-
-// Analyses every proof whose readback the card has finished, oldest first; never waits. Under g_lock.
-static int mv_proof_drain()
-{
-	if (g_mv_fence == nullptr)
-		return 0;
-	const uint64_t completed = g_mv_fence->GetCompletedValue();
-	int analysed = 0;
-	for (;;)
-	{
-		int pick = -1;
-		for (int i = 0; i < 3; i++)
-			if (g_mv_proofs[i].pending && g_mv_proofs[i].ready <= completed && (pick < 0 || g_mv_proofs[i].seq < g_mv_proofs[pick].seq))
-				pick = i;
-		if (pick < 0)
-			break;
-		MvProof &proof = g_mv_proofs[pick];
-		proof.pending = false;
-		analysed++;
-		ID3D12Resource *const read = g_mv_read[pick].Get();
-		void *map = nullptr;
-		if (read == nullptr || FAILED(read->Map(0, nullptr, &map)) || map == nullptr)
-		{
-			g_mv_proof_skipped.fetch_add(1, std::memory_order_relaxed);
-			continue;
-		}
-		MvProofIn in;
-		in.data = static_cast<const uint8_t *>(map);
-		in.row_pitch = proof.row_pitch;
-		in.width = proof.width;
-		in.height = proof.height;
-		in.format = proof.format;
-		in.decode = proof.decode;
-		in.flags = proof.flags;
-		in.invalid = proof.invalid;
-		memcpy(in.jitter, proof.jitter, sizeof(in.jitter));
-		memcpy(in.proj, proof.proj, sizeof(in.proj));
-		memcpy(in.rotation, proof.rotation, sizeof(in.rotation));
-		memcpy(in.prev_proj, proof.prev_proj, sizeof(in.prev_proj));
-		memcpy(in.prev_rotation, proof.prev_rotation, sizeof(in.prev_rotation));
-		in.have_field = proof.have_field;
-		in.prev = g_mv_proof_prev_valid ? g_mv_proof_prev : nullptr;
-		float fresh[MV_PROOF_SAMPLES * 2];
-		MvProofOut out;
-		mv_proof_analyze(in, out, fresh, &proof.sample_cols, &proof.sample_rows);
-		read->Unmap(0, nullptr);
-		memcpy(g_mv_proof_prev, fresh, sizeof(fresh));
-		g_mv_proof_prev_valid = out.state != MV_PROOF_BAD;
-		g_mv_proof_states[out.state < MV_PROOF_STATE_COUNT ? out.state : MV_PROOF_BAD].fetch_add(1, std::memory_order_relaxed);
-		const uint64_t n = ++g_mv_proof_total;
-		char field[220] = "";
-		if (proof.have_field && (proof.flags & MV_FLAG_CAMERA) != 0)
-			snprintf(field, sizeof(field), "camera field within 1 px: this frame %.1f%% (previous frame %.1f%%; the field moved %.2f px between frames)",
-				100.0 * out.cam_now, 100.0 * out.cam_prev, out.moved);
-		else
-			snprintf(field, sizeof(field), "camera field not compared (camera not in the vectors or no previous camera); near-zero vectors %.1f%%", 100.0 * out.near_zero);
-		say("Frame Warp motion proof %llu: present frame %u, tag frame %u (id %u, state 0x%X, native %p) tagged %ux%u format %u, part (%u, %u) %ux%u -> ring slot %u from %ux%u; "
-			"raw magnitude p50 %.2f p90 %.2f p99 %.2f px; invalid %.2f%% of %llu samples; %s; changed %.1f%% since the last capture -> %s",
-			static_cast<unsigned long long>(n), proof.present_frame, proof.tag_frame, proof.tag_id, proof.tag_state,
-			reinterpret_cast<void *>(static_cast<uintptr_t>(proof.tag_ptr)), proof.tag_size[0], proof.tag_size[1], static_cast<uint32_t>(proof.format),
-			proof.tag_extent[1], proof.tag_extent[0], proof.tag_extent[2], proof.tag_extent[3], proof.ring_slot, proof.width, proof.height,
-			static_cast<double>(out.p50), static_cast<double>(out.p90), static_cast<double>(out.p99),
-			out.samples != 0 ? 100.0 * static_cast<double>(out.invalid) / static_cast<double>(out.samples) : 0.0,
-			static_cast<unsigned long long>(out.samples), field, 100.0 * static_cast<double>(out.changed),
-			MV_PROOF_NAME[out.state < MV_PROOF_STATE_COUNT ? out.state : 0]);
-		if (n % 120 == 0)
-			mv_proof_summary("every 120 analysed");
-	}
-	return analysed;
-}
-
-// True when this copied frame's vectors should be read back for the proof: with ExtraMotionCapture 1 the first 16
-// copied frames and then every 8th; with 2 or more every one. Under g_lock.
-static bool mv_proof_due()
-{
-	if (!g_mv_capture.load(std::memory_order_relaxed))
-		return false;
-	const bool due = g_mv_proof_all.load(std::memory_order_relaxed) || g_mv_proof_seen < 16 || (g_mv_proof_seen & 7) == 0;
-	g_mv_proof_seen++;
-	return due;
-}
-
-// At the present: the pending MVec tag whose frame is the frame being presented is copied into the ring on the
-// add-on's own list, submitted on the game's present queue after the game's commands for that frame and before
-// the next frame's. Runs on every present while ExtraMotionAware is on; with ExtraMotionCapture on, the same list
-// also copies the ring slot into a readback buffer for mv_proof_drain (sampled, see mv_proof_due). Under no lock
-// on entry: the lock is taken only to read the tag and update the frame record. Nothing here waits for the card.
-static void mv_present_copy_inner(uint32_t index, ID3D12CommandQueue *queue)
-{
-	if (!g_mv_aware.load(std::memory_order_relaxed) || queue == nullptr || g_device == nullptr || index == 0xFFFFFFFFu)
-		return;
-	EnterCriticalSection(&g_lock);
-	mv_proof_drain();
-	Frame &frame = frame_for(index);
-	if (frame.mv >= 0 || frame.mv_fail != 0)
-	{
-		// (This frame was already copied or refused: a repeated present of the same frame copies nothing.)
-		LeaveCriticalSection(&g_lock);
-		return;
-	}
-	if (!g_mv_pending || g_mv_tag.texture == nullptr)
-	{
-		frame.mv_fail = MV_NO_PRESENT;
-		LeaveCriticalSection(&g_lock);
-		g_mv_missing.fetch_add(1, std::memory_order_relaxed);
-		static bool said_missing = false;
-		if (!said_missing)
-		{
-			said_missing = true;
-			say("Frame Warp motion: a presented frame has no MVec tag waiting: no copy for it (counted; missing captures)");
-		}
-		return;
-	}
-	const MvTag tag = g_mv_tag;
-	if (tag.frame != index)
-	{
-		if (tag.frame > index)
-		{
-			// (A tag for a later frame: kept for that frame's own present.)
-			LeaveCriticalSection(&g_lock);
-			g_mv_ahead.fetch_add(1, std::memory_order_relaxed);
-			return;
-		}
-		// (The waiting tag is older than the frame being presented: nothing is copied and the old tag is dropped.)
-		g_mv_pending = false;
-		g_mv_pending_now.store(false, std::memory_order_relaxed);
-		frame.mv_fail = MV_NO_PRESENT;
-		LeaveCriticalSection(&g_lock);
-		g_mv_old.fetch_add(1, std::memory_order_relaxed);
-		static bool said_old = false;
-		if (!said_old)
-		{
-			said_old = true;
-			say("Frame Warp motion: present frame %u, but the waiting MVec tag is for frame %u (an earlier frame): no copy, tag dropped (counted; stale captures)", index, tag.frame);
-		}
-		return;
-	}
-	if (!mv_objects())
-	{
-		frame.mv_fail = MV_FAILED;
-		LeaveCriticalSection(&g_lock);
-		return;
-	}
-	const int slot = static_cast<int>(g_mv_presents % 3);
-	const uint64_t need = g_mv_sent_of[slot];
-	if (need != 0 && (g_mv_fence == nullptr || g_mv_fence->GetCompletedValue() < need))
-	{
-		// (The card is not done with this slot's last copy: nothing is reset and nothing is waited for. The
-		// tag belongs to this frame only, so it is dropped; this frame gets no copy; the next present tries
-		// the next slot.)
-		g_mv_pending = false;
-		g_mv_pending_now.store(false, std::memory_order_relaxed);
-		frame.mv_fail = MV_FAILED;
-		LeaveCriticalSection(&g_lock);
-		g_mv_wait_failed.fetch_add(1, std::memory_order_relaxed);
-		static bool said_busy = false;
-		if (!said_busy)
-		{
-			said_busy = true;
-			say("Frame Warp motion: the card had not finished the present copy on slot %d (sent %llu, completed %llu); that frame gets no copy and its tag is dropped (counted; not waited for)",
-				slot, static_cast<unsigned long long>(need),
-				static_cast<unsigned long long>(g_mv_fence != nullptr ? g_mv_fence->GetCompletedValue() : 0));
-		}
-		return;
-	}
-	// (The card may have finished the slot's last copy after the drain at the top of this call: analyse that
-	// slot's proof now, before its readback buffer is reused. After this the slot has no proof waiting.)
-	mv_proof_drain();
-	if (FAILED(g_mv_allocator[slot]->Reset()) || FAILED(g_mv_list->Reset(g_mv_allocator[slot].Get(), nullptr)))
-	{
-		frame.mv_fail = MV_FAILED;
-		LeaveCriticalSection(&g_lock);
-		return;
-	}
-	g_mv_list_open = true;
-	ID3D12GraphicsCommandList *const list = g_mv_list.Get();
-	// (The tag is taken: it is copied on this list, so it is no longer waiting for a copy.)
-	g_mv_pending = false;
-	g_mv_pending_now.store(false, std::memory_order_relaxed);
-	const int ring = mv_copy_into_ring(index, list, tag);
-	bool proof_made = false;
-	MvProof proof;
-	if (ring >= 0)
-	{
-		g_mv_copies_present.fetch_add(1, std::memory_order_relaxed);
-		if (mv_proof_due())
-		{
-			const uint32_t w = frame.mv_size[0], h = frame.mv_size[1];
-			const DXGI_FORMAT format = frame.mv_format;
-			const uint64_t like[3] = {w, h, static_cast<uint64_t>(format)};
-			uint32_t pitch = 0;
-			if (g_mv_read[slot] == nullptr || memcmp(like, g_mv_read_like[slot], sizeof(like)) != 0)
-			{
-				// (Made for this slot's size and format; the slot's last copy is finished, so the old one can go.)
-				g_mv_read[slot].Reset();
-				memset(g_mv_read_like[slot], 0, sizeof(like));
-				g_mv_read[slot] = mv_readback(format, w, h, &pitch);
-				if (g_mv_read[slot] != nullptr)
-					memcpy(g_mv_read_like[slot], like, sizeof(like));
-			}
-			else
-				pitch = static_cast<uint32_t>(g_mv_read_like[slot][0] * (format == DXGI_FORMAT_R32G32_FLOAT ? 8u : 4u) + 255u) & ~255u;
-			if (g_mv_read[slot] != nullptr && pitch != 0)
-			{
-				ID3D12Resource *const ring_tex = g_mv[ring].Get();
-				D3D12_RESOURCE_BARRIER barrier = transition(ring_tex, REST, D3D12_RESOURCE_STATE_COPY_SOURCE);
-				list->ResourceBarrier(1, &barrier);
-				D3D12_TEXTURE_COPY_LOCATION target = {}, source = {};
-				target.pResource = g_mv_read[slot].Get();
-				target.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-				target.PlacedFootprint.Offset = 0;
-				target.PlacedFootprint.Footprint.Format = format;
-				target.PlacedFootprint.Footprint.Width = w;
-				target.PlacedFootprint.Footprint.Height = h;
-				target.PlacedFootprint.Footprint.Depth = 1;
-				target.PlacedFootprint.Footprint.RowPitch = pitch;
-				source.pResource = ring_tex;
-				source.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-				source.SubresourceIndex = 0;
-				list->CopyTextureRegion(&target, 0, 0, 0, &source, nullptr);
-				barrier = transition(ring_tex, D3D12_RESOURCE_STATE_COPY_SOURCE, REST);
-				list->ResourceBarrier(1, &barrier);
-				proof_made = true;
-				proof.pending = true;
-				proof.ring_slot = static_cast<uint32_t>(ring);
-				proof.present_frame = index;
-				proof.tag_frame = tag.frame;
-				proof.tag_id = tag.id;
-				proof.tag_state = tag.state;
-				proof.tag_size[0] = tag.size[0];
-				proof.tag_size[1] = tag.size[1];
-				memcpy(proof.tag_extent, tag.extent, sizeof(proof.tag_extent));
-				proof.tag_ptr = reinterpret_cast<uintptr_t>(tag.texture);
-				proof.width = w;
-				proof.height = h;
-				proof.row_pitch = pitch;
-				proof.format = format;
-				proof.decode = static_cast<uint8_t>(mv_decode_case(frame.mv_scale[0], frame.mv_scale[1], w, h));
-				proof.flags = frame.mv_flags;
-				proof.invalid = frame.mv_invalid;
-				const Frame &before = g_frames[(index - 1) & 63];
-				const Frame &two = g_frames[(index - 2) & 63];
-				const bool has_before = before.index == index - 1;
-				if (has_before && (frame.mv_flags & MV_FLAG_JITTERED) != 0)
-					for (int i = 0; i < 2; i++)
-						proof.jitter[i] = frame.mv_jitter[i] - before.mv_jitter[i];
-				proof.proj[0] = frame.view_to_clip[0];
-				proof.proj[1] = frame.view_to_clip[5];
-				proof.cam_valid = frame.has_camera && has_before && before.has_camera && two.index == index - 2 && two.has_camera;
-				if (proof.cam_valid)
-				{
-					mv_rotation(frame.axes, before.axes, proof.rotation);
-					mv_rotation(before.axes, two.axes, proof.prev_rotation);
-					proof.prev_proj[0] = before.view_to_clip[0];
-					proof.prev_proj[1] = before.view_to_clip[5];
-				}
-				proof.have_field = proof.cam_valid && before.index == index - 1;
-				proof.prev_frame = has_before ? before.index : 0xFFFFFFFFu;
-			}
-		}
-	}
-	bool closed = false;
-	if (SUCCEEDED(list->Close()))
-	{
-		g_mv_list_open = false;
-		closed = true;
-	}
-	if (closed)
-	{
-		ID3D12CommandList *const lists[] = {g_mv_inside};
-		queue->ExecuteCommandLists(1, lists);
-		g_mv_sent++;
-		g_mv_sent_of[slot] = g_mv_sent;
-		queue->Signal(g_mv_fence.Get(), g_mv_sent);
-		g_mv_presents++;
-		if (proof_made && proof.pending)
-		{
-			proof.seq = ++g_mv_proof_seq;
-			proof.ready = g_mv_sent;
-			// (The slot's old proof was drained above: nothing waiting is replaced here.)
-			g_mv_proofs[slot] = proof;
-		}
-		LeaveCriticalSection(&g_lock);
-		return;
-	}
-	// (The list did not close: nothing of it was handed to the queue, so the frame gets no copy. The list is let go
-	// and made again at the next tagged present.)
-	LeaveCriticalSection(&g_lock);
-	mv_forget_objects();
-	EnterCriticalSection(&g_lock);
-	frame_for(index).mv_fail = MV_FAILED;
-	static bool said_close = false;
-	if (!said_close)
-	{
-		said_close = true;
-		say("Frame Warp motion: the present copy's command list did not close; that frame gets no copy and the list is made again");
-	}
-	LeaveCriticalSection(&g_lock);
-}
-
-// The present copy, timed: how many presents called it and how long they took on the presenting thread (reported
-// with the motion vector counts). Nothing in it waits for the card.
-static void mv_present_copy(uint32_t index, ID3D12CommandQueue *queue)
-{
-	if (!g_mv_aware.load(std::memory_order_relaxed) || queue == nullptr || g_device == nullptr || index == 0xFFFFFFFFu)
-		return;
-	const uint64_t from = now_us();
-	mv_present_copy_inner(index, queue);
-	const uint64_t took = now_us() - from;
-	g_mv_present_calls.fetch_add(1, std::memory_order_relaxed);
-	g_mv_present_us_sum.fetch_add(took, std::memory_order_relaxed);
-	uint64_t most = g_mv_present_us_most.load(std::memory_order_relaxed);
-	while (took > most && !g_mv_present_us_most.compare_exchange_weak(most, took, std::memory_order_relaxed))
-		;
 }
 
 static void hudlook_tagged(void *list, ID3D12Resource *picture);
@@ -5165,8 +4144,6 @@ void sl1_set_constants(const void *values, uint32_t index, uint32_t id)
 {
 	if (values == nullptr)
 		return;
-	// (The frame the game is setting up: an MVec tag that follows belongs to it.)
-	g_sl1_constants_frame.store(index, std::memory_order_relaxed);
 	const sl1::Constants &c = *static_cast<const sl1::Constants *>(values);
 	bool sound = true;
 	for (int i = 0; i < 3; i++)
@@ -5188,19 +4165,6 @@ void sl1_set_constants(const void *values, uint32_t index, uint32_t id)
 		frame.pos[i] = c.camera_pos[i];
 		frame.has_pos = frame.has_pos && std::isfinite(c.camera_pos[i]);
 	}
-	// (Streamline's motion-vector constants: stored for the RG-MC gate and the log. The clip matrices are kept for
-	// the log only and are not used to subtract the camera in this batch.)
-	memcpy(frame.mv_clip_to_prev, c.clip_to_prev_clip, sizeof(frame.mv_clip_to_prev));
-	memcpy(frame.mv_prev_to_clip, c.prev_clip_to_clip, sizeof(frame.mv_prev_to_clip));
-	memcpy(frame.mv_jitter, c.jitter_offset, sizeof(frame.mv_jitter));
-	memcpy(frame.mv_scale, c.mvec_scale, sizeof(frame.mv_scale));
-	frame.mv_invalid = c.motion_vectors_invalid_value;
-	frame.mv_near = c.camera_near;
-	frame.mv_far = c.camera_far;
-	frame.mv_flags = static_cast<uint8_t>((c.camera_motion_included != 0 ? MV_FLAG_CAMERA : 0) | (c.motion_vectors_3d != 0 ? MV_FLAG_3D : 0) |
-		(c.reset != 0 ? MV_FLAG_RESET : 0) | (c.motion_vectors_dilated != 0 ? MV_FLAG_DILATED : 0) |
-		(c.motion_vectors_jittered != 0 ? MV_FLAG_JITTERED : 0) | (c.not_rendering_game_frames != 0 ? MV_FLAG_NOT_RENDERING : 0) |
-		(c.orthographic_projection != 0 ? MV_FLAG_ORTHO : 0));
 	// (A 1.x game sends its Reflex simulation-start marker before it reads the mouse and sets its camera for the
 	// frame (Bright Memory: Infinite does). The mouse the camera was made with is the mouse at this call, so the
 	// frame's own sums are taken here, not at the marker: the counts between two cameras then match the turn
@@ -5276,83 +4240,6 @@ static void sl1_layer_tag(Layer &layer, ID3D12Resource *native, uint32_t state)
 
 void sl1_set_tag(void *native, uint32_t state, uint32_t tag, uint32_t id, const uint32_t extent[4])
 {
-	if (tag == sl::BUFFER_MVEC)
-	{
-		// (Motion vectors: a pending tag only, copied for its own frame either at the present (mv_present_copy,
-		// the path without DLSS) or at the frame's next DLSS/DLSS-RR evaluation (copy_mv). Nothing is touched while
-		// ExtraMotionAware is off.)
-		if (!g_mv_aware.load(std::memory_order_relaxed))
-			return;
-		ID3D12Resource *const texture_native = static_cast<ID3D12Resource *>(native);
-		MvTag next;
-		if (texture_native != nullptr)
-		{
-			const D3D12_RESOURCE_DESC desc = texture_native->GetDesc();
-			next.texture = texture_native;
-			next.state = state;
-			next.id = id;
-			next.format = desc.Format;
-			next.size[0] = static_cast<uint32_t>(std::min<uint64_t>(desc.Width, 0xFFFFFFFFull));
-			next.size[1] = desc.Height;
-			for (int i = 0; i < 4; i++)
-				next.extent[i] = extent != nullptr ? extent[i] : 0;
-			next.frame = g_sl1_constants_frame.load(std::memory_order_relaxed);
-			next.at_us = now_us();
-		}
-		bool stale = false;
-		EnterCriticalSection(&g_lock);
-		stale = g_mv_pending && texture_native != nullptr;
-		g_mv_tag = next;
-		g_mv_pending = texture_native != nullptr;
-		g_mv_pending_now.store(texture_native != nullptr, std::memory_order_relaxed);
-		LeaveCriticalSection(&g_lock);
-		if (stale)
-			g_mv_stale.fetch_add(1, std::memory_order_relaxed);
-		if (texture_native != nullptr)
-			g_mv_tagged.fetch_add(1, std::memory_order_relaxed);
-		// (The tag's shape is said once and on change; the resource's own pointer varies from frame to frame,
-		// so distinct pointers are listed separately, up to a bound.)
-		static MvTag said;
-		static bool said_any = false, said_stale = false;
-		const bool changed = !said_any || said.state != next.state || said.format != next.format ||
-			said.size[0] != next.size[0] || said.size[1] != next.size[1] || memcmp(said.extent, next.extent, sizeof(said.extent)) != 0;
-		if (changed)
-		{
-			said = next;
-			said_any = true;
-			if (texture_native != nullptr)
-				say("Frame Warp [SL1]: the game tags its motion vectors (MVec): %ux%u format %u, state 0x%X, part at (%u, %u) %ux%u (id %u)",
-					next.size[0], next.size[1], static_cast<uint32_t>(next.format), state, next.extent[1], next.extent[0], next.extent[2], next.extent[3], id);
-			else
-				say("Frame Warp [SL1]: the game tags its motion vectors (MVec) as nothing");
-		}
-		if (texture_native != nullptr)
-		{
-			static ID3D12Resource *said_ptr[8] = {};
-			static int said_count = 0;
-			static bool said_many = false;
-			bool known = false;
-			for (int i = 0; i < said_count; i++)
-				known = known || said_ptr[i] == next.texture;
-			if (!known && said_count < 8)
-			{
-				said_ptr[said_count++] = next.texture;
-				say("Frame Warp [SL1]: MVec tag resource #%d: native %p, %ux%u format %u, tagged for frame %u (id %u)",
-					said_count, static_cast<void *>(texture_native), next.size[0], next.size[1], static_cast<uint32_t>(next.format), next.frame, id);
-			}
-			else if (!known && !said_many)
-			{
-				said_many = true;
-				say("Frame Warp [SL1]: more than 8 MVec tag resources seen; further new ones are not listed");
-			}
-		}
-		if (stale && !said_stale)
-		{
-			said_stale = true;
-			say("Frame Warp [SL1]: a motion-vector tag was replaced before it was copied; such frames have no vectors (counted)");
-		}
-		return;
-	}
 	if (tag == sl::BUFFER_HUDLESS)
 	{
 		ID3D12Resource *const texture_native = static_cast<ID3D12Resource *>(native);
@@ -5448,10 +4335,8 @@ void sl1_evaluate(void *cmdBuffer, uint32_t feature, uint32_t frameIndex, uint32
 	EnterCriticalSection(&g_lock);
 	if (g_game_device == nullptr)
 		static_cast<ID3D12GraphicsCommandList *>(cmdBuffer)->GetDevice(IID_PPV_ARGS(&g_game_device));
-	ID3D12GraphicsCommandList *const game_list = static_cast<ID3D12GraphicsCommandList *>(cmdBuffer);
 	if (frame_for(frameIndex).depth < 0)
-		copy_depth(frameIndex, game_list);
-	copy_mv(frameIndex, game_list);
+		copy_depth(frameIndex, static_cast<ID3D12GraphicsCommandList *>(cmdBuffer));
 	const Frame &frame = g_frames[frameIndex & 63];
 	const bool has_depth = frame.index == frameIndex && frame.depth >= 0;
 	const bool has_tag = g_depth_tag.texture != nullptr;
@@ -9339,13 +8224,6 @@ struct Taken
 	ComPtr<ID3D12Resource> hold_mask;
 	uint32_t width = 0, height = 0;
 	DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
-	// (The frame's copied motion vectors, when ExtraMotionAware was on and the plan in mv_plan accepted them. The
-	// ComPtr keeps the ring slot alive while this taken frame waits for the extra layer.)
-	ComPtr<ID3D12Resource> motion;
-	uint32_t motion_decode = 0, motion_flags = 0, motion_size[2] = {}, frame_index = 0;
-	uint8_t motion_reason = MV_NO_COPY;
-	float motion_invalid = 0, motion_jitter[2] = {}, motion_scale[2] = {}, motion_rotation[16] = {}, motion_proj[2] = {};
-	uint64_t game_us = 0;
 };
 static std::mutex g_taken_lock;
 static std::deque<Taken> g_queue_of_taken;
@@ -9609,10 +8487,6 @@ static void over_forget_objects()
 	g_over_queue.Reset();
 	g_over_fence.Reset();
 	g_over_sent.store(0);
-	// (The optional motion-vector copies and tile buffer belong to this device and its sizes; the capture picture too.)
-	mv_forget_objects();
-	g_cap_output.Reset();
-	memset(g_cap_like, 0, sizeof(g_cap_like));
 	g_over_tried = false;
 }
 
@@ -10334,10 +9208,8 @@ static StopLog g_stop_log;
 
 // One frame of the add-on's own: the frame taken, warped to where the mouse points now (or as it is), and shown.
 // False if there is nothing new to show. (The add-on's own thread.)
-static bool over_draw(Screen &screen, Taken &taken, bool fresh, uint64_t now, float *last, uint64_t &sent_us, int test, uint64_t slot_at, bool *capture_frame = nullptr)
+static bool over_draw(Screen &screen, Taken &taken, bool fresh, uint64_t now, float *last, uint64_t &sent_us, int test, uint64_t slot_at)
 {
-	if (capture_frame != nullptr)
-		*capture_frame = false;
 	// (The test: see g_layer_test.)
 	const bool work = taken.warp && (fresh || test != 2), show = fresh || test != 1;
 	std::lock_guard<std::mutex> hold(g_ngx_lock);
@@ -10399,63 +9271,6 @@ static bool over_draw(Screen &screen, Taken &taken, bool fresh, uint64_t now, fl
 	}
 	g_extra_open = true;
 	ID3D12GraphicsCommandList *list = g_extra_list.Get();
-	// The optional motion-aware path (extra-layer pictures, software warp only): the plan from the present, the
-	// alpha from this picture's time, and the add-on-owned tile buffer. Every picture with the setting on is counted
-	// under one reason, so the report says why RG-MC ran or fell back.
-	bool motion_in = false, capture_this = false;
-	uint8_t motion_reason = MV_OFF;
-	float motion_alpha = 0.0f;
-	MotionWarpConstants motion_constants;
-	if (g_mv_aware.load(std::memory_order_relaxed))
-	{
-		if (!work)
-			motion_reason = MV_OFF;
-		else if (g_warp.ngx_in_use())
-			motion_reason = MV_NGX;
-		else if (taken.motion_reason != MV_OK)
-			motion_reason = taken.motion_reason;
-		else if (taken.motion == nullptr)
-			motion_reason = MV_NO_COPY;
-		else
-		{
-			motion_alpha = mv_alpha(now > taken.at_us ? now - taken.at_us : 0, taken.game_us);
-			if (motion_alpha <= 0.0f)
-				motion_reason = MV_ALPHA;
-			else
-			{
-				const uint32_t tw = (taken.width + 15) / 16, th = (taken.height + 15) / 16;
-				const uint64_t like[3] = {tw, th, static_cast<uint64_t>(DXGI_FORMAT_R32G32B32A32_FLOAT)};
-				if (g_mv_tiles == nullptr || memcmp(like, g_mv_tiles_like, sizeof(like)) != 0)
-				{
-					EnterCriticalSection(&g_lock);
-					if (g_mv_tiles != nullptr)
-						g_retired.emplace_back(g_presents.load(std::memory_order_relaxed) + 600, std::move(g_mv_tiles));
-					memcpy(g_mv_tiles_like, like, sizeof(like));
-					g_mv_tiles = texture(DXGI_FORMAT_R32G32B32A32_FLOAT, tw, th, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
-					LeaveCriticalSection(&g_lock);
-				}
-				if (g_mv_tiles == nullptr)
-					motion_reason = MV_TILE_FAIL;
-				else
-				{
-					motion_in = true;
-					motion_reason = MV_OK;
-					motion_constants.decode = taken.motion_decode;
-					motion_constants.flags = taken.motion_flags;
-					motion_constants.width = static_cast<float>(taken.motion_size[0]);
-					motion_constants.height = static_cast<float>(taken.motion_size[1]);
-					motion_constants.invalid = taken.motion_invalid;
-					memcpy(motion_constants.jitterDelta, taken.motion_jitter, sizeof(motion_constants.jitterDelta));
-					memcpy(motion_constants.rotation, taken.motion_rotation, sizeof(motion_constants.rotation));
-					memcpy(motion_constants.proj, taken.motion_proj, sizeof(motion_constants.proj));
-					motion_constants.alpha = motion_alpha;
-					const uint64_t seen = g_mv_cap_seen.fetch_add(1, std::memory_order_relaxed) + 1;
-					if (g_mv_capture.load(std::memory_order_relaxed) && seen % 60 == 0)
-						capture_this = true;
-				}
-			}
-		}
-	}
 	ID3D12Resource *const back = screen.buffers[screen.chain->GetCurrentBackBufferIndex() % 3].Get();
 	label_write(screen, static_cast<int>(g_fps_base.load() + 0.5f), static_cast<int>(g_fps_shown.load() + 0.5f));
 	D3D12_RESOURCE_BARRIER barriers[2];
@@ -10468,9 +9283,6 @@ static bool over_draw(Screen &screen, Taken &taken, bool fresh, uint64_t now, fl
 		in.targetWorldToView = taken.aimed;
 		in.renderedViewToClip = in.targetViewToClip = taken.view_to_clip;
 		in.matrixBuffer = own.buffer.Get();
-		in.motionVectors = motion_in ? taken.motion.Get() : nullptr;
-		in.motionTiles = motion_in ? g_mv_tiles.Get() : nullptr;
-		in.motion = motion_in ? motion_constants : MotionWarpConstants{};
 		barriers[0] = transition(screen.output.Get(), REST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
 		list->ResourceBarrier(1, barriers);
 		warped = g_warp.evaluate(list, in);
@@ -10478,22 +9290,6 @@ static bool over_draw(Screen &screen, Taken &taken, bool fresh, uint64_t now, fl
 		list->ResourceBarrier(1, barriers);
 		if (!warped)
 			g_over.failed++;
-	}
-	if (g_mv_aware.load(std::memory_order_relaxed))
-	{
-		if (motion_in && !warped)
-		{
-			motion_reason = MV_FAILED;
-			capture_this = false;
-		}
-		g_mv_reasons[motion_reason].fetch_add(1, std::memory_order_relaxed);
-		static uint8_t said_reason = 255;
-		if (motion_reason != said_reason)
-		{
-			said_reason = motion_reason;
-			if (motion_reason != MV_OK)
-				say("Frame Warp motion: RG-MC off for extra pictures: %s", MV_REASON_NAME[motion_reason < MV_REASON_COUNT ? motion_reason : 0]);
-		}
 	}
 	// (A frame that is not warped, or could not be: as the game made it. In the test: the last warp once more.)
 	ID3D12Resource *const from = warped || (taken.warp && !work) ? screen.output.Get() : taken.colour.Get();
@@ -10544,8 +9340,6 @@ static bool over_draw(Screen &screen, Taken &taken, bool fresh, uint64_t now, fl
 	if (!show)
 	{
 		g_over.unseen++;
-		if (capture_frame != nullptr)
-			*capture_frame = capture_this;
 		return true;
 	}
 	if (taken.warp && !work)
@@ -10643,428 +9437,7 @@ static bool over_draw(Screen &screen, Taken &taken, bool fresh, uint64_t now, fl
 		if (period != 0 && delay >= period)
 			g_over.slot_late++;
 	}
-	if (capture_frame != nullptr)
-		*capture_frame = capture_this;
 	return true;
-}
-
-// --- Motion capture: base and RG-MC of the same Taken, read back after both are timed ------------
-
-static float capture_half(uint16_t h)
-{
-	const uint32_t sign = static_cast<uint32_t>(h >> 15) & 1u, exp = (h >> 10) & 31u, frac = h & 1023u;
-	uint32_t bits;
-	if (exp == 0)
-	{
-		if (frac == 0)
-			bits = sign << 31;
-		else
-		{
-			int e = -14;
-			uint32_t f = frac;
-			while ((f & 1024u) == 0)
-			{
-				f <<= 1;
-				e--;
-			}
-			f &= 1023u;
-			bits = (sign << 31) | (static_cast<uint32_t>(e + 127) << 23) | (f << 13);
-		}
-	}
-	else if (exp == 31)
-		bits = (sign << 31) | 0x7F800000u | (frac << 13);
-	else
-		bits = (sign << 31) | ((exp - 15 + 127) << 23) | (frac << 13);
-	float f;
-	memcpy(&f, &bits, sizeof(f));
-	return f;
-}
-
-static bool capture_write_raw(const std::wstring &path, const uint8_t *base, const D3D12_PLACED_SUBRESOURCE_FOOTPRINT &print, uint32_t bpp)
-{
-	FILE *const file = _wfsopen(path.c_str(), L"wb", _SH_DENYWR);
-	if (file == nullptr)
-		return false;
-	const uint32_t width = print.Footprint.Width, height = print.Footprint.Height, pitch = print.Footprint.RowPitch;
-	bool ok = true;
-	for (uint32_t y = 0; y < height && ok; y++)
-		ok = fwrite(base + static_cast<size_t>(y) * pitch, bpp, width, file) == width;
-	fclose(file);
-	return ok;
-}
-
-// A top-down 24-bit BMP from the captured picture: R8G8B8A8, R10G10B10A2 or RGBA16F.
-static bool capture_write_bmp(const std::wstring &path, const uint8_t *base, const D3D12_PLACED_SUBRESOURCE_FOOTPRINT &print, DXGI_FORMAT format)
-{
-	const uint32_t width = print.Footprint.Width, height = print.Footprint.Height, pitch = print.Footprint.RowPitch;
-	const bool rgba8 = format == DXGI_FORMAT_R8G8B8A8_UNORM || format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB || format == DXGI_FORMAT_R8G8B8A8_TYPELESS;
-	const bool rgb10 = format == DXGI_FORMAT_R10G10B10A2_UNORM;
-	const bool rgba16 = format == DXGI_FORMAT_R16G16B16A16_FLOAT;
-	if (base == nullptr || width == 0 || height == 0 || (!rgba8 && !rgb10 && !rgba16))
-		return false;
-	FILE *const file = _wfsopen(path.c_str(), L"wb", _SH_DENYWR);
-	if (file == nullptr)
-		return false;
-	BITMAPFILEHEADER head = {};
-	BITMAPINFOHEADER info = {};
-	const uint32_t row_bytes = (width * 3 + 3) & ~3u;
-	head.bfType = 0x4D42;
-	head.bfOffBits = sizeof(head) + sizeof(info);
-	head.bfSize = head.bfOffBits + row_bytes * height;
-	info.biSize = sizeof(info);
-	info.biWidth = static_cast<LONG>(width);
-	info.biHeight = -static_cast<LONG>(height);
-	info.biPlanes = 1;
-	info.biBitCount = 24;
-	fwrite(&head, sizeof(head), 1, file);
-	fwrite(&info, sizeof(info), 1, file);
-	std::vector<uint8_t> line(row_bytes);
-	for (uint32_t y = 0; y < height; y++)
-	{
-		memset(line.data(), 0, line.size());
-		const uint8_t *row = base + static_cast<size_t>(y) * pitch;
-		for (uint32_t x = 0; x < width; x++)
-		{
-			uint8_t r = 0, g = 0, b = 0;
-			if (rgba8)
-			{
-				r = row[x * 4 + 0];
-				g = row[x * 4 + 1];
-				b = row[x * 4 + 2];
-			}
-			else if (rgb10)
-			{
-				uint32_t v;
-				memcpy(&v, row + x * 4, 4);
-				r = static_cast<uint8_t>((((v >> 0) & 1023u) * 255u + 511u) / 1023u);
-				g = static_cast<uint8_t>((((v >> 10) & 1023u) * 255u + 511u) / 1023u);
-				b = static_cast<uint8_t>((((v >> 20) & 1023u) * 255u + 511u) / 1023u);
-			}
-			else
-			{
-				uint16_t h[4];
-				memcpy(h, row + x * 8, 8);
-				const auto to8 = [](float f) { return static_cast<uint8_t>(std::clamp(f, 0.0f, 1.0f) * 255.0f + 0.5f); };
-				r = to8(capture_half(h[0]));
-				g = to8(capture_half(h[1]));
-				b = to8(capture_half(h[2]));
-			}
-			line[x * 3 + 0] = b;
-			line[x * 3 + 1] = g;
-			line[x * 3 + 2] = r;
-		}
-		fwrite(line.data(), 1, line.size(), file);
-	}
-	fclose(file);
-	return true;
-}
-
-// The shader's camera_q (row view ray, row-major R_prev^T * R_cur, pixel-centre coordinates), mirrored on the CPU.
-static bool capture_camera_q(float px, float py, uint32_t width, uint32_t height, const float rot[16], const float proj[2], float &qx, float &qy)
-{
-	qx = px;
-	qy = py;
-	if (std::fabs(proj[0]) < 1e-9f || std::fabs(proj[1]) < 1e-9f)
-		return false;
-	const float ndc_x = px / width * 2.0f - 1.0f, ndc_y = 1.0f - py / height * 2.0f;
-	const float rx = ndc_x / proj[0], ry = ndc_y / proj[1], rz = 1.0f;
-	const float vx = rx * rot[0] + ry * rot[4] + rz * rot[8];
-	const float vy = rx * rot[1] + ry * rot[5] + rz * rot[9];
-	const float vz = rx * rot[2] + ry * rot[6] + rz * rot[10];
-	if (vz <= 1e-6f)
-		return false;
-	const float nx = vx * proj[0] / vz, ny = vy * proj[1] / vz;
-	qx = (nx * 0.5f + 0.5f) * width;
-	qy = (0.5f - ny * 0.5f) * height;
-	return std::isfinite(qx) && std::isfinite(qy);
-}
-
-// One capture pair: the main (RG-MC) pass was just submitted and shown by over_draw. Wait on its fence and time it,
-// then draw the base pass (motion off) from the same Taken, wait and time that, then read both pictures, the tile
-// buffer and the copied motion vectors back and write them outside the repository. Never counted in g_over.timed.
-static void capture_motion_pair(Screen &screen, Taken &taken, uint64_t target_us, uint64_t sent_us, uint64_t main_sent, HANDLE done)
-{
-	std::lock_guard<std::mutex> hold(g_ngx_lock);
-	if (taken.epoch != g_epoch.load() || g_extra_allocator == nullptr || g_extra_list == nullptr || g_extra_own == nullptr || g_over_queue == nullptr ||
-		g_over_fence == nullptr || taken.motion == nullptr || g_mv_tiles == nullptr || screen.output == nullptr)
-		return;
-	if (!fence_wait(g_over_fence.Get(), main_sent, done, 2000))
-		return;
-	const uint64_t mc_us = now_us() - sent_us;
-	const uint64_t like[3] = {screen.width, screen.height, static_cast<uint64_t>(screen.format)};
-	if (g_cap_output == nullptr || memcmp(like, g_cap_like, sizeof(like)) != 0)
-	{
-		g_cap_output.Reset();
-		g_cap_output = texture(screen.format, screen.width, screen.height, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
-		memcpy(g_cap_like, like, sizeof(like));
-	}
-	if (g_cap_output == nullptr)
-		return;
-	// Base pass: the same Taken and camera, motion inputs off, into g_cap_output.
-	if (FAILED(g_extra_allocator->Reset()) || FAILED(g_extra_list->Reset(g_extra_allocator.Get(), nullptr)))
-		return;
-	g_extra_open = true;
-	ID3D12GraphicsCommandList *list = g_extra_list.Get();
-	Own &own = *g_extra_own;
-	WarpInputs in = taken.in;
-	in.output = g_cap_output.Get();
-	in.renderedWorldToView = taken.rendered;
-	in.targetWorldToView = taken.aimed;
-	in.renderedViewToClip = in.targetViewToClip = taken.view_to_clip;
-	in.matrixBuffer = own.buffer.Get();
-	in.motionVectors = nullptr;
-	in.motionTiles = nullptr;
-	in.motion = MotionWarpConstants{};
-	D3D12_RESOURCE_BARRIER barrier = transition(g_cap_output.Get(), REST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-	list->ResourceBarrier(1, &barrier);
-	const bool base_warped = g_warp.evaluate(list, in);
-	barrier = transition(g_cap_output.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, REST);
-	list->ResourceBarrier(1, &barrier);
-	if (!base_warped || FAILED(list->Close()))
-		return;
-	g_extra_open = false;
-	const uint64_t base_from = now_us();
-	ID3D12CommandList *lists[] = {g_extra_inside};
-	g_over_queue->ExecuteCommandLists(1, lists);
-	const uint64_t base_sent = g_over_sent.load() + 1;
-	g_over_queue->Signal(g_over_fence.Get(), base_sent);
-	g_over_sent.store(base_sent);
-	if (!fence_wait(g_over_fence.Get(), base_sent, done, 2000))
-		return;
-	const uint64_t base_us = now_us() - base_from;
-
-	// Readback of the four textures in one copy list.
-	ID3D12Resource *const res[4] = {g_cap_output.Get(), screen.output.Get(), g_mv_tiles.Get(), taken.motion.Get()};
-	D3D12_PLACED_SUBRESOURCE_FOOTPRINT prints[4] = {};
-	uint64_t total = 0;
-	for (int i = 0; i < 4; i++)
-	{
-		if (res[i] == nullptr)
-			return;
-		const D3D12_RESOURCE_DESC desc = res[i]->GetDesc();
-		uint64_t bytes = 0;
-		uint32_t rows = 0;
-		g_device->GetCopyableFootprints(&desc, 0, 1, 0, &prints[i], &rows, nullptr, &bytes);
-		prints[i].Offset = total;
-		total += bytes;
-	}
-	D3D12_HEAP_PROPERTIES heap = {};
-	heap.Type = D3D12_HEAP_TYPE_READBACK;
-	D3D12_RESOURCE_DESC buffer = {};
-	buffer.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-	buffer.Width = total;
-	buffer.Height = 1;
-	buffer.DepthOrArraySize = 1;
-	buffer.MipLevels = 1;
-	buffer.SampleDesc.Count = 1;
-	buffer.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-	ComPtr<ID3D12Resource> readback;
-	if (FAILED(g_device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &buffer, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&readback))))
-		return;
-	if (FAILED(g_extra_allocator->Reset()) || FAILED(g_extra_list->Reset(g_extra_allocator.Get(), nullptr)))
-		return;
-	g_extra_open = true;
-	list = g_extra_list.Get();
-	D3D12_RESOURCE_BARRIER to[4], from[4];
-	for (int i = 0; i < 4; i++)
-	{
-		to[i] = transition(res[i], REST, D3D12_RESOURCE_STATE_COPY_SOURCE);
-		from[i] = transition(res[i], D3D12_RESOURCE_STATE_COPY_SOURCE, REST);
-	}
-	list->ResourceBarrier(4, to);
-	for (int i = 0; i < 4; i++)
-	{
-		D3D12_TEXTURE_COPY_LOCATION source = {}, target = {};
-		source.pResource = res[i];
-		source.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-		target.pResource = readback.Get();
-		target.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-		target.PlacedFootprint = prints[i];
-		list->CopyTextureRegion(&target, 0, 0, 0, &source, nullptr);
-	}
-	list->ResourceBarrier(4, from);
-	if (FAILED(list->Close()))
-		return;
-	g_extra_open = false;
-	g_over_queue->ExecuteCommandLists(1, lists);
-	const uint64_t read_sent = g_over_sent.load() + 1;
-	g_over_queue->Signal(g_over_fence.Get(), read_sent);
-	g_over_sent.store(read_sent);
-	if (!fence_wait(g_over_fence.Get(), read_sent, done, 2000))
-		return;
-	void *mapped = nullptr;
-	if (FAILED(readback->Map(0, nullptr, &mapped)) || mapped == nullptr)
-		return;
-	const uint8_t *const map = static_cast<const uint8_t *>(mapped);
-	const uint8_t *const base_p = map + prints[0].Offset;
-	const uint8_t *const mc_p = map + prints[1].Offset;
-	const uint8_t *const tiles_p = map + prints[2].Offset;
-	const uint8_t *const mv_p = map + prints[3].Offset;
-
-	// Active tiles and their fraction (diagnostic; not a gate alone).
-	const uint32_t tile_w = static_cast<uint32_t>(g_mv_tiles_like[0]), tile_h = static_cast<uint32_t>(g_mv_tiles_like[1]);
-	uint32_t active_tiles = 0;
-	const uint32_t tiles_pitch = prints[2].Footprint.RowPitch;
-	for (uint32_t y = 0; y < tile_h; y++)
-		for (uint32_t x = 0; x < tile_w; x++)
-		{
-			float t[4];
-			memcpy(t, tiles_p + static_cast<size_t>(y) * tiles_pitch + static_cast<size_t>(x) * 16, 16);
-			if (t[2] > 0.5f)
-				active_tiles++;
-		}
-	const uint32_t total_tiles = tile_w * tile_h;
-	g_mv_cap_active_sum.fetch_add(active_tiles, std::memory_order_relaxed);
-	g_mv_cap_tiles_total.fetch_add(total_tiles, std::memory_order_relaxed);
-
-	// Paths and names outside the repository, under %TEMP%\FrameWarp-motion-capture.
-	wchar_t temp[MAX_PATH] = L"";
-	std::wstring dir = GetTempPathW(MAX_PATH, temp) == 0 ? L"." : std::wstring(temp);
-	if (!dir.empty() && dir.back() != L'\\' && dir.back() != L'/')
-		dir += L'\\';
-	dir += L"FrameWarp-motion-capture";
-	CreateDirectoryW(dir.c_str(), nullptr);
-	if (g_cap_stamp == 0)
-		g_cap_stamp = GetTickCount64();
-	const uint32_t pair = ++g_cap_pair;
-	char stem[64];
-	snprintf(stem, sizeof(stem), "m_%llu_%04u", static_cast<unsigned long long>(g_cap_stamp), pair);
-	const std::wstring stem_w(stem, stem + strlen(stem));
-	char base_file[96] = "", mc_file[96] = "", mv_file[96] = "", tiles_file[96] = "";
-	const auto picture = [&](const uint8_t *ptr, const D3D12_PLACED_SUBRESOURCE_FOOTPRINT &print, const char *suffix, char *name, size_t name_size) {
-		const std::wstring bmp = dir + L"\\" + stem_w + std::wstring(suffix, suffix + strlen(suffix)) + L".bmp";
-		const int n = snprintf(name, name_size, "%s%s.bmp", stem, suffix);
-		if (capture_write_bmp(bmp, ptr, print, screen.format))
-			return;
-		const std::wstring raw = dir + L"\\" + stem_w + std::wstring(suffix, suffix + strlen(suffix)) + L".raw";
-		const uint32_t bpp = screen.format == DXGI_FORMAT_R16G16B16A16_FLOAT ? 8u : 4u;
-		if (capture_write_raw(raw, ptr, print, bpp))
-			snprintf(name, name_size, "%s%s.raw", stem, suffix);
-		else if (n < 0)
-			name[0] = 0;
-	};
-	picture(base_p, prints[0], "_base", base_file, sizeof(base_file));
-	picture(mc_p, prints[1], "_mc", mc_file, sizeof(mc_file));
-	const uint32_t mv_bpp = taken.motion_size[0] != 0 && prints[3].Footprint.Format == DXGI_FORMAT_R32G32_FLOAT ? 8u : 4u;
-	if (capture_write_raw(dir + L"\\" + stem_w + L"_mv.raw", mv_p, prints[3], mv_bpp))
-		snprintf(mv_file, sizeof(mv_file), "%s_mv.raw", stem);
-	if (capture_write_raw(dir + L"\\" + stem_w + L"_tiles.raw", tiles_p, prints[2], 16))
-		snprintf(tiles_file, sizeof(tiles_file), "%s_tiles.raw", stem);
-
-	// Sidecar: one row per pair, header when the file is new or empty.
-	const uint64_t dt_us = target_us > taken.at_us ? target_us - taken.at_us : 0;
-	const float alpha = mv_alpha(dt_us, taken.game_us);
-	FILE *const csv = _wfsopen((dir + L"\\motion_capture.csv").c_str(), L"ab", _SH_DENYNO);
-	if (csv != nullptr)
-	{
-		if (_ftelli64(csv) == 0)
-			fprintf(csv, "pair,stamp,frame_index,present_us,target_us,dt_us,game_us,alpha,decode,flags,active_tiles,total_tiles,active_fraction,base_us,mc_us,base_file,mc_file,mv_file,tiles_file\n");
-		fprintf(csv, "%u,%llu,%u,%llu,%llu,%llu,%llu,%.4f,%u,%u,%u,%u,%.5f,%llu,%llu,%s,%s,%s,%s\n", pair,
-			static_cast<unsigned long long>(g_cap_stamp), taken.frame_index, static_cast<unsigned long long>(taken.at_us),
-			static_cast<unsigned long long>(target_us), static_cast<unsigned long long>(dt_us), static_cast<unsigned long long>(taken.game_us),
-			alpha > 0.0f ? alpha : 0.0f, taken.motion_decode, taken.motion_flags, active_tiles, total_tiles,
-			total_tiles != 0 ? static_cast<double>(active_tiles) / total_tiles : 0.0, static_cast<unsigned long long>(base_us),
-			static_cast<unsigned long long>(mc_us), base_file, mc_file, mv_file, tiles_file);
-		fclose(csv);
-	}
-
-	// Raw-unit summary and the coarse direction grid before/after the camera subtraction (pairs 1 and every 20th).
-	const bool summarise = pair == 1 || pair % 20 == 0;
-	const uint32_t mv_w = static_cast<uint32_t>(std::min<uint64_t>(prints[3].Footprint.Width, 0xFFFFFFFFull));
-	const uint32_t mv_h = prints[3].Footprint.Height;
-	const uint32_t mv_pitch = prints[3].Footprint.RowPitch;
-	const auto raw_at = [&](uint32_t x, uint32_t y, float &rx, float &ry) -> bool {
-		if (x >= mv_w || y >= mv_h)
-			return false;
-		const uint8_t *one = mv_p + static_cast<size_t>(y) * mv_pitch + static_cast<size_t>(x) * mv_bpp;
-		if (prints[3].Footprint.Format == DXGI_FORMAT_R16G16_FLOAT)
-		{
-			uint16_t h[2];
-			memcpy(h, one, 4);
-			rx = capture_half(h[0]);
-			ry = capture_half(h[1]);
-		}
-		else
-		{
-			memcpy(&rx, one, 4);
-			memcpy(&ry, one + 4, 4);
-		}
-		if (!std::isfinite(rx) || !std::isfinite(ry))
-			return false;
-		if (taken.motion_invalid != 0.0f && std::isfinite(taken.motion_invalid) && (rx == taken.motion_invalid || ry == taken.motion_invalid))
-			return false;
-		return true;
-	};
-	if (summarise)
-	{
-		std::vector<float> mags;
-		uint64_t invalid = 0, samples = 0;
-		for (uint32_t y = 3; y < mv_h; y += 8)
-			for (uint32_t x = 3; x < mv_w; x += 8)
-			{
-				samples++;
-				float rx, ry;
-				if (!raw_at(x, y, rx, ry))
-				{
-					invalid++;
-					continue;
-				}
-				mags.push_back(std::sqrt(rx * rx + ry * ry));
-			}
-		std::sort(mags.begin(), mags.end());
-		const auto pct = [&](double q) { return mags.empty() ? 0.0f : mags[std::min(mags.size() - 1, static_cast<size_t>(q * (mags.size() - 1) + 0.5))]; };
-		g_mv_cap_invalid.fetch_add(invalid, std::memory_order_relaxed);
-		g_mv_cap_samples.fetch_add(samples, std::memory_order_relaxed);
-		say("Frame Warp motion capture: pair %u frame %u alpha %.3f decode %u flags 0x%X: raw magnitude p50 %.4f p90 %.4f p99 %.4f (%llu samples), invalid %.2f%%; active tiles %u of %u (%.1f%%)",
-			pair, taken.frame_index, alpha > 0.0f ? alpha : 0.0f, taken.motion_decode, taken.motion_flags, pct(0.50), pct(0.90), pct(0.99),
-			static_cast<unsigned long long>(samples), samples != 0 ? 100.0 * invalid / samples : 0.0, active_tiles, total_tiles,
-			total_tiles != 0 ? 100.0 * active_tiles / total_tiles : 0.0);
-		for (int gy = 0; gy < 4; gy++)
-		{
-			char line[700] = "";
-			size_t used = 0;
-			for (int gx = 0; gx < 4; gx++)
-			{
-				const uint32_t x = static_cast<uint32_t>((2 * gx + 1) * static_cast<uint64_t>(mv_w) / 8);
-				const uint32_t y = static_cast<uint32_t>((2 * gy + 1) * static_cast<uint64_t>(mv_h) / 8);
-				float rx, ry;
-				int n = 0;
-				if (!raw_at(std::min(x, mv_w - 1), std::min(y, mv_h - 1), rx, ry))
-					n = snprintf(line + used, sizeof(line) - used, "%s invalid", gx != 0 ? ";" : "");
-				else
-				{
-					float dx = taken.motion_decode == 2 ? rx * mv_w * 0.5f : rx;
-					float dy = taken.motion_decode == 2 ? -ry * mv_h * 0.5f : ry;
-					if ((taken.motion_flags & 1u) != 0)
-					{
-						dx -= taken.motion_jitter[0];
-						dy -= taken.motion_jitter[1];
-					}
-					float ax = dx, ay = dy;
-					const float px = static_cast<float>(x) + 0.5f, py = static_cast<float>(y) + 0.5f, qx = 0.0f, qy = 0.0f;
-					float cx, cy;
-					if ((taken.motion_flags & 2u) != 0 && capture_camera_q(px, py, mv_w, mv_h, taken.motion_rotation, taken.motion_proj, cx, cy))
-					{
-						ax = dx - (cx - px);
-						ay = dy - (cy - py);
-					}
-					else if ((taken.motion_flags & 2u) != 0)
-						ax = ay = 0.0f;
-					(void)qx;
-					(void)qy;
-					n = snprintf(line + used, sizeof(line) - used, "%s b(%+.1f,%+.1f) a(%+.1f,%+.1f) |a| %.1f", gx != 0 ? ";" : "", dx, dy, ax, ay,
-						std::sqrt(ax * ax + ay * ay));
-				}
-				if (n > 0)
-					used += std::min(static_cast<size_t>(n), sizeof(line) - used - 1);
-			}
-			say("Frame Warp motion capture: pair %u grid row %d: %s", pair, gy, line);
-		}
-	}
-	readback->Unmap(0, nullptr);
-	const uint64_t pairs = g_mv_cap_pairs.fetch_add(1, std::memory_order_relaxed) + 1;
-	if (pairs == 1)
-		say("Frame Warp motion capture: base and RG-MC pairs are written outside the repository under %ls (BMP or raw per picture, raw vectors and tiles, motion_capture.csv)", dir.c_str());
 }
 
 // Where the screen's refreshes are, as the desktop compositor (DWM) keeps them: the period between two refreshes and
@@ -11334,36 +9707,24 @@ static DWORD WINAPI over_thread(void *)
 		if (next < now)
 			next = now;
 		uint64_t sent_us = 0;
-		bool capture = false;
-		const uint64_t draw_now = now;
 		const bool no_limit = fps > EXTRA_MOST;
 		const uint64_t period = no_limit ? 0 : 1000000ull / static_cast<uint64_t>(fps);
 		bool drew = false;
-		if ((fresh || test != 3) && over_draw(screen, taken, fresh, now, last, sent_us, test, slot_at, &capture))
+		if ((fresh || test != 3) && over_draw(screen, taken, fresh, now, last, sent_us, test, slot_at))
 		{
 			drew = true;
 			fresh = false;
 			sent = g_over_sent.load();
 			ResetEvent(done);
-			if (capture)
+			// (Seen only once its first picture is there.)
+			const DWORD patience = !screen.visible ? 100 : static_cast<DWORD>(std::max<uint64_t>(period / 1000, 1));
+			if (SUCCEEDED(g_over_fence->SetEventOnCompletion(sent, done)) && WaitForSingleObject(done, patience) == WAIT_OBJECT_0)
 			{
-				// (The capture pair: the main pass just sent is waited for and timed inside, then the base pass from
-				// the same Taken. Its time is not the layer's, so it is kept out of the timed and lag counts.)
-				capture_motion_pair(screen, taken, draw_now, sent_us, sent, done);
-				capture = false;
-			}
-			else
-			{
-				// (Seen only once its first picture is there.)
-				const DWORD patience = !screen.visible ? 100 : static_cast<DWORD>(std::max<uint64_t>(period / 1000, 1));
-				if (SUCCEEDED(g_over_fence->SetEventOnCompletion(sent, done)) && WaitForSingleObject(done, patience) == WAIT_OBJECT_0)
-				{
-					const uint64_t lag = now_us() - sent_us;
-					g_over.timed++;
-					g_over.lag_sum_us += lag;
-					if (lag > g_over.lag_most_us.load())
-						g_over.lag_most_us = lag;
-				}
+				const uint64_t lag = now_us() - sent_us;
+				g_over.timed++;
+				g_over.lag_sum_us += lag;
+				if (lag > g_over.lag_most_us.load())
+					g_over.lag_most_us = lag;
 			}
 			if (test == 6 && screen.visible)
 			{
@@ -11577,8 +9938,6 @@ static void on_init_command_list(reshade::api::command_list *list)
 		g_plain_inside = reinterpret_cast<ID3D12CommandList *>(list->get_native());
 	if (t_making_bare)
 		g_bare_inside = reinterpret_cast<ID3D12CommandList *>(list->get_native());
-	if (t_making_mv)
-		g_mv_inside = reinterpret_cast<ID3D12CommandList *>(list->get_native());
 }
 
 static bool release_device_objects(ID3D12Device *native);
@@ -12003,37 +10362,6 @@ static void line(uint64_t presents)
 				slot_period / 1e3, slot_pace / slot_period, slot_pace / 1e3, slot_count,
 				slot_count != 0 ? slot_sum / 1e3 / slot_count : 0.0, slot_least / 1e3, slot_most / 1e3, slot_late, slot_skipped,
 				game_count != 0 ? game_sum / 1e3 / game_count : 0.0, game_most / 1e3, game_count);
-		if (g_mv_aware.load(std::memory_order_relaxed))
-		{
-			// (The motion-aware experiment's own line: always there while the setting is on, so a run with no
-			// motion-vector tag says so.)
-			uint64_t reasons[MV_REASON_COUNT], any = 0;
-			for (int i = 0; i < MV_REASON_COUNT; i++)
-				any += reasons[i] = g_mv_reasons[i].exchange(0);
-			const uint64_t copies = g_mv_copies.exchange(0), copies_eval = g_mv_copies_eval.exchange(0), copies_present = g_mv_copies_present.exchange(0);
-			const uint64_t tagged = g_mv_tagged.exchange(0), stale = g_mv_stale.exchange(0);
-			const uint64_t missing = g_mv_missing.exchange(0), old = g_mv_old.exchange(0), ahead = g_mv_ahead.exchange(0), wait_failed = g_mv_wait_failed.exchange(0);
-			const uint64_t pairs = g_mv_cap_pairs.exchange(0), active = g_mv_cap_active_sum.exchange(0), tiles = g_mv_cap_tiles_total.exchange(0);
-			const uint64_t invalid = g_mv_cap_invalid.exchange(0), samples = g_mv_cap_samples.exchange(0);
-			char each[900] = "";
-			for (int i = 0, length = 0; i < MV_REASON_COUNT && length < 760; i++)
-				if (reasons[i] != 0)
-					length += snprintf(each + length, sizeof(each) - length, "%s%s %llu", length != 0 ? ", " : "", MV_REASON_NAME[i], static_cast<unsigned long long>(reasons[i]));
-			say("Frame Warp motion vectors (extra-layer pictures, software warp only): the game tagged MVec %llu times (replaced before a copy %llu), copied "
-				"on DLSS evaluation %llu times and at the present %llu times; at the present: no tag %llu, tag of an earlier frame %llu, tag of a later frame %llu, slot busy %llu; "
-				"extra pictures: %s; capture pairs %llu",
-				tagged, stale, copies_eval, copies_present, missing, old, ahead, wait_failed, any != 0 ? each : "none counted", pairs);
-			const uint64_t present_calls = g_mv_present_calls.exchange(0), present_sum = g_mv_present_us_sum.exchange(0), present_most = g_mv_present_us_most.exchange(0);
-			if (present_calls != 0)
-				say("Frame Warp motion present copy: %llu presents took %.3f ms on average and %.3f ms at most for the add-on to build and queue the list (the card's work is not waited for)",
-					present_calls, present_sum / 1e3 / present_calls, present_most / 1e3);
-			if (pairs != 0)
-				say("Frame Warp motion capture: %llu pairs; active tiles %.1f%% on average (%llu of %llu); of the raw vector samples, %.2f%% were invalid or not finite",
-					pairs, tiles != 0 ? 100.0 * active / tiles : 0.0, active, tiles, samples != 0 ? 100.0 * invalid / samples : 0.0);
-			if (g_mv_capture.load(std::memory_order_relaxed) && (g_mv_proof_total.load(std::memory_order_relaxed) != 0 || g_mv_proof_skipped.load(std::memory_order_relaxed) != 0))
-				mv_proof_summary("running totals");
-			(void)copies;
-		}
 	}
 	g_stats = Stats{};
 	g_last_line_us = now;
@@ -12407,16 +10735,11 @@ static void warp_at_present(reshade::api::command_queue *queue, reshade::api::sw
 	// The frame being presented: its camera, its depth, and how far the mouse has gone since it was simulated.
 	const bool spaced = timing.active && fg == 3 && g_spaced.load() && !g_freeze.load();
 	const uint32_t index = spaced ? timing.marker : g_presenting.load(std::memory_order_relaxed);
-	// (The motion-aware experiment's copy does not wait for a DLSS evaluation: with the setting on, the MVec tag
-	// for the frame being presented is copied on the add-on's own list on the game's present queue, before the
-	// warp's own work and before the next frame's commands are submitted. See mv_present_copy.)
-	if (!spaced && g_mv_aware.load(std::memory_order_relaxed))
-		mv_present_copy(index, native_queue);
 	const uint64_t now = now_us();
 	const int64_t mouse[2] = {g_mouse_x.load(std::memory_order_relaxed), g_mouse_y.load(std::memory_order_relaxed)};
 	const bool sl1_game = sl1_process();
 	Frame frame, before, after, next;
-	ComPtr<ID3D12Resource> depth, motion_copy;
+	ComPtr<ID3D12Resource> depth;
 	double per_count[2] = {};
 	bool has_next = false;
 	EnterCriticalSection(&g_lock);
@@ -12430,8 +10753,6 @@ static void warp_at_present(reshade::api::command_queue *queue, reshade::api::sw
 		has_next = newest_camera_after(index, next);
 	if (frame.index == index && frame.depth >= 0)
 		depth = g_depth[frame.depth];
-	if (frame.index == index && frame.mv >= 0 && frame.mv < 3 && g_mv_aware.load(std::memory_order_relaxed))
-		motion_copy = g_mv[frame.mv];
 	for (int i = 0; i < 2; i++)
 		per_count[i] = g_axis[i].known && g_axis[i].trust >= TRUST_ON ? g_axis[i].per_count : 0.0;
 	const uint64_t camera_us = frame.index == index && frame.handed != 0 && g_handed_count >= frame.handed && g_handed_count - frame.handed < 16 ?
@@ -13778,25 +12099,6 @@ static void warp_at_present(reshade::api::command_queue *queue, reshade::api::sw
 		taken.width = in.width;
 		taken.height = in.height;
 		taken.format = written;
-		// (The extra layer's motion-aware gate: the copied vectors of this frame only, paired with the previous frame's
-		// camera from the ring. Nothing is used when the plan says why not.)
-		const MvPlan motion_plan = mv_plan(frame, before, index, motion_copy != nullptr, in.width, in.height);
-		taken.frame_index = index;
-		taken.game_us = g_fg_frame_us;
-		taken.motion_reason = motion_plan.reason;
-		if (motion_plan.reason == MV_OK)
-		{
-			taken.motion = motion_copy;
-			taken.motion_decode = motion_plan.decode;
-			taken.motion_flags = motion_plan.flags;
-			taken.motion_size[0] = frame.mv_size[0];
-			taken.motion_size[1] = frame.mv_size[1];
-			taken.motion_invalid = motion_plan.invalid;
-			memcpy(taken.motion_jitter, motion_plan.jitter, sizeof(taken.motion_jitter));
-			memcpy(taken.motion_scale, frame.mv_scale, sizeof(taken.motion_scale));
-			memcpy(taken.motion_rotation, motion_plan.rotation, sizeof(taken.motion_rotation));
-			memcpy(taken.motion_proj, motion_plan.proj, sizeof(taken.motion_proj));
-		}
 		std::lock_guard<std::mutex> hold(g_taken_lock);
 		g_queue_of_taken.push_back(std::move(taken));
 		g_taken_now = true;
@@ -16228,7 +14530,6 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE addon_module, HMODULE re
 	reshade::register_event<reshade::addon_event::clear_depth_stencil_view>(game_depth_clear);
 	load_generic();
 	load_movement();
-	load_motion_aware();
 	// (HoldHudAuto is read in load_generic; the HUD experiment below is still parked.)
 	if constexpr (!HUD_EXPERIMENT_PARKED)
 	{

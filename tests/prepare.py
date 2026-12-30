@@ -7,12 +7,6 @@ s = s.replace(read_move, 'test_get_movement(move)')
 read_timing = 'reshade::get_config_value(nullptr, "FrameWarp", "FrameGenTiming", timing)'
 assert s.count(read_timing) == 1
 s = s.replace(read_timing, 'test_get_timing(timing)')
-read_aware = 'reshade::get_config_value(nullptr, "FrameWarp", "ExtraMotionAware", aware)'
-assert s.count(read_aware) == 1
-s = s.replace(read_aware, 'test_get_motion_aware(aware)')
-read_capture = 'reshade::get_config_value(nullptr, "FrameWarp", "ExtraMotionCapture", capture)'
-assert s.count(read_capture) == 1
-s = s.replace(read_capture, 'test_get_motion_capture(capture)')
 s=s.replace('reshade::log::message(reshade::log::level::info, text);','test_say(text);')
 # Saving a setting in the test program is just noted, never written (there is no ReShade host to call).
 save = 'reshade::set_config_value('

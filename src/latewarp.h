@@ -15,20 +15,6 @@
 struct NVSDK_NGX_Parameter;
 struct NVSDK_NGX_Handle;
 
-// Optional motion-vector inputs for the software warp's extra-layer RG-MC path. decode: 0 off, 1 pixel-space buffer
-// (pixels = raw), 2 normalised buffer (pixels = raw * extent / 2, y flipped to screen down). flags bit 0 jittered,
-// bit 1 camera_motion_included. rotation is row-major R_prev^T * R_cur for a row view ray; proj is
-// {view_to_clip[0], view_to_clip[5]}. alpha is dt / T_game, already clamped and checked by the caller.
-struct MotionWarpConstants {
-    uint32_t decode = 0, flags = 0;
-    float width = 0, height = 0;
-    float invalid = 0;
-    float jitterDelta[2] = {};
-    float rotation[16] = {};
-    float proj[2] = {};
-    float alpha = 0;
-};
-
 struct WarpInputs {
     // Inputs must be in NON_PIXEL_SHADER_RESOURCE, output in UNORDERED_ACCESS.
     ID3D12Resource* colour = nullptr;  // the picture to warp
@@ -66,11 +52,6 @@ struct WarpInputs {
     // Optional: a 128-byte buffer (Latewarp.MatrixBuffer) the card reads the two cameras from when it runs the warp,
     // in place of the four pointers above: write it with buildMatrixBuffer(), as late as you like.
     ID3D12Resource* matrixBuffer = nullptr;
-    // Optional, software warp only (extra-layer pictures, setting ExtraMotionAware): the copied motion-vector texture
-    // and the add-on-owned tile buffer. motion.decode == 0 or motionVectors == nullptr leaves today's path unchanged.
-    ID3D12Resource* motionVectors = nullptr;
-    ID3D12Resource* motionTiles = nullptr;
-    MotionWarpConstants motion = {};
 };
 
 class Latewarp {
