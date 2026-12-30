@@ -1062,6 +1062,30 @@ static Placed g_placed;
 // (0 to 60; in the warp from 30).
 static std::atomic<int> g_place_score{0};
 static const int PLACE_ON = 30, PLACE_MOST = 60;
+// Diagnostic (movement reprojection research): what a Streamline 1.x game's camera_pos does from frame to frame,
+// and the place check above run on 1.x frames as well. Kept apart from g_placed and g_place_score so the 2.x
+// agreement is untouched; the warp reads none of this. For this game camera_pos is in cm (Unreal units): a
+// standing run is about 16.6 cm a frame at 30 fps, the Shift dash 130 cm in its first frame.
+struct PlaceWalk
+{
+	uint64_t frames = 0, moved = 0, large = 0, with_matrix = 0, said = 0;
+	double step_sum = 0, step_most = 0, noise_sum = 0, noise_most = 0;
+};
+static PlaceWalk g_walk;
+static Placed g_placed_sl1;
+static std::atomic<int> g_place_score_sl1{0};
+static bool matrix_filled(const float m[16])
+{
+	bool any = false;
+	for (int i = 0; i < 16; i++)
+	{
+		if (!std::isfinite(m[i]))
+			return false;
+		if (m[i] != 0)
+			any = true;
+	}
+	return any;
+}
 #include "camera_profiles.h"
 
 struct Frame
@@ -1071,6 +1095,8 @@ struct Frame
 	bool has_camera = false, has_mouse = false;
 	Axes axes = {};
 	float view_to_clip[16] = {};
+	// The game's matrix from this frame's picture to the one before's (read for the 1.x place diagnostic).
+	float clip_to_prev_clip[16] = {};
 	float fov = 0;
 	bool depth_inverted = false;
 	// Where the camera stands in the game's world.
@@ -3842,6 +3868,7 @@ static uint32_t on_set_constants(const sl::Constants &c, const sl::FrameToken &t
 		frame.pos[i] = c.camera_pos[i];
 		frame.has_pos = frame.has_pos && std::isfinite(c.camera_pos[i]);
 	}
+	memcpy(frame.clip_to_prev_clip, c.clip_to_prev_clip, sizeof(frame.clip_to_prev_clip));
 	{
 		const Frame &last = g_frames[(index - 1) & 63];
 		const double step[3] = {last.pos[0] - frame.pos[0], last.pos[1] - frame.pos[1], last.pos[2] - frame.pos[2]};
@@ -4150,6 +4177,43 @@ void sl1_set_constants(const void *values, uint32_t index, uint32_t id)
 		sound = sound && std::isfinite(c.camera_right[i]) && std::isfinite(c.camera_up[i]) && std::isfinite(c.camera_fwd[i]);
 	const Axes axes = {vec(c.camera_right), vec(c.camera_up), vec(c.camera_fwd)};
 	sound = sound && std::fabs(dot(axes.fwd, axes.fwd) - 1) < 0.01 && std::fabs(dot(axes.right, axes.right) - 1) < 0.01 && c.orthographic_projection != 1;
+	// Diagnostic (movement reprojection research), logged after the lock is let go.
+	bool step_said = false, step_has_off = false, trace_pair = false, trace_off_ok = false;
+	double step_cm = 0, step_right = 0, step_up = 0, step_fwd = 0, step_off = 0, step_off_without = 0;
+	double trace_far = 0, trace_off = 0, trace_off_without = 0;
+	// Diagnostic (movement reprojection research): key changes while the game has the screen, so the camera step
+	// lines that follow can be read against what was pressed. Read only; the game's input is untouched.
+	const char *key_name[8] = {};
+	bool key_down[8] = {};
+	int key_count = 0;
+	static int key_show = 0;
+	{
+		static const struct { int vk; const char *name; } keys[] = {
+			{'W', "W"}, {'A', "A"}, {'S', "S"}, {'D', "D"}, {VK_SHIFT, "Shift"}, {VK_CONTROL, "Ctrl"}, {VK_SPACE, "Space"},
+			{'E', "E"}, {'R', "R"}, {'F', "F"}, {'Q', "Q"}, {VK_TAB, "Tab"}, {VK_ESCAPE, "Esc"},
+			{VK_LBUTTON, "left mouse"}, {VK_RBUTTON, "right mouse"}, {VK_MBUTTON, "middle mouse"}, {VK_XBUTTON1, "mouse x1"}, {VK_XBUTTON2, "mouse x2"},
+		};
+		static bool was[sizeof(keys) / sizeof(keys[0])] = {};
+		const HWND game = g_game_window.load(std::memory_order_relaxed);
+		if (game != nullptr && GetForegroundWindow() == GetAncestor(game, GA_ROOT))
+		{
+			for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++)
+			{
+				const bool down = (GetAsyncKeyState(keys[i].vk) & 0x8000) != 0;
+				if (down == was[i])
+					continue;
+				was[i] = down;
+				if (key_count < 8)
+				{
+					key_name[key_count] = keys[i].name;
+					key_down[key_count] = down;
+					key_count++;
+				}
+			}
+		}
+	}
+	if (key_count > 0)
+		key_show = 5;
 	EnterCriticalSection(&g_lock);
 	Frame &frame = frame_for(index);
 	frame.has_camera = sound;
@@ -4164,6 +4228,97 @@ void sl1_set_constants(const void *values, uint32_t index, uint32_t id)
 	{
 		frame.pos[i] = c.camera_pos[i];
 		frame.has_pos = frame.has_pos && std::isfinite(c.camera_pos[i]);
+	}
+	// Diagnostic (movement reprojection research): what camera_pos did since the frame before, and the same place
+	// check on_set_constants makes (2.x) run here too. Separate counters from g_placed / g_place_score; the warp
+	// reads none of this.
+	memcpy(frame.clip_to_prev_clip, c.clip_to_prev_clip, sizeof(frame.clip_to_prev_clip));
+	{
+		const Frame &last = g_frames[(index - 1) & 63];
+		if (frame.has_pos && last.index == index - 1 && last.has_camera && last.has_pos)
+		{
+			const double back[3] = {last.pos[0] - frame.pos[0], last.pos[1] - frame.pos[1], last.pos[2] - frame.pos[2]};
+			const double far_off = std::sqrt(back[0] * back[0] + back[1] * back[1] + back[2] * back[2]);
+			const bool filled = matrix_filled(c.clip_to_prev_clip);
+			g_walk.frames++;
+			if (filled)
+				g_walk.with_matrix++;
+			trace_pair = true;
+			trace_far = far_off;
+			if (far_off > 0.001)
+			{
+				g_walk.moved++;
+				if (far_off >= 100.0)
+					g_walk.large++;
+				else
+				{
+					g_walk.step_sum += far_off;
+					g_walk.step_most = std::max(g_walk.step_most, far_off);
+				}
+				if (g_walk.said < 8 || (g_walk.moved % 30 == 0 && g_walk.said < 120) || (key_show > 0 && g_walk.said < 400))
+				{
+					g_walk.said++;
+					step_said = true;
+					step_cm = far_off;
+					step_right = -back[0] * axes.right.x - back[1] * axes.right.y - back[2] * axes.right.z;
+					step_up = -back[0] * axes.up.x - back[1] * axes.up.y - back[2] * axes.up.z;
+					step_fwd = -back[0] * axes.fwd.x - back[1] * axes.fwd.y - back[2] * axes.fwd.z;
+				}
+			}
+			else
+			{
+				g_walk.noise_sum += far_off;
+				g_walk.noise_most = std::max(g_walk.noise_most, far_off);
+			}
+			if (filled && far_off > 0.01 && far_off < 300 && c.camera_view_to_clip[11] == 1)
+			{
+				const double none[3] = {};
+				float here[16], there[16], there_without[16], with[32], without[32];
+				world_to_view(axes, here);
+				world_to_view_at(last.axes, back, there);
+				world_to_view_at(last.axes, none, there_without);
+				Latewarp::buildMatrixBuffer(with, here, c.camera_view_to_clip, there, last.view_to_clip);
+				Latewarp::buildMatrixBuffer(without, here, c.camera_view_to_clip, there_without, last.view_to_clip);
+				double off = 0, off_without = 0;
+				for (int n = 0; n < 8; n++)
+				{
+					// Four points of the picture, 2 and 20 metres away (as in on_set_constants; camera_pos here is in cm).
+					const double z = n < 4 ? 200.0 : 2000.0;
+					const double point[4] = {(n & 1) ? 0.7 : -0.7, (n & 2) ? 0.7 : -0.7, c.camera_view_to_clip[10] + c.camera_view_to_clip[14] / z, 1.0};
+					double put[3][2];
+					const float *const by[3] = {c.clip_to_prev_clip, with, without};
+					for (int m = 0; m < 3; m++)
+					{
+						double out[4];
+						for (int k = 0; k < 4; k++)
+							out[k] = point[0] * by[m][k] + point[1] * by[m][4 + k] + point[2] * by[m][8 + k] + point[3] * by[m][12 + k];
+						put[m][0] = out[0] / out[3] * 1280.0;
+						put[m][1] = out[1] / out[3] * 1280.0;
+					}
+					off = std::max(off, std::hypot(put[1][0] - put[0][0], put[1][1] - put[0][1]));
+					off_without = std::max(off_without, std::hypot(put[2][0] - put[0][0], put[2][1] - put[0][1]));
+				}
+				if (std::isfinite(off) && std::isfinite(off_without))
+				{
+					g_placed_sl1.count++;
+					g_placed_sl1.off_sum += off;
+					g_placed_sl1.off_most = std::max(g_placed_sl1.off_most, off);
+					g_placed_sl1.without_sum += off_without;
+					g_placed_sl1.step_sum += far_off;
+					if (off_without > 3.0)
+						g_place_score_sl1.store(std::clamp(g_place_score_sl1.load() + (off < 2.0 + 0.3 * off_without ? 1 : -4), 0, PLACE_MOST));
+					trace_off_ok = true;
+					trace_off = off;
+					trace_off_without = off_without;
+					if (step_said)
+					{
+						step_has_off = true;
+						step_off = off;
+						step_off_without = off_without;
+					}
+				}
+			}
+		}
 	}
 	// (A 1.x game sends its Reflex simulation-start marker before it reads the mouse and sets its camera for the
 	// frame (Bright Memory: Infinite does). The mouse the camera was made with is the mouse at this call, so the
@@ -4210,11 +4365,24 @@ void sl1_set_constants(const void *values, uint32_t index, uint32_t id)
 	const int64_t sums[2] = {frame.mouse[0], frame.mouse[1]};
 	const bool inverted = frame.depth_inverted;
 	LeaveCriticalSection(&g_lock);
+	if (key_show > 0)
+		key_show--;
+	for (int k = 0; k < key_count; k++)
+		say("Frame Warp [SL1] key: frame %u: %s went %s", index, key_name[k], key_down[k] ? "down" : "up");
 	static std::atomic<uint32_t> g_sample_said{0};
 	if (sampled && g_sample_said.fetch_add(1, std::memory_order_relaxed) < 24)
 		say("Frame Warp [SL1]: sample frame %u: sideways %+.0f counts -> %+.3f rad (%.6f rad a count), up/down %+.0f counts -> %+.3f rad (%.6f rad a count); window %d/%d, known %d/%d, trust %d/%d",
 			index, sample[0], turn[0], ratio[0], sample[1], turn[1], ratio[1], known_count[0], known_count[1], known[0] ? 1 : 0, known[1] ? 1 : 0,
 			trust_now[0], trust_now[1]);
+	if (step_said)
+	{
+		if (step_has_off)
+			say("Frame Warp [SL1] camera step: frame %u: %.2f cm (%.2f to the camera's right, %.2f up, %.2f forward); the game's matrix to the frame before against the one built here: %.2f pixels apart (%.2f without the camera's place)",
+				index, step_cm, step_right, step_up, step_fwd, step_off, step_off_without);
+		else
+			say("Frame Warp [SL1] camera step: frame %u: %.2f cm (%.2f to the camera's right, %.2f up, %.2f forward); no place check for this frame",
+				index, step_cm, step_right, step_up, step_fwd);
+	}
 	if (sound)
 		g_cameras.fetch_add(1, std::memory_order_relaxed);
 	const uint64_t n = g_sl1_cameras.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -4225,6 +4393,9 @@ void sl1_set_constants(const void *values, uint32_t index, uint32_t id)
 			per_count[0], per_count[1], known[0] ? 1 : 0, known[1] ? 1 : 0, trusted[0] ? 1 : 0, trusted[1] ? 1 : 0);
 	row("sl1camera,%u,%.7f,%.7f,%.7f,%.5f,%lld,%lld", index, c.camera_fwd[0], c.camera_fwd[1], c.camera_fwd[2], c.camera_fov,
 		static_cast<long long>(sums[0]), static_cast<long long>(sums[1]));
+	// camera_pos and the step since the frame before (-1: no frame before), then the 1.x place check (0: not run).
+	row("sl1place,%u,%.6f,%.6f,%.6f,%.5f,%d,%.4f,%.4f", index, c.camera_pos[0], c.camera_pos[1], c.camera_pos[2], trace_pair ? trace_far : -1.0,
+		trace_off_ok ? 1 : 0, trace_off, trace_off_without);
 }
 
 // A Streamline 1.x tag of a layer the game keeps until the present (the picture without the HUD, or its HUD layer:
@@ -10104,6 +10275,11 @@ static void line(uint64_t presents)
 	g_built = Built{};
 	const Placed placed = g_placed;
 	g_placed = Placed{};
+	const PlaceWalk walk = g_walk;
+	g_walk = PlaceWalk{};
+	const Placed placed_sl1 = g_placed_sl1;
+	g_placed_sl1 = Placed{};
+	const int place_score_sl1 = g_place_score_sl1.load(std::memory_order_relaxed);
 	const Ahead ahead = g_ahead;
 	g_ahead = Ahead{};
 	const Stood stood = g_stood;
@@ -10213,6 +10389,17 @@ static void line(uint64_t presents)
 			s.walked, s.walked != 0 ? s.walk_sum / s.walked * 100 : 0.0, s.walk_most * 100, s.masked, placed.count,
 			placed.count != 0 ? placed.off_sum / placed.count : 0.0, placed.off_most, placed.count != 0 ? placed.without_sum / placed.count : 0.0,
 			placed.count != 0 ? placed.step_sum / placed.count * 100 : 0.0, g_place_score.load(), PLACE_MOST, PLACE_ON, s.turn_only);
+	if (walk.frames != 0)
+	{
+		const uint64_t steady = walk.moved >= walk.large ? walk.moved - walk.large : 0;
+		const uint64_t still = walk.frames > walk.moved ? walk.frames - walk.moved : 0;
+		say("Frame Warp [SL1] camera place: %llu frames compared, %llu moved (%.2f cm on average, at most %.2f), %llu jumped 1 m or more; still: %.3f mm on average (at most %.3f); the game's matrix to the frame before was filled on %llu frames; the game's own matrix to the frame before against the one built here: %llu frames, %.2f pixels apart on average (at most %.2f; %.2f without the camera's place; the camera went %.2f cm a frame; agreement %d of %d)",
+			walk.frames, walk.moved, steady != 0 ? walk.step_sum / steady : 0.0, walk.step_most, walk.large,
+			still != 0 ? walk.noise_sum / still * 10.0 : 0.0, walk.noise_most * 10.0, walk.with_matrix,
+			placed_sl1.count, placed_sl1.count != 0 ? placed_sl1.off_sum / placed_sl1.count : 0.0, placed_sl1.off_most,
+			placed_sl1.count != 0 ? placed_sl1.without_sum / placed_sl1.count : 0.0,
+			placed_sl1.count != 0 ? placed_sl1.step_sum / placed_sl1.count : 0.0, place_score_sl1, PLACE_MOST);
+	}
 	if (g_fg_test.load() != 0 && g_dlssg_asked.load() != 0)
 	{
 		const uint64_t first = g_fg.first.exchange(0), again = g_fg.again.exchange(0);
