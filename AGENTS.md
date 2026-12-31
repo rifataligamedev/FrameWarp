@@ -27,6 +27,7 @@ several ways of doing the warp:
 | Path | Contents |
 |---|---|
 | `src/framewarp.cpp` | The add-on itself (one file, about 620 KB): config, ReShade overlay, hooks, present loop, passes, HUD and Extra-frames layers. Most changes land here. |
+| `src/descriptor_layout.h` | The descriptor ranges on each warp slot's `Own::views` heap: the heap size (64 descriptors) and one named, non-overlapping range per dispatch site (namespace `warp_views`), with `constexpr` fit and overlap checks held by `static_assert`. Header-only, so no compile-list change. Every dispatch on a slot's view heap uses its range's `first` offset (or a `constexpr` range constant); never pass a numeric offset and never reuse a range within one command list. See `docs/architecture-notes.md` Section 4.7. |
 | `src/host.h` | Host seam for `framewarp.cpp`: the log line, setting get/save and the folder next to the module, behind hooks that default to ReShade's calls. The offline camera test replaces the hooks instead of rewriting the source (Step 1). |
 | `src/calibration.cpp`, `calibration.h` | The turn per mouse count measured from the picture (games without Streamline): luma pass, grid fit, measurement ring and the trust decision. Reaches the add-on's device, fence, auto switch, turn value, clock and barrier helper through `CalibrationHost`. |
 | `src/passes.cpp`, `passes.h` | The twelve shared compute passes: shader sources, root signatures, pipelines, and the once-only build (`pass_objects`) and release (`pass_forget`). The storage and build state (`PassBuildState`) are private; other code uses `PassId`, `pass_get` (borrowed raw pointers), `pass_build_state` and `pass_compile` (also used by the look's codes pass, which stays in `framewarp.cpp`). Reaches the add-on's device and slot-heap callback through `PassHost`; dispatch, pass order and `pass_heaps` stay in `framewarp.cpp`. A test-only failure hook (`FRAMEWARP_TEST_HOOKS`) is compiled only into the camera test. |
@@ -68,7 +69,7 @@ several ways of doing the warp:
 | `docs/base-fps.md` | How the Base FPS cap works |
 | `docs/gtx-software-warp.md` | Software warp: games without Streamline, GPUs without Reflex 2 |
 | `docs/manual-install.md` | Manual installation |
-| `docs/architecture-notes.md` | `src/framewarp.cpp` shared state: threads, locks and lock order, atomics by role, device teardown rules (verified against `e5a1b24`) |
+| `docs/architecture-notes.md` | Shared state across `framewarp.cpp` and its extracted modules: threads, locks and lock order, atomics by role, device teardown and ownership, descriptor ranges, section map (module-based audit verified against `3028678`) |
 | `docs/plan-upscaler-games.md` | Plan for games with upscaling / frame generation; Bright Memory: Infinite findings |
 | `docs/log-report-2026-12-26.md` | Analysis of one session log |
 | `installer/README.md` | The setup app and its tests |
