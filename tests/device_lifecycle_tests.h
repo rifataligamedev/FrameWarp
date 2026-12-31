@@ -106,9 +106,9 @@ static void test_device_lifecycle()
 	// 1. Device 1: the add-on's own list, slots, fences, watcher and twelve passes.
 	ComPtr<ID3D12Device> device1 = lifecycle_make_device(adapter.Get());
 	lifecycle_capture_debug(device1.Get());
-	g_device = device1.Get();
-	g_list_device = device1.Get();
-	g_game_device = device1.Get();
+	device_card_set(device1.Get());
+	*device_list_slot() = device1.Get();
+	*device_game_slot() = device1.Get();
 	// The layer's thread runs in the test mode from here on: it shows the test's own 64x36 picture in place of a
 	// game's frames, so it needs no game window. (The picture's texture is made on the device of the day.)
 	g_over_test.store(true);
@@ -275,10 +275,9 @@ static void test_device_lifecycle()
 	pass_forget();
 	assert(pass_build_state() == PassBuildState::Untried && lifecycle_passes_absent(0, 12));
 	// (c) After all twelve are made, when the slot heaps cannot be made: every pass remains, the state is not ready.
-	// (std::addressof, not &: ComPtr's own & returns a proxy whose conversion to ComPtr* clears the pointer.)
-	pass_bind(PassHost{std::addressof(g_list_device), lifecycle_heaps_fail});
+	pass_bind(PassHost{device_list_slot(), lifecycle_heaps_fail});
 	assert(!pass_objects());
-	pass_bind(PassHost{std::addressof(g_list_device), &pass_heaps});
+	pass_bind(PassHost{device_list_slot(), &pass_heaps});
 	assert(pass_build_state() == PassBuildState::NotReady && lifecycle_passes_on(device1.Get(), 12));
 	pass_forget();
 	assert(pass_build_state() == PassBuildState::Untried && lifecycle_passes_absent(0, 12));
@@ -337,7 +336,11 @@ static void test_device_lifecycle()
 	// The state the release routine must leave behind (all objects null, every once-only flag false).
 	const auto check_released = [&]() {
 		assert(!g_release_pending.load() && g_release_device == nullptr);
-		assert(g_list == nullptr && g_list_inside == nullptr && g_list_device == nullptr && g_game_device == nullptr && g_device == nullptr);
+		{
+			const DeviceRecord record = device_get();
+			assert(record.list == nullptr && record.game == nullptr && record.card == nullptr);
+		}
+		assert(g_list == nullptr && g_list_inside == nullptr);
 		assert(g_fence == nullptr && g_gate == nullptr && g_done == nullptr && g_sent_event == nullptr && g_watch_thread == nullptr && !g_watch_stop.load());
 		for (int i = 0; i < 4; i++)
 			assert(g_own[i].views == nullptr && g_own[i].buffer == nullptr && g_own[i].allocator == nullptr && g_own[i].map == nullptr && g_own[i].sent == 0);
@@ -439,7 +442,7 @@ static void test_device_lifecycle()
 	assert(frame_for(0).depth == 0 && frame_for(1).depth == 1 && frame_for(2).depth == 2);
 	// Making the add-on's objects again while the release is pending changes nothing.
 	assert(!own_objects());
-	assert(g_list_device.Get() == device1.Get() && g_release_pending.load() && g_release_device.Get() == device1.Get());
+	assert(device_list() == device1.Get() && g_release_pending.load() && g_release_device.Get() == device1.Get());
 	assert(g_over_thread != nullptr && g_over_stop.load() && g_over_screen_up.load() && g_over_test_chain.load() == chain1.Get());
 
 	puts("  device lifecycle 4a: first release timed out with the thread held and stayed pending");
@@ -517,9 +520,9 @@ static void test_device_lifecycle()
 	assert(device2 != nullptr);
 	lifecycle_capture_debug(device2.Get());
 	puts("  device lifecycle 5a: device 2 made");
-	g_device = device2.Get();
-	g_list_device = device2.Get();
-	g_game_device = device2.Get();
+	device_card_set(device2.Get());
+	*device_list_slot() = device2.Get();
+	*device_game_slot() = device2.Get();
 	g_over_test_colour = texture(DXGI_FORMAT_R8G8B8A8_UNORM, 64, 36, D3D12_RESOURCE_FLAG_NONE);
 	assert(g_over_test_colour != nullptr && lifecycle_on(g_over_test_colour.Get(), device2.Get()));
 	g_over_test_colour->SetName(L"lifecycle test colour");
@@ -542,7 +545,7 @@ static void test_device_lifecycle()
 	assert(g_done != nullptr && g_sent_event != nullptr && g_watch_thread != nullptr);
 	for (int i = 0; i < 12; i++)
 		assert(lifecycle_pass_on(device2.Get(), i));
-	assert(g_list_device.Get() == device2.Get() && g_game_device.Get() == device2.Get() && g_device == device2.Get());
+	assert(device_list() == device2.Get() && device_game() == device2.Get() && device_card() == device2.Get());
 	assert(g_over_thread != nullptr && !g_over_stop.load());
 	const uint64_t shown2 = g_over.shown.load();
 	assert(lifecycle_wait([&]() { return g_over_screen_up.load() && g_over_test_chain.load() != nullptr && g_over.shown.load() > shown2; }, 10000));
@@ -570,13 +573,13 @@ static void test_device_lifecycle()
 	puts("  device lifecycle 5: device 2 made and the layer thread showing on it");
 
 	// 6. A device the add-on does not know is named in the log and left alone.
-	ID3D12Device *const list_before = g_list_device.Get(), *const game_before = g_game_device.Get(), *const device_before = g_device;
+	ID3D12Device *const list_before = device_list(), *const game_before = device_game(), *const device_before = device_card();
 	ID3D12GraphicsCommandList *const object_before = g_list.Get();
 	const HANDLE thread_before = g_watch_thread, event_before = g_sent_event, done_before = g_done;
 	mark = test_lines.size();
 	assert(!release_device_objects(reinterpret_cast<ID3D12Device *>(static_cast<uintptr_t>(0x10))));
 	assert(cal_said_since(mark, "a device was destroyed that the add-on does not know"));
-	assert(g_list_device.Get() == list_before && g_game_device.Get() == game_before && g_device == device_before);
+	assert(device_list() == list_before && device_game() == game_before && device_card() == device_before);
 	assert(g_list.Get() == object_before && g_watch_thread == thread_before && g_sent_event == event_before && g_done == done_before);
 	assert(g_fence != nullptr && g_gate != nullptr && lifecycle_pass(0).signature != nullptr && lifecycle_pass(11).signature != nullptr);
 	for (int i = 0; i < 4; i++)

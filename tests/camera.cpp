@@ -67,30 +67,32 @@ static void install_test_host()
 	host::hooks.set_bool = test_set_bool;
 	host::hooks.set_int = test_set_int;
 	host::hooks.set_float = test_set_float;
-	// The picture-measured turn calibration (src/calibration.cpp) reads these add-on globals through its binding.
-	// (std::addressof, not &: ComPtr's own & returns a proxy whose conversion to ComPtr* clears the pointer.)
-	calibration_bind(CalibrationHost{std::addressof(g_list_device), std::addressof(g_fence), &g_generic_auto, &g_generic_turn, &now_us, &transition});
+	// The device record (src/device_record.cpp) holds the card's device, the game's device and the list's device;
+	// the bindings below take its slots so that every module and the release routine read the same record.
+	device_bind(DeviceHost{&g_lock});
+	// The picture-measured turn calibration (src/calibration.cpp) reads the device, fence, auto switch, turn and
+	// barrier helper through this binding.
+	calibration_bind(CalibrationHost{device_list_slot(), std::addressof(g_fence), &g_generic_auto, &g_generic_turn, &now_us, &transition});
 	// The shared passes (src/passes.cpp) are made on this device and ask for the slot heaps through this binding.
-	// (std::addressof, not &: ComPtr's own & returns a proxy whose conversion to ComPtr* clears the pointer.)
-	pass_bind(PassHost{std::addressof(g_list_device), &pass_heaps});
+	pass_bind(PassHost{device_list_slot(), &pass_heaps});
 	// The BGRA back bridge (src/back_bridge.cpp) is made on this device.
-	back_bind(BackBridgeHost{std::addressof(g_list_device)});
+	back_bind(BackBridgeHost{device_list_slot()});
 	// The edge smear (src/smear.cpp) is made on this device and makes and retires its picture through these helpers.
-	smear_bind(SmearHost{std::addressof(g_list_device), &texture, &retire_texture});
+	smear_bind(SmearHost{device_list_slot(), &texture, &retire_texture});
 	// The HUD hold (src/hold.cpp) is made on this device and makes and retires its pictures through these helpers.
-	hold_bind(HoldHost{std::addressof(g_list_device), &texture, &retire_texture});
+	hold_bind(HoldHost{device_list_slot(), &texture, &retire_texture});
 	// The plain layer (src/plain_layer.cpp) is made on this device and copies into the picture of the day.
-	plain_bind(PlainHost{std::addressof(g_list_device), std::addressof(g_output), std::addressof(g_colour), &g_done, &g_picture_like, &texture, &turn_pictures, &plain_taken});
+	plain_bind(PlainHost{device_list_slot(), std::addressof(g_output), std::addressof(g_colour), &g_done, &g_picture_like, &texture, &turn_pictures, &plain_taken});
 	// The bare-HUD experiment (src/bare_hud.cpp) is made on this device and lays the HUD on through the last pass.
-	bare_bind(BareHost{std::addressof(g_list_device), &texture, &retire_texture, &own_objects, &three_into_one});
+	bare_bind(BareHost{device_list_slot(), &texture, &retire_texture, &own_objects, &three_into_one});
 	// The HUD-look diagnostic (src/hud_look.cpp) only reads, and removes its trigger file through this callback when done.
 	hudlook_bind(HudLookHost{&hudlook_trigger_done});
 	// The game's depth copies (src/depth_copies.cpp) copy under the lock, make and retire pictures through these helpers.
-	depth_bind(DepthHost{&g_lock, &g_device, &texture, &retire_texture, &retire_clear, &frame_note_depth, &frames_forget_depth});
+	depth_bind(DepthHost{&g_lock, device_card_slot(), &texture, &retire_texture, &retire_clear, &frame_note_depth, &frames_forget_depth});
 	// The layer's own device objects (src/layer_objects.cpp) are made on this device; the build waits for the
 	// layer's stop flag and an unfinished release, and hands pictures over through the card wait and upload
 	// buffer helpers.
-	layer_bind(LayerHost{std::addressof(g_list_device), &g_device, &g_release_pending, &g_over_stop, &g_over_test, &fence_wait, &layer_make_own, &layer_let_own});
+	layer_bind(LayerHost{device_list_slot(), device_card_slot(), &g_release_pending, &g_over_stop, &g_over_test, &fence_wait, &layer_make_own, &layer_let_own});
 }
 // The add-on's use of base_cap: the limiter off by default and the Streamline Reflex lookup and sleep wrapper.
 // (The pure limiter tests, tests/base_cap_tests.h, run in build\logic_test.exe.)

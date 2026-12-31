@@ -113,6 +113,7 @@
 #include "hud_look.h"
 #include "depth_copies.h"
 #include "layer_objects.h"
+#include "device_record.h"
 #pragma comment(lib, "gdi32.lib")
 #pragma comment(lib, "dwmapi.lib")
 
@@ -1580,13 +1581,8 @@ static void measured(int which, double counts, double angle, double fov)
 
 // --- The frame's depth, copied ------------------------------------------------
 
-static ID3D12Device *g_device = nullptr;
-// The device as the game has it: ReShade's wrapper of the one above (and
-// Streamline's of that). ReShade wraps descriptor heaps, and only a command
-// list made through its device takes a wrapped heap; NVIDIA's runtime binds
-// heaps made through the game's device, so the list it records on must be
-// made through that device too.
-static ComPtr<ID3D12Device> g_game_device;
+// (The card's own device, the game's device and the device the add-on's own list is made on live in
+// device_record.cpp.)
 // Textures no longer used, each kept until lists that may name it have run.
 static std::vector<std::pair<uint64_t, ComPtr<ID3D12Resource>>> g_retired;
 static std::atomic<uint64_t> g_presents{0};
@@ -1618,7 +1614,7 @@ static ComPtr<ID3D12Resource> texture(DXGI_FORMAT format, uint64_t width, uint32
 	desc.SampleDesc.Count = 1;
 	desc.Flags = flags;
 	ComPtr<ID3D12Resource> made;
-	if (FAILED(g_device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, REST, nullptr, IID_PPV_ARGS(&made))))
+	if (FAILED(device_card()->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, REST, nullptr, IID_PPV_ARGS(&made))))
 		return nullptr;
 	return made;
 }
@@ -1738,7 +1734,7 @@ static DXGI_FORMAT readable(DXGI_FORMAT format)
 // The game's texture into the layer's copy, on `list`. (Under the lock.)
 static bool copy_layer(Layer &layer, ID3D12Resource *from, uint32_t state, ID3D12GraphicsCommandList *list)
 {
-	if (from == nullptr || g_device == nullptr || list == nullptr)
+	if (from == nullptr || device_card() == nullptr || list == nullptr)
 		return false;
 	const D3D12_RESOURCE_DESC desc = from->GetDesc();
 	if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.SampleDesc.Count != 1)
@@ -2048,7 +2044,7 @@ static ID3D12Resource *game_depth_copy_for(ID3D12GraphicsCommandList *list, uint
 	source = g_game_depth.resource;
 	read = g_game_depth;
 	LeaveCriticalSection(&g_lock);
-	if (source == nullptr || list == nullptr || g_device == nullptr || read.readable == DXGI_FORMAT_UNKNOWN)
+	if (source == nullptr || list == nullptr || device_card() == nullptr || read.readable == DXGI_FORMAT_UNKNOWN)
 		return nullptr;
 	const uint64_t w = read.size[0], h = read.size[1], like[3] = {w, h, static_cast<uint64_t>(read.readable)};
 	if (memcmp(like, g_depth_copy_like, sizeof(like)) != 0 || g_depth_copy == nullptr)
@@ -3867,8 +3863,7 @@ static uint32_t on_evaluate_feature(uint32_t feature, const sl::FrameToken &toke
 	{
 		const uint32_t index = static_cast<uint32_t>(token);
 		EnterCriticalSection(&g_lock);
-		if (g_game_device == nullptr)
-			static_cast<ID3D12GraphicsCommandList *>(list)->GetDevice(IID_PPV_ARGS(&g_game_device));
+		device_game_from_list(static_cast<ID3D12CommandList *>(list));
 		if (frame_for(index).depth < 0)
 			depth_copy(index, static_cast<ID3D12GraphicsCommandList *>(list));
 		LeaveCriticalSection(&g_lock);
@@ -4291,8 +4286,7 @@ void sl1_evaluate(void *cmdBuffer, uint32_t feature, uint32_t frameIndex, uint32
 	if ((feature != sl::FEATURE_DLSS && feature != sl::FEATURE_DLSS_RR) || cmdBuffer == nullptr || !g_on.load() || g_gave_up.load())
 		return;
 	EnterCriticalSection(&g_lock);
-	if (g_game_device == nullptr)
-		static_cast<ID3D12GraphicsCommandList *>(cmdBuffer)->GetDevice(IID_PPV_ARGS(&g_game_device));
+	device_game_from_list(static_cast<ID3D12CommandList *>(cmdBuffer));
 	if (frame_for(frameIndex).depth < 0)
 		depth_copy(frameIndex, static_cast<ID3D12GraphicsCommandList *>(cmdBuffer));
 	const Frame &frame = g_frames[frameIndex & 63];
@@ -5071,7 +5065,6 @@ static bool g_list_open = false;
 // The list above as the card's queue takes it: what ReShade's wrapper holds.
 static ID3D12CommandList *g_list_inside = nullptr;
 static thread_local bool t_making_list = false;
-static ComPtr<ID3D12Device> g_list_device;
 static ComPtr<ID3D12Fence> g_fence;
 static uint64_t g_sent = 0;
 static HANDLE g_done = nullptr;
@@ -5191,7 +5184,7 @@ static bool pass_heaps()
 		// five at 40 for the picture to warp with the game's own HUD layer.)
 		heap.NumDescriptors = 48;
 		heap.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
-		if (FAILED(g_list_device->CreateDescriptorHeap(&heap, IID_PPV_ARGS(&own.views))))
+		if (FAILED(device_list()->CreateDescriptorHeap(&heap, IID_PPV_ARGS(&own.views))))
 			return false;
 	}
 	return true;
@@ -5210,7 +5203,7 @@ static bool cover_objects(uint64_t width, uint32_t height)
 static void work_out_cover(ID3D12GraphicsCommandList *list, Own &own, ID3D12Resource *shown, ID3D12Resource *scene, uint32_t width, uint32_t height)
 {
 	const PassObjects cover_pass = pass_get(PassId::Cover);
-	ID3D12Device *device = g_list_device.Get();
+	ID3D12Device *device = device_list();
 	const uint32_t step = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
 	D3D12_CPU_DESCRIPTOR_HANDLE at = own.views->GetCPUDescriptorHandleForHeapStart();
 	device->CreateShaderResourceView(shown, nullptr, at);
@@ -5234,7 +5227,7 @@ static void work_out_cover(ID3D12GraphicsCommandList *list, Own &own, ID3D12Reso
 static void two_into_one(ID3D12GraphicsCommandList *list, Own &own, uint32_t slot, ID3D12RootSignature *signature, ID3D12PipelineState *pipeline,
 	ID3D12Resource *first, ID3D12Resource *second, ID3D12Resource *into, uint32_t width, uint32_t height)
 {
-	ID3D12Device *device = g_list_device.Get();
+	ID3D12Device *device = device_list();
 	const uint32_t step = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
 	D3D12_CPU_DESCRIPTOR_HANDLE at = own.views->GetCPUDescriptorHandleForHeapStart();
 	at.ptr += static_cast<uint64_t>(slot) * step;
@@ -5261,7 +5254,7 @@ static void two_into_one(ID3D12GraphicsCommandList *list, Own &own, uint32_t slo
 static void three_into_one(ID3D12GraphicsCommandList *list, ID3D12DescriptorHeap *views, uint32_t slot, ID3D12RootSignature *signature, ID3D12PipelineState *pipeline,
 	ID3D12Resource *first, ID3D12Resource *second, ID3D12Resource *third, ID3D12Resource *into, uint32_t width, uint32_t height)
 {
-	ID3D12Device *device = g_list_device.Get();
+	ID3D12Device *device = device_list();
 	const uint32_t step = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
 	D3D12_CPU_DESCRIPTOR_HANDLE at = views->GetCPUDescriptorHandleForHeapStart();
 	at.ptr += static_cast<uint64_t>(slot) * step;
@@ -5297,7 +5290,7 @@ static bool stretch_into(ID3D12GraphicsCommandList *list, Own &own, ID3D12Resour
 	const D3D12_RESOURCE_DESC dest = into->GetDesc();
 	if (dest.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || dest.SampleDesc.Count != 1)
 		return false;
-	ID3D12Device *device = g_list_device.Get();
+	ID3D12Device *device = device_list();
 	const uint32_t step = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
 	D3D12_CPU_DESCRIPTOR_HANDLE at = own.views->GetCPUDescriptorHandleForHeapStart();
 	at.ptr += 29ull * step;
@@ -5407,7 +5400,7 @@ static bool work_out_stretched(ID3D12GraphicsCommandList *list, Own &own, ID3D12
 	const D3D12_RESOURCE_DESC held_desc = held->GetDesc();
 	if (!stretched_cover_objects(shown_desc.Format, held_desc.Width, held_desc.Height, shown_desc.Width, shown_desc.Height) || !cover_objects(width, height))
 		return false;
-	ID3D12Device *device = g_list_device.Get();
+	ID3D12Device *device = device_list();
 	const uint32_t step = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
 	D3D12_CPU_DESCRIPTOR_HANDLE start = own.views->GetCPUDescriptorHandleForHeapStart();
 	D3D12_GPU_DESCRIPTOR_HANDLE begin = own.views->GetGPUDescriptorHandleForHeapStart();
@@ -5617,7 +5610,7 @@ static bool g_codes_filled = false, g_look_tried = false, g_look_ready = false;
 
 static bool look_pass()
 {
-	ID3D12Device *device = g_list_device.Get();
+	ID3D12Device *device = device_list();
 	ComPtr<ID3DBlob> code, errors, blob;
 	if (FAILED(D3DCompile(LOOK_SOURCE, sizeof(LOOK_SOURCE) - 1, "look", nullptr, nullptr, "main", "cs_5_0", 0, 0, &code, &errors)))
 	{
@@ -5684,7 +5677,7 @@ static bool look_objects(DXGI_FORMAT format, uint64_t width, uint32_t height)
 // On `list`: the picture that is shown, from the places NVIDIA's runtime wrote to `in.output`. Left to be copied from.
 static void rebuild(ID3D12GraphicsCommandList *list, Own &own, const WarpInputs &in, ID3D12Resource *picture, ID3D12Resource *shown, ID3D12Resource *cover)
 {
-	ID3D12Device *device = g_list_device.Get();
+	ID3D12Device *device = device_list();
 	const uint32_t step = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
 	const bool hud = shown != nullptr && cover != nullptr;
 	ID3D12Resource *const reads[6] = {in.output, picture, hud ? shown : picture, hud ? cover : picture, in.depth, in.noWarpMask != nullptr ? in.noWarpMask : in.depth};
@@ -5792,7 +5785,7 @@ static bool work_out_mask(ID3D12GraphicsCommandList *list, Own &own, ID3D12Resou
 		g_mask_like[0] = desc.Width;
 		g_mask_like[1] = desc.Height;
 	}
-	ID3D12Device *device = g_list_device.Get();
+	ID3D12Device *device = device_list();
 	const uint32_t step = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
 	D3D12_CPU_DESCRIPTOR_HANDLE at = own.views->GetCPUDescriptorHandleForHeapStart();
 	at.ptr += 3ull * step;
@@ -5863,7 +5856,7 @@ static bool burst_record(ID3D12GraphicsCommandList *list, ID3D12Resource *before
 	part.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
 	part.SampleDesc.Count = 1;
 	uint64_t bytes = 0;
-	g_device->GetCopyableFootprints(&part, 0, 1, 0, &g_burst_print, nullptr, nullptr, &bytes);
+	device_card()->GetCopyableFootprints(&part, 0, 1, 0, &g_burst_print, nullptr, nullptr, &bytes);
 	BurstOne one;
 	for (int i = 0; i < 2; i++)
 	{
@@ -5877,7 +5870,7 @@ static bool burst_record(ID3D12GraphicsCommandList *list, ID3D12Resource *before
 		buffer.MipLevels = 1;
 		buffer.SampleDesc.Count = 1;
 		buffer.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-		if (FAILED(g_device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &buffer, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&one.buffer[i]))))
+		if (FAILED(device_card()->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &buffer, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&one.buffer[i]))))
 			return false;
 	}
 	D3D12_BOX box = {};
@@ -5960,7 +5953,7 @@ static bool dump_record(ID3D12GraphicsCommandList *list, ID3D12Resource *const p
 			return false;
 		}
 		uint64_t bytes = 0;
-		g_device->GetCopyableFootprints(&desc, 0, 1, 0, &g_dump_print[i], nullptr, nullptr, &bytes);
+		device_card()->GetCopyableFootprints(&desc, 0, 1, 0, &g_dump_print[i], nullptr, nullptr, &bytes);
 		D3D12_HEAP_PROPERTIES heap = {};
 		heap.Type = D3D12_HEAP_TYPE_READBACK;
 		D3D12_RESOURCE_DESC buffer = {};
@@ -5971,7 +5964,7 @@ static bool dump_record(ID3D12GraphicsCommandList *list, ID3D12Resource *const p
 		buffer.MipLevels = 1;
 		buffer.SampleDesc.Count = 1;
 		buffer.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-		if (FAILED(g_device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &buffer, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&g_dump_buffer[i]))))
+		if (FAILED(device_card()->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &buffer, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&g_dump_buffer[i]))))
 			return false;
 		use[i] = pictures[i];
 	}
@@ -6168,7 +6161,7 @@ static bool stretched_dump_record(ID3D12GraphicsCommandList *list, ID3D12Resourc
 		if (kind == 0 || desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.SampleDesc.Count != 1)
 			continue;
 		uint64_t bytes = 0;
-		g_device->GetCopyableFootprints(&desc, 0, 1, 0, &g_sdump_print[i], nullptr, nullptr, &bytes);
+		device_card()->GetCopyableFootprints(&desc, 0, 1, 0, &g_sdump_print[i], nullptr, nullptr, &bytes);
 		D3D12_HEAP_PROPERTIES heap = {};
 		heap.Type = D3D12_HEAP_TYPE_READBACK;
 		D3D12_RESOURCE_DESC buffer = {};
@@ -6179,7 +6172,7 @@ static bool stretched_dump_record(ID3D12GraphicsCommandList *list, ID3D12Resourc
 		buffer.MipLevels = 1;
 		buffer.SampleDesc.Count = 1;
 		buffer.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-		if (FAILED(g_device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &buffer, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&g_sdump_buffer[i]))))
+		if (FAILED(device_card()->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &buffer, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&g_sdump_buffer[i]))))
 			continue;
 		g_sdump_kind[i] = kind;
 		use[i] = pictures[i];
@@ -7513,7 +7506,7 @@ static bool screen_make(Screen &screen, const Taken &like, HANDLE done, bool wai
 		buffer.SampleDesc.Count = 1;
 		buffer.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
 		void *map = nullptr;
-		if (SUCCEEDED(g_device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &buffer, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&screen.label))) &&
+		if (SUCCEEDED(device_card()->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &buffer, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&screen.label))) &&
 			SUCCEEDED(screen.label->Map(0, nullptr, &map)))
 			screen.label_map = static_cast<uint32_t *>(map);
 		else
@@ -8332,11 +8325,9 @@ static bool own_objects()
 	// device's objects are still held.)
 	if (!finish_release_pending())
 		return false;
-	EnterCriticalSection(&g_lock);
-	g_list_device = g_game_device;
-	LeaveCriticalSection(&g_lock);
+	device_list_take();
 	// (Not known before the game has evaluated DLSS once.)
-	ID3D12Device *device = g_list_device.Get();
+	ID3D12Device *device = device_list();
 	if (device == nullptr)
 		return false;
 	if (g_fence == nullptr && FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&g_fence))))
@@ -8386,7 +8377,7 @@ static bool own_objects()
 	if (g_list_inside == nullptr)
 		g_list_inside = g_list.Get();
 	say("Frame Warp: its command list was made through the game's device (%s the card's own device; the list %s wrapped)",
-		device == g_device ? "which is" : "a wrapper of", g_list_inside == static_cast<ID3D12CommandList *>(g_list.Get()) ? "is not" : "is");
+		device == device_card() ? "which is" : "a wrapper of", g_list_inside == static_cast<ID3D12CommandList *>(g_list.Get()) ? "is not" : "is");
 	if (g_sent_event == nullptr)
 	{
 		g_sent_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
@@ -8865,20 +8856,10 @@ static void warp_at_present(reshade::api::command_queue *queue, reshade::api::sw
 	reshade::api::device *device = swapchain->get_device();
 	if (device->get_api() != reshade::api::device_api::d3d12 || queue == nullptr)
 		return;
-	g_device = reinterpret_cast<ID3D12Device *>(device->get_native());
+	device_card_set(reinterpret_cast<ID3D12Device *>(device->get_native()));
 	ID3D12CommandQueue *native_queue = reinterpret_cast<ID3D12CommandQueue *>(queue->get_native());
 	// (A game that never evaluates DLSS does not tell the add-on its device: the present's queue does.)
-	if (native_queue != nullptr && g_game_device == nullptr)
-	{
-		ComPtr<ID3D12Device> from_queue;
-		if (SUCCEEDED(native_queue->GetDevice(IID_PPV_ARGS(&from_queue))))
-		{
-			EnterCriticalSection(&g_lock);
-			if (g_game_device == nullptr)
-				g_game_device = from_queue;
-			LeaveCriticalSection(&g_lock);
-		}
-	}
+	device_game_from_queue(native_queue);
 
 	// The frame being presented: its camera, its depth, and how far the mouse has gone since it was simulated.
 	const bool spaced = timing.active && fg == 3 && g_spaced.load() && !g_freeze.load();
@@ -9401,7 +9382,7 @@ static void warp_at_present(reshade::api::command_queue *queue, reshade::api::sw
 		{
 			g_said_own = true;
 			say("Frame Warp: no warp: the add-on's own card objects could not be made (the game's device %s, its device %s, its list %s, its event %s)",
-				g_game_device != nullptr ? "known" : "not known", g_list_device != nullptr ? "known" : "not known", g_list != nullptr ? "made" : "not made",
+				device_game() != nullptr ? "known" : "not known", device_list() != nullptr ? "known" : "not known", g_list != nullptr ? "made" : "not made",
 				g_done != nullptr ? "made" : "not made");
 		}
 		return;
@@ -9411,7 +9392,7 @@ static void warp_at_present(reshade::api::command_queue *queue, reshade::api::sw
 	if (!g_warp.ready())
 	{
 		std::lock_guard<std::mutex> hold(g_ngx_lock);
-		g_warp.init(g_list_device.Get(), beside(L""), beside(L"framewarp-ngx-logs"));
+		g_warp.init(device_list(), beside(L""), beside(L"framewarp-ngx-logs"));
 	}
 	if (!g_warp.ready())
 	{
@@ -11004,7 +10985,7 @@ static void on_present_inner(reshade::api::command_queue *queue, reshade::api::s
 		// (Held, not copied: its copy is made at the present, the back buffer's size, in the game's picture's
 		// format. The game may hand the picture over at another size than the buffer it is shown in (drawn at
 		// another scale): it is stretched into the copy at the warp, so the copy is made the frame's size here.)
-		if (layer.fresh && layer.held != nullptr && g_device != nullptr)
+		if (layer.fresh && layer.held != nullptr && device_card() != nullptr)
 		{
 			const D3D12_RESOURCE_DESC held_desc = layer.held->GetDesc();
 			const uint64_t like[3] = {back_now_width != 0 ? back_now_width : held_desc.Width, back_now_height != 0 ? back_now_height : held_desc.Height,
@@ -11233,17 +11214,6 @@ static void release_pass_objects()
 	pass_forget();
 }
 
-// (l) The record of the device itself, when it is this one.
-static void release_device_record(ID3D12Device *native)
-{
-	if (g_list_device.Get() == native)
-		g_list_device.Reset();
-	if (g_game_device.Get() == native)
-		g_game_device.Reset();
-	if (g_device == native)
-		g_device = nullptr;
-}
-
 // (Everything the add-on made on this card's device is let go of, and every once-only flag cleared, so that the next
 // device starts clean. The layer's thread is asked to leave and joined first; it lets go of its own window, swap
 // chain and textures as it leaves. If it has not left in time nothing at all is let go of, and a later release tries
@@ -11257,7 +11227,7 @@ static bool release_device_objects(ID3D12Device *native)
 		say("Frame Warp device: an earlier device is still waiting to be let go of; %p is left alone for now", static_cast<const void *>(native));
 		return false;
 	}
-	if (native == nullptr || (native != g_list_device.Get() && native != g_game_device.Get() && native != g_device && native != g_release_device.Get()))
+	if (native == nullptr || (!device_known(native) && native != g_release_device.Get()))
 	{
 		say("Frame Warp device: a device was destroyed that the add-on does not know (%p); its objects are left alone", static_cast<const void *>(native));
 		return false;
@@ -11326,7 +11296,7 @@ static bool release_device_objects(ID3D12Device *native)
 	// (k) The picture-measured turn.
 	cal_forget_all();
 	// (l) The record of the device itself, when it is this one.
-	release_device_record(native);
+	device_forget(native);
 	// (m) One line for the log.
 	say("Frame Warp device: let go of the objects made on this device (own objects, passes, bridge, smear, hold, plain fence, layer thread and its objects, depth copies, bare HUD, HUD look, calibration)");
 	g_release_said_stage.store(0, std::memory_order_relaxed);
@@ -11822,27 +11792,29 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE addon_module, HMODULE re
 	// The picture-measured turn calibration (calibration.cpp) reads the device, fence, auto switch, turn, clock
 	// and barrier helper through this binding.
 	// (std::addressof, not &: ComPtr's own & returns a proxy whose conversion to ComPtr* clears the pointer.)
-	calibration_bind(CalibrationHost{std::addressof(g_list_device), std::addressof(g_fence), &g_generic_auto, &g_generic_turn, &now_us, &transition});
+	// The device record (device_record.cpp) holds the card's device, the game's device and the list's device;
+	// the bindings below take its slots so that every module and the release routine read the same record.
+	device_bind(DeviceHost{&g_lock});
+	calibration_bind(CalibrationHost{device_list_slot(), std::addressof(g_fence), &g_generic_auto, &g_generic_turn, &now_us, &transition});
 	// The shared passes (passes.cpp) are made on this device and ask for the slot heaps through this binding.
-	// (std::addressof, not &: ComPtr's own & returns a proxy whose conversion to ComPtr* clears the pointer.)
-	pass_bind(PassHost{std::addressof(g_list_device), &pass_heaps});
+	pass_bind(PassHost{device_list_slot(), &pass_heaps});
 	// The BGRA back bridge (back_bridge.cpp) is made on this device.
-	back_bind(BackBridgeHost{std::addressof(g_list_device)});
+	back_bind(BackBridgeHost{device_list_slot()});
 	// The edge smear (smear.cpp) is made on this device and makes and retires its picture through these helpers.
-	smear_bind(SmearHost{std::addressof(g_list_device), &texture, &retire_texture});
+	smear_bind(SmearHost{device_list_slot(), &texture, &retire_texture});
 	// The HUD hold (hold.cpp) is made on this device and makes and retires its pictures through these helpers.
-	hold_bind(HoldHost{std::addressof(g_list_device), &texture, &retire_texture});
+	hold_bind(HoldHost{device_list_slot(), &texture, &retire_texture});
 	// The plain layer (plain_layer.cpp) is made on this device; it copies into the picture of the day and hands frames over.
-	plain_bind(PlainHost{std::addressof(g_list_device), std::addressof(g_output), std::addressof(g_colour), &g_done, &g_picture_like, &texture, &turn_pictures, &plain_taken});
+	plain_bind(PlainHost{device_list_slot(), std::addressof(g_output), std::addressof(g_colour), &g_done, &g_picture_like, &texture, &turn_pictures, &plain_taken});
 	// The bare-HUD experiment (bare_hud.cpp) is made on this device and lays the HUD on through the last pass.
-	bare_bind(BareHost{std::addressof(g_list_device), &texture, &retire_texture, &own_objects, &three_into_one});
+	bare_bind(BareHost{device_list_slot(), &texture, &retire_texture, &own_objects, &three_into_one});
 	// The HUD-look diagnostic (hud_look.cpp) only reads, and removes its trigger file through this callback when done.
 	hudlook_bind(HudLookHost{&hudlook_trigger_done});
 	// The game's depth copies (depth_copies.cpp) copy under the lock, make and retire pictures through these helpers.
-	depth_bind(DepthHost{&g_lock, &g_device, &texture, &retire_texture, &retire_clear, &frame_note_depth, &frames_forget_depth});
+	depth_bind(DepthHost{&g_lock, device_card_slot(), &texture, &retire_texture, &retire_clear, &frame_note_depth, &frames_forget_depth});
 	// The layer's own device objects (layer_objects.cpp) are made on this device; the build waits for the layer's
 	// stop flag and an unfinished release, and hands pictures over through the card wait and upload buffer helpers.
-	layer_bind(LayerHost{std::addressof(g_list_device), &g_device, &g_release_pending, &g_over_stop, &g_over_test, &fence_wait, &layer_make_own, &layer_let_own});
+	layer_bind(LayerHost{device_list_slot(), device_card_slot(), &g_release_pending, &g_over_stop, &g_over_test, &fence_wait, &layer_make_own, &layer_let_own});
 	reshade::register_event<reshade::addon_event::init_swapchain>(on_init_swapchain);
 	reshade::register_event<reshade::addon_event::destroy_swapchain>(on_destroy_swapchain);
 	reshade::register_event<reshade::addon_event::destroy_device>(on_destroy_device);

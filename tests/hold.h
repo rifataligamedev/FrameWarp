@@ -45,8 +45,8 @@ static std::vector<uint8_t> hold_download(CalGpu &gpu, ID3D12Resource *tex, uint
 static void test_hold_hud()
 {
 	CalGpu gpu;
-	g_device = gpu.device.Get();
-	g_list_device = gpu.device;
+	device_card_set(gpu.device.Get());
+	*device_list_slot() = gpu.device;
 	g_fence = gpu.fence;
 	pass_forget();  // (nothing on this device yet)
 
@@ -522,8 +522,8 @@ static void test_hold_hud()
 		own.views.Reset();
 	g_colour.Reset();
 	g_fence.Reset();
-	g_list_device.Reset();
-	g_device = nullptr;
+	device_list_slot()->Reset();
+	device_card_set(nullptr);
 	puts("PASS HUD holding on WARP: mark by what stayed, HUD kept still, marked texels never sampled, no HUD colour smeared "
 		"into the scene, mark kept then let go");
 }

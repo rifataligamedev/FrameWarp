@@ -204,8 +204,8 @@ static void cal_picture(std::vector<uint8_t> &rgba, uint32_t width, uint32_t hei
 static void test_cal_from_picture()
 {
 	CalGpu gpu;
-	g_list_device = gpu.device;
-	g_device = gpu.device.Get();
+	*device_list_slot() = gpu.device;
+	device_card_set(gpu.device.Get());
 	g_fence = gpu.fence;
 	cal_forget_all();
 
@@ -284,8 +284,8 @@ static void test_cal_from_picture()
 	g_cal.pending_n = 0;
 	g_cal.prev_have = false;
 	g_fence.Reset();
-	g_list_device.Reset();
-	g_device = nullptr;
+	device_list_slot()->Reset();
+	device_card_set(nullptr);
 }
 #endif
 
@@ -295,8 +295,8 @@ static void test_cal_from_picture()
 static void test_cal_from_picture()
 {
 	CalGpu gpu;
-	g_list_device = gpu.device;
-	g_device = gpu.device.Get();
+	*device_list_slot() = gpu.device;
+	device_card_set(gpu.device.Get());
 	g_fence = gpu.fence;
 	cal_forget_all();
 	g_generic_auto.store(true);
@@ -445,8 +445,8 @@ static void test_cal_from_picture()
 	g_generic_turn.store(0.03f);
 	g_cal.pending_n = 0;
 	g_fence.Reset();
-	g_list_device.Reset();
-	g_device = nullptr;
+	device_list_slot()->Reset();
+	device_card_set(nullptr);
 }
 
 // --- The rewritten software warp -------------------------------------------------
@@ -627,7 +627,7 @@ static std::vector<float> cal_run_warp_views(CalGpu &gpu, ShaderWarp &sw, const 
 static void test_shader_warp()
 {
 	CalGpu gpu;
-	g_device = gpu.device.Get();
+	device_card_set(gpu.device.Get());
 	ShaderWarp sw;
 	const bool ready = sw.init(gpu.device.Get(), L"");
 	if (!ready)
@@ -788,14 +788,14 @@ static void test_shader_warp()
 	printf("  no turn: worst error %.5f\n", still_worst);
 	assert(still_worst < 4e-3);
 
-	g_device = nullptr;
+	device_card_set(nullptr);
 	puts("PASS shader warp on WARP: one-step pure turn, bicubic resample against a CPU reference, holes keep their own pixel, dithered fallback next to holes, the depth loop still agrees");
 }
 
 static void test_shader_warp_translation()
 {
 	CalGpu gpu;
-	g_device = gpu.device.Get();
+	device_card_set(gpu.device.Get());
 	ShaderWarp sw;
 	const bool ready = sw.init(gpu.device.Get(), L"");
 	if (!ready)
@@ -1061,7 +1061,7 @@ static void test_shader_warp_translation()
 	assert(compared > 1800);
 	assert(apart < 1e-6);
 
-	g_device = nullptr;
+	device_card_set(nullptr);
 	puts("PASS shader warp on WARP, translation: a moved camera is followed through the depth loop (bicubic resample against the plane's geometry, holes keep their own pixel), and a pure turn runs with no depth texture at all");
 }
 
@@ -1128,8 +1128,8 @@ static std::vector<uint8_t> cal_read_bytes(CalGpu &gpu, ID3D12Resource *tex, DXG
 static void test_bgra_back_buffer()
 {
 	CalGpu gpu;
-	g_device = gpu.device.Get();
-	g_list_device = gpu.device.Get();
+	device_card_set(gpu.device.Get());
+	*device_list_slot() = gpu.device.Get();
 	if (!back_objects())
 		printf("  back bridge objects could not be made\n"), fflush(stdout);
 	assert(back_objects());
@@ -1229,8 +1229,8 @@ static void test_bgra_back_buffer()
 	}
 
 	back_forget();
-	g_list_device.Reset();
-	g_device = nullptr;
+	device_list_slot()->Reset();
+	device_card_set(nullptr);
 	puts("PASS BGRA back buffer bridge on WARP: a BGRA_UNORM and a BGRA_SRGB buffer are read into an RGBA picture and written back texel for texel, stored values unchanged");
 }
 

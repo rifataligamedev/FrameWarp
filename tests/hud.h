@@ -9,17 +9,17 @@ static void test_hud()
 	ComPtr<IDXGIAdapter> adapter;
 	assert(SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))));
 	assert(SUCCEEDED(factory->EnumWarpAdapter(IID_PPV_ARGS(&adapter))));
-	assert(SUCCEEDED(D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&g_list_device))));
-	g_device = g_list_device.Get();
+	assert(SUCCEEDED(D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(device_list_slot()->GetAddressOf()))));
+	device_card_set(device_list());
 	ComPtr<ID3D12CommandQueue> queue;
 	D3D12_COMMAND_QUEUE_DESC q = {};
-	assert(SUCCEEDED(g_device->CreateCommandQueue(&q, IID_PPV_ARGS(&queue))));
+	assert(SUCCEEDED(device_card()->CreateCommandQueue(&q, IID_PPV_ARGS(&queue))));
 	ComPtr<ID3D12Fence> fence;
-	assert(SUCCEEDED(g_device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence))));
+	assert(SUCCEEDED(device_card()->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence))));
 	assert(pass_objects());
 	D3D12_DESCRIPTOR_HEAP_DESC heap = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 4, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
 	ComPtr<ID3D12DescriptorHeap> views;
-	assert(SUCCEEDED(g_device->CreateDescriptorHeap(&heap, IID_PPV_ARGS(&views))));
+	assert(SUCCEEDED(device_card()->CreateDescriptorHeap(&heap, IID_PPV_ARGS(&views))));
 	g_back_width = g_back_height = 8;
 	assert(hud_format(DXGI_FORMAT_R16G16B16A16_FLOAT) == DXGI_FORMAT_UNKNOWN);
 	auto buffer = [](bool upload) {
@@ -31,7 +31,7 @@ static void test_hud()
 		desc.Height = desc.DepthOrArraySize = desc.MipLevels = desc.SampleDesc.Count = 1;
 		desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
 		ComPtr<ID3D12Resource> result;
-		assert(SUCCEEDED(g_device->CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc,
+		assert(SUCCEEDED(device_card()->CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc,
 			upload ? D3D12_RESOURCE_STATE_GENERIC_READ : D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&result))));
 		return result;
 	};
@@ -48,8 +48,8 @@ static void test_hud()
 		g_hud_format = hud_format(output);
 		ComPtr<ID3D12CommandAllocator> alloc;
 		ComPtr<ID3D12GraphicsCommandList> list;
-		assert(SUCCEEDED(g_device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&alloc))));
-		assert(SUCCEEDED(g_device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc.Get(), nullptr, IID_PPV_ARGS(&list))));
+		assert(SUCCEEDED(device_card()->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&alloc))));
+		assert(SUCCEEDED(device_card()->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc.Get(), nullptr, IID_PPV_ARGS(&list))));
 		const auto flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
 		auto scene = texture(format, 8, 8, flags), shown = texture(format, 8, 8, flags);
 		auto other = texture(hdr ? DXGI_FORMAT_R8G8B8A8_TYPELESS : DXGI_FORMAT_R10G10B10A2_TYPELESS, 8, 8, flags);
@@ -162,7 +162,7 @@ static void test_hud()
 		queue->ExecuteCommandLists(1, commands);
 		assert(SUCCEEDED(queue->Signal(fence.Get(), ++tick)));
 		assert(SUCCEEDED(fence->SetEventOnCompletion(tick, nullptr)));
-		assert(SUCCEEDED(g_device->GetDeviceRemovedReason()));
+		assert(SUCCEEDED(device_card()->GetDeviceRemovedReason()));
 		assert(SUCCEEDED(readback->Map(0, nullptr, reinterpret_cast<void **>(&p))));
 		for (int x = 0; x < 8; x++)
 		{

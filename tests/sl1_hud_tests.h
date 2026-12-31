@@ -183,8 +183,8 @@ static void sl1_test_depth_draw(CalGpu &gpu, ID3D12Resource *depth, const D3D12_
 static void test_sl1_hud_and_gun_warp()
 {
 	CalGpu gpu;
-	g_device = gpu.device.Get();
-	g_list_device = gpu.device;
+	device_card_set(gpu.device.Get());
+	*device_list_slot() = gpu.device;
 	g_fence = gpu.fence;
 	pass_forget();
 	g_mask_like[0] = g_mask_like[1] = 0;
@@ -645,7 +645,7 @@ static void test_sl1_hud_and_gun_warp()
 	g_mask_like[0] = g_mask_like[1] = 0;
 	g_colour.Reset();
 	g_fence.Reset();
-	g_list_device.Reset();
-	g_device = nullptr;
+	device_list_slot()->Reset();
+	device_card_set(nullptr);
 	puts("PASS Streamline 1.x HUD + gun on WARP: stencil-family depth copied and read, gun masked, HUD covered, both pixels the game's own, rest warped");
 }

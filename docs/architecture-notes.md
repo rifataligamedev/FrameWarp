@@ -415,7 +415,7 @@ comments in the source.
 Step 2 moved the straight-release stages (b2)-(l) into named helpers that `release_device_objects` calls in the
 order of the table: `depth_forget` (b2, followed by `layer_forget`), `release_watcher_state` (c),
 `release_pass_objects` (d), `smear_forget` (f), `hold_forget` (g), `plain_forget` (h),
-`bare_forget` (i), `hudlook_forget` (j) and `release_device_record` (l). Stages (e) and (k) stay one line
+`bare_forget` (i), `hudlook_forget` (j) and `device_forget` (l). Stages (e) and (k) stay one line
 at the call site, and stages (0), (a), (b) and the pending-release handling stay in `release_device_objects`
 itself. Step 3 moved the picture-measured turn calibration out of `framewarp.cpp` into `src/calibration.cpp` and
 `src/calibration.h`: the `CAL_*` constants, `CalSlot`/`CalPending`/`CalSnap`/`CalState`, `g_cal` and every `cal_*`
@@ -620,6 +620,24 @@ in `on_init_command_list` before the plain and bare hooks), `layer_made_count` (
 `depth_forget()`. `AddonInit` and the camera test's `install_test_host` bind `LayerHost`. The lifecycle test checks
 the layer's objects and the clean state through `layer_get` instead of the globals; the checks are unchanged.
 `src/layer_objects.cpp` is on all four compile lines (the two add-on builds and the two camera-test builds).
+
+Step 16 extracted the device record. The card's own device, the game's device (ReShade's wrapper of the card's,
+and Streamline's of that) and the device the add-on's own list and the modules' objects are made on moved from
+`framewarp.cpp` into `src/device_record.cpp` and `src/device_record.h`. The storage is private;
+`device_record.h` exposes `DeviceHost` (the lock, `g_lock`), `device_bind`, `DeviceRecord` (the three borrowed
+raw pointers), `device_get`, `device_card`, `device_game`, `device_list`, the slots (`device_card_slot`,
+`device_game_slot`, `device_list_slot`) and `device_card_set` for the modules and the offline tests,
+`device_game_from_list` (capture from the list the game evaluates DLSS on, under the lock; the callers still
+hold `g_lock`, which is recursive), `device_game_from_queue` (the present's queue: the queue's call outside the
+lock, the record filled under the lock and only if still unknown), `device_list_take` (the add-on's list device
+takes the game's device, under the lock), `device_known` (a destroyed device is one of the three and not null;
+it replaces the comparison in the unknown-device check) and `device_forget` (release stage (l), the old
+`release_device_record`). The pending-release state (`g_release_pending`, `g_release_device`,
+`g_release_said_stage`) and the release stage order stay in `framewarp.cpp`. `AddonInit` and the camera test's
+`install_test_host` bind `DeviceHost` first and hand the other modules `device_list_slot()` and
+`device_card_slot()` instead of `std::addressof(g_list_device)` and `&g_device`. The offline tests make and
+reset the three through the slots, `device_card_set` and the getters; the checks are unchanged.
+`src/device_record.cpp` is on all four compile lines (the two add-on builds and the two camera-test builds).
 
 | Stage | Line | What happens | On failure |
 |---|---|---|---|
