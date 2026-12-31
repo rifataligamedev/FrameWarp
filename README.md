@@ -13,6 +13,9 @@ shows. Clicks, movement and the game simulation still run on the game's schedule
 > get the built add-on from the latest successful **Build add-on** workflow run
 > (Actions -> Build add-on -> Artifacts -> `FrameWarp-addon64`) or build it yourself.
 
+> **Testing status:** this fork has been tested only in **Bright Memory: Infinite** (on a GeForce GTX 1050 Ti).
+> It should work with other Streamline games, but none has been tested yet.
+
 ## What it is
 
 FrameWarp is a ReShade add-on (Windows x64, Direct3D 12, C++20) that reads the mouse or controller input and
