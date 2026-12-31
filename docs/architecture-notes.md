@@ -422,8 +422,15 @@ itself. Step 3 moved the picture-measured turn calibration out of `framewarp.cpp
 function. The calibration owns that state and reaches the card and the add-on through one binding
 (`CalibrationHost`: list device, fence, auto switch, turn per count, clock and barrier helper), made in
 `AddonInit` and in the camera test's `install_test_host`; its log line and saved setting still go through
-`host.h`. Stage (k) still calls `cal_forget_all()` in the same place and order. The line numbers in the tables are
-still the snapshot at `e5a1b24`.
+`host.h`. Stage (k) still calls `cal_forget_all()` in the same place and order. Step 4 moved the gate's aim decision out
+of `aim_next_camera` and `aim_again` into `src/gate_aim.h`: `gate_aim::next_aim` and `gate_aim::again_aim` take the
+inputs and return the chosen camera, shift, turn, angles and outcome as pure arithmetic (no locks, logging or
+add-on state). The two functions in `framewarp.cpp` remain as wrappers that gather the inputs, build the two
+cameras' matrices and update the same counters and record. `aim_again` still tries the next camera first, still
+takes `g_next_lock` to copy `g_next` before calling the pure decision when `own.place`, and still runs under
+`g_late_lock`; the lock order is unchanged. The old bodies were compared with the wrappers over an input table
+with no mismatch before they were removed, and `tests/gate_aim_tests.h` checks the pure decisions directly. The
+line numbers in the tables are still the snapshot at `e5a1b24`.
 
 | Stage | Line | What happens | On failure |
 |---|---|---|---|

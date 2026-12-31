@@ -29,6 +29,7 @@ several ways of doing the warp:
 | `src/framewarp.cpp` | The add-on itself (one file, about 620 KB): config, ReShade overlay, hooks, present loop, passes, HUD and Extra-frames layers. Most changes land here. |
 | `src/host.h` | Host seam for `framewarp.cpp`: the log line, setting get/save and the folder next to the module, behind hooks that default to ReShade's calls. The offline camera test replaces the hooks instead of rewriting the source (Step 1). |
 | `src/calibration.cpp`, `calibration.h` | The turn per mouse count measured from the picture (games without Streamline): luma pass, grid fit, measurement ring and the trust decision. Reaches the add-on's device, fence, auto switch, turn value, clock and barrier helper through `CalibrationHost`. |
+| `src/gate_aim.h` | The gate's decision about a warp's aim: `gate_aim::next_aim` (aim at the game's next camera) and `gate_aim::again_aim` (aim at the mouse and stick as they are at the gate) as pure inputs, outputs and arithmetic. `aim_next_camera` and `aim_again` in `framewarp.cpp` gather the inputs and write the result. |
 | `src/latewarp.cpp`, `latewarp.h` | Thin wrapper over NVIDIA's Frame Warp runtime (`nvngx_latewarp.dll`), called through NGX on D3D12. |
 | `src/shaderwarp.cpp`, `shaderwarp.h`, `shaderwarp_shader.inl` | Software warp compute shader; the HLSL lives in the `.inl`. |
 | `src/sl1hook.cpp`, `sl1hook.h` | Streamline 1.x function hooks, chained on top of other mods' hooks (e.g. OptiScaler); a partly placed set keeps its hooks and retries the missing essential ones about once a second. |

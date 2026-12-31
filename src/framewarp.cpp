@@ -1085,6 +1085,9 @@ static bool matrix_filled(const float m[16])
 	return any;
 }
 #include "camera_profiles.h"
+// The gate's decision about a warp's aim (aim_next_camera and aim_again below); pure, needs Axes, the camera math
+// and camera_profiles.h above.
+#include "gate_aim.h"
 
 struct Frame
 {
@@ -7243,65 +7246,77 @@ static uint64_t report_to_aim_by(uint64_t newest, uint64_t floor, uint64_t now, 
 // A frame aimed at the game's own next camera (Streamline 1.x; see warp_at_present): the cameras are written once more
 // when the card gets to the warp, with the newest camera the game has handed over for a frame after this one by then
 // (it may have arrived since the present). With none newer the cameras stay as the present wrote them (the same next
-// camera again, or the identity when the frame was waiting for one). (Under g_late_lock.)
+// camera again, or the identity when the frame was waiting for one). The decision is gate_aim::next_aim
+// (src/gate_aim.h); this gathers its inputs and writes them. (Under g_late_lock.)
 static bool aim_next_camera(Own &own, uint64_t now)
 {
-	Frame next;
-	bool found = false;
-	EnterCriticalSection(&g_lock);
-	found = newest_camera_after(own.next_after, next);
-	LeaveCriticalSection(&g_lock);
-	if (!found)
+	gate_aim::NextIn in;
+	{
+		Frame next;
+		EnterCriticalSection(&g_lock);
+		in.next.found = newest_camera_after(own.next_after, next);
+		LeaveCriticalSection(&g_lock);
+		if (in.next.found)
+		{
+			in.next.index = next.index;
+			in.next.has_pos = next.has_pos;
+			memcpy(in.next.pos, next.pos, sizeof(in.next.pos));
+			in.next.axes = next.axes;
+			memcpy(in.next.view_to_clip, next.view_to_clip, sizeof(in.next.view_to_clip));
+		}
+	}
+	in.rendered = own.rendered;
+	in.axes = own.axes;
+	memcpy(in.lead, own.lead, sizeof(in.lead));
+	in.rotation_only = own.rotation_only;
+	in.has_pos = own.next_has_pos;
+	memcpy(in.pos, own.next_pos, sizeof(in.pos));
+	in.next_used = own.next_used;
+	const gate_aim::NextOut decided = gate_aim::next_aim(in);
+	if (decided.outcome == gate_aim::NextNone)
 	{
 		g_next_stat.none++;
 		return false;
 	}
-	const Axes drawn = own.rendered;
-	const double angle = between(drawn.fwd, next.axes.fwd);
-	// (Too far: the cameras stay as they were written at the present.)
-	if (!(angle < 0.6))
+	if (decided.outcome == gate_aim::NextTooFar)
 	{
 		g_next_stat.too_far++;
 		return false;
 	}
-	double moved[3] = {};
-	if (own.next_has_pos)
-		stepped(own.next_pos, next.pos, moved);
-	// (A warp that maps each pixel's ray in one step, with no depth, cannot move the eye: a next camera that stands
-	// somewhere else is not taken at the gate. The cameras stay as the present wrote them; a frame that asked for
-	// the mouse too is aimed again by it in aim_again, which keeps the eye in place.)
-	if (own.rotation_only && (moved[0] != 0 || moved[1] != 0 || moved[2] != 0))
+	if (decided.outcome == gate_aim::NextMovedOff)
 	{
 		g_next_stat.moved_off++;
 		return false;
 	}
 	float rendered[16], aimed[16], both[32];
-	world_to_view(drawn, rendered);
-	world_to_view_at(next.axes, moved, aimed);
-	memcpy(own.clip_aimed, next.view_to_clip, sizeof(own.clip_aimed));
+	world_to_view(own.rendered, rendered);
+	world_to_view_at(decided.target, decided.shift, aimed);
+	memcpy(own.clip_aimed, decided.clip_aimed, sizeof(own.clip_aimed));
 	Latewarp::buildMatrixBuffer(both, aimed, own.clip_aimed, rendered, own.view_to_clip);
 	memcpy(own.map, both, sizeof(both));
-	own.aim_target = next.axes;
+	own.aim_target = decided.target;
 	own.aim_turn[0] = own.aim_turn[1] = 0;
-	own.aim_ahead = between(turned(own.axes, -own.lead[0], -own.lead[1]).fwd, next.axes.fwd);
-	own.aim_shift[0] = moved[0];
-	own.aim_shift[1] = moved[1];
-	own.aim_shift[2] = moved[2];
-	if (next.index != own.next_used)
+	own.aim_ahead = decided.ahead;
+	own.aim_shift[0] = decided.shift[0];
+	own.aim_shift[1] = decided.shift[1];
+	own.aim_shift[2] = decided.shift[2];
+	if (decided.newer)
 	{
 		g_next_stat.newer++;
-		g_next_stat.newer_sum += angle;
-		g_next_stat.newer_most = std::max(g_next_stat.newer_most, angle);
+		g_next_stat.newer_sum += decided.angle;
+		g_next_stat.newer_most = std::max(g_next_stat.newer_most, decided.angle);
 	}
 	else
 		g_next_stat.kept++;
 	g_next_stat.wrote++;
-	own.next_used = next.index;
+	own.next_used = in.next.index;
 	own.aimed_us = now;
 	return true;
 }
 
-// The warp's cameras once more, with the mouse as it is now (or as it was the input delay ago). (Under g_late_lock.)
+// The warp's cameras once more, with the mouse as it is now (or as it was the input delay ago). The decision is
+// gate_aim::again_aim (src/gate_aim.h); this gathers its inputs, writes the cameras and keeps the log. The next
+// camera first, the newest by the gate; the mouse only if none was written at all. (Under g_late_lock.)
 static bool aim_again(Own &own, uint64_t now, uint64_t *selected = nullptr)
 {
 	if (own.map == nullptr)
@@ -7312,42 +7327,38 @@ static bool aim_again(Own &own, uint64_t now, uint64_t *selected = nullptr)
 	// a whole game frame at a time, whenever the game hands its next camera over.)
 	if (!own.extra && own.aim_next && aim_next_camera(own, now))
 		return true;
-	if (!own.again && !(own.extra && (own.again_mouse || own.again_reads)))
-		return false;
-	double turn[2] = {own.turn[0], own.turn[1]};
-	uint64_t used = 0;
-	// The stick, by now (see "The stick").
-	double sticked[2] = {own.stick_was[0], own.stick_was[1]};
+	gate_aim::AgainIn in;
+	in.extra = own.extra;
+	in.again = own.again;
+	in.again_mouse = own.again_mouse;
+	in.again_reads = own.again_reads;
+	in.axes = own.axes;
+	in.rendered = own.rendered;
+	in.profile = own.profile;
+	memcpy(in.lead, own.lead, sizeof(in.lead));
+	memcpy(in.turn, own.turn, sizeof(in.turn));
+	memcpy(in.per_count, own.per_count, sizeof(in.per_count));
+	in.stick = own.stick;
 	if (own.stick)
 	{
+		// The stick, by now (see "The stick").
 		double at[2];
 		stick_at(stick_aim_us(now, own.earlier_us, own.stick_floor_us), at);
-		sticked[0] = at[0] - own.stick_base[0];
-		sticked[1] = at[1] - own.stick_base[1];
-		turn[0] += sticked[0] - own.stick_was[0];
-		turn[1] += sticked[1] - own.stick_was[1];
+		in.stick_at[0] = at[0];
+		in.stick_at[1] = at[1];
 	}
-	// (With an input delay, a game whose mouse is read as it reads it: the turn for the mouse of then, kept to compare.)
-	bool delayed_reads = false;
-	double counts_soon[2] = {};
+	memcpy(in.stick_base, own.stick_base, sizeof(in.stick_base));
+	memcpy(in.stick_was, own.stick_was, sizeof(in.stick_was));
 	if (own.again_mouse)
 	{
 		const uint64_t newest = g_arrived_count.load(std::memory_order_acquire);
-		used = report_to_aim_by(newest, own.took, now, own.earlier_us, own.floor_us);
-		const Arrived &latest = g_arrived[used % ARRIVED];
-		const double counts[2] = {static_cast<double>(latest.sum_x - own.base[0]), static_cast<double>(latest.sum_y - own.base[1])};
-		const double steepest = 1.4, pitch = pitch_of(own.axes.fwd), game_pitch = pitch - own.lead[1];
-		turn[0] = own.per_count[0] * counts[0] + sticked[0] - own.lead[0];
-		turn[1] = own.per_count[1] * counts[1] + sticked[1];
-		turn[1] = (std::fabs(game_pitch) < steepest ? std::clamp(game_pitch + turn[1], -steepest, steepest) : game_pitch) - pitch;
+		in.report = report_to_aim_by(newest, own.took, now, own.earlier_us, own.floor_us);
+		const Arrived &latest = g_arrived[in.report % ARRIVED];
+		in.counts[0] = static_cast<double>(latest.sum_x - own.base[0]);
+		in.counts[1] = static_cast<double>(latest.sum_y - own.base[1]);
 	}
 	else if (own.again_reads)
 	{
-		// (A game that hands over no camera, whose mouse is read as the game reads it: the count read as it is now, or
-		// with an input delay the count as it was that long ago (between two reads, its share of the move between
-		// them; never older than the frame's own), against the count its frame was drawn from. The one aim at the
-		// present was the same sum a moment earlier; this keeps the add-on's own later pictures following the mouse
-		// as it is now.)
 		const double now_at[2] = {static_cast<double>(g_mouse_x.load(std::memory_order_relaxed)), static_cast<double>(g_mouse_y.load(std::memory_order_relaxed))};
 		double at[2] = {now_at[0], now_at[1]};
 		const int delay = std::clamp(g_input_delay_ms.load(std::memory_order_relaxed), 0, INPUT_DELAY_MOST);
@@ -7356,78 +7367,57 @@ static bool aim_again(Own &own, uint64_t now, uint64_t *selected = nullptr)
 			const uint64_t back = static_cast<uint64_t>(delay) * 1000;
 			mouse_read_at(now > back ? now - back : 0, own.again_floor, own.base, at);
 		}
-		const double counts[2] = {at[0] - static_cast<double>(own.base[0]), at[1] - static_cast<double>(own.base[1])};
-		counts_soon[0] = now_at[0] - static_cast<double>(own.base[0]);
-		counts_soon[1] = now_at[1] - static_cast<double>(own.base[1]);
-		delayed_reads = counts[0] != counts_soon[0] || counts[1] != counts_soon[1];
-		const double steepest = 1.4, pitch = pitch_of(own.axes.fwd), game_pitch = pitch - own.lead[1];
-		turn[0] = own.per_count[0] * counts[0] + sticked[0] - own.lead[0];
-		turn[1] = own.per_count[1] * counts[1] + sticked[1];
-		turn[1] = (std::fabs(game_pitch) < steepest ? std::clamp(game_pitch + turn[1], -steepest, steepest) : game_pitch) - pitch;
+		in.counts[0] = at[0] - static_cast<double>(own.base[0]);
+		in.counts[1] = at[1] - static_cast<double>(own.base[1]);
+		in.soon[0] = now_at[0] - static_cast<double>(own.base[0]);
+		in.soon[1] = now_at[1] - static_cast<double>(own.base[1]);
 	}
-	const Axes target = turned(own.axes, turn[0], turn[1]);
-	const double angle = between(own.axes.fwd, target.fwd);
-	// (Too far: the cameras stay as they were written at the present.)
-	if (!(angle < 0.6))
-		return false;
-	double angle_soon = angle;
-	if (delayed_reads)
-	{
-		const double steepest = 1.4, pitch = pitch_of(own.axes.fwd), game_pitch = pitch - own.lead[1];
-		double soon[2];
-		soon[0] = own.per_count[0] * counts_soon[0] + sticked[0] - own.lead[0];
-		soon[1] = own.per_count[1] * counts_soon[1] + sticked[1];
-		soon[1] = (std::fabs(game_pitch) < steepest ? std::clamp(game_pitch + soon[1], -steepest, steepest) : game_pitch) - pitch;
-		angle_soon = between(own.axes.fwd, turned(own.axes, soon[0], soon[1]).fwd);
-	}
-	float rendered[16], aimed[16], both[32];
-	// To where the newest camera the game has handed over stands by now.
-	double moved[3] = {};
+	in.place = own.place;
+	in.any_distance = own.any_distance;
+	in.rotation_only = own.rotation_only;
+	in.handed = own.handed;
+	memcpy(in.pos, own.pos, sizeof(in.pos));
 	if (own.place)
 	{
+		// To where the newest camera the game has handed over stands by now.
 		Next next;
 		{
 			std::lock_guard<std::mutex> hold(g_next_lock);
 			next = g_next;
 		}
-		if (own.any_distance)
-		{
-			for (int i = 0; i < 3 && next.serial != 0; i++)
-				moved[i] = next.pos[i] - own.pos[i];
-		}
-		else if (next.serial > own.handed)
-			stepped(own.pos, next.pos, moved);
+		in.next_serial = next.serial;
+		memcpy(in.next_pos, next.pos, sizeof(in.next_pos));
 	}
-	views::displacement(own.profile,own.rendered,target,moved);
-	// (A one-step warp keeps the eye where the picture's camera stands: the cameras stay as the present wrote them.)
-	if (own.rotation_only && (moved[0] != 0 || moved[1] != 0 || moved[2] != 0))
+	const gate_aim::AgainOut decided = gate_aim::again_aim(in);
+	if (decided.outcome != gate_aim::AgainWritten)
 		return false;
+	float rendered[16], aimed[16], both[32];
 	world_to_view(own.rendered, rendered);
-	world_to_view_at(target, moved, aimed);
+	world_to_view_at(decided.target, decided.shift, aimed);
 	Latewarp::buildMatrixBuffer(both, aimed, own.clip_aimed[5] != 0 ? own.clip_aimed : own.view_to_clip, rendered, own.view_to_clip);
 	memcpy(own.map, both, sizeof(both));
 	own.aimed_us = now;
-	own.aim_target = target;
-	own.aim_turn[0] = turn[0];
-	own.aim_turn[1] = turn[1];
-	own.aim_ahead = between(turned(own.axes, -own.lead[0], -own.lead[1]).fwd, target.fwd);
-	own.aim_shift[0] = moved[0];
-	own.aim_shift[1] = moved[1];
-	own.aim_shift[2] = moved[2];
+	own.aim_target = decided.target;
+	own.aim_turn[0] = decided.turn[0];
+	own.aim_turn[1] = decided.turn[1];
+	own.aim_ahead = decided.ahead;
+	own.aim_shift[0] = decided.shift[0];
+	own.aim_shift[1] = decided.shift[1];
+	own.aim_shift[2] = decided.shift[2];
 	if (selected && own.again_mouse)
-		*selected = used;
-	rec("A,%llu,%llu,%llu,%.7f,%.7f,%d\n", now, own.handed, used, turn[0], turn[1], own.extra ? 1 : 0);
+		*selected = decided.report;
+	rec("A,%llu,%llu,%llu,%.7f,%.7f,%d\n", now, own.handed, decided.report, decided.turn[0], decided.turn[1], own.extra ? 1 : 0);
 	if (own.extra)
 		return true;
-	if (delayed_reads)
+	if (decided.delayed)
 	{
 		g_delay.again++;
-		g_delay.again_sum += angle;
-		g_delay.again_soon_sum += angle_soon;
-		g_delay.again_most = std::max(g_delay.again_most, angle);
-		g_delay.again_soon_most = std::max(g_delay.again_soon_most, angle_soon);
+		g_delay.again_sum += decided.angle;
+		g_delay.again_soon_sum += decided.angle_soon;
+		g_delay.again_most = std::max(g_delay.again_most, decided.angle);
+		g_delay.again_soon_most = std::max(g_delay.again_soon_most, decided.angle_soon);
 	}
-	const double by = angle, bare = between(turned(own.axes, -own.lead[0], -own.lead[1]).fwd, target.fwd);
+	const double by = decided.angle, bare = decided.ahead;
 	g_final.count++;
 	g_final.sum += by;
 	g_final.most = std::max(g_final.most, by);
