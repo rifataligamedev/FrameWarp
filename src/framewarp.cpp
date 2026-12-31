@@ -13094,7 +13094,8 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE addon_module, HMODULE re
 	g_reshade_module = reshade_module;
 	// The picture-measured turn calibration (calibration.cpp) reads the device, fence, auto switch, turn, clock
 	// and barrier helper through this binding.
-	calibration_bind(CalibrationHost{&g_list_device, &g_fence, &g_generic_auto, &g_generic_turn, &now_us, &transition});
+	// (std::addressof, not &: ComPtr's own & returns a proxy whose conversion to ComPtr* clears the pointer.)
+	calibration_bind(CalibrationHost{std::addressof(g_list_device), std::addressof(g_fence), &g_generic_auto, &g_generic_turn, &now_us, &transition});
 	// The shared passes (passes.cpp) are made on this device and ask for the slot heaps through this binding.
 	// (std::addressof, not &: ComPtr's own & returns a proxy whose conversion to ComPtr* clears the pointer.)
 	pass_bind(PassHost{std::addressof(g_list_device), &pass_heaps});

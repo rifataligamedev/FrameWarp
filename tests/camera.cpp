@@ -68,7 +68,8 @@ static void install_test_host()
 	host::hooks.set_int = test_set_int;
 	host::hooks.set_float = test_set_float;
 	// The picture-measured turn calibration (src/calibration.cpp) reads these add-on globals through its binding.
-	calibration_bind(CalibrationHost{&g_list_device, &g_fence, &g_generic_auto, &g_generic_turn, &now_us, &transition});
+	// (std::addressof, not &: ComPtr's own & returns a proxy whose conversion to ComPtr* clears the pointer.)
+	calibration_bind(CalibrationHost{std::addressof(g_list_device), std::addressof(g_fence), &g_generic_auto, &g_generic_turn, &now_us, &transition});
 	// The shared passes (src/passes.cpp) are made on this device and ask for the slot heaps through this binding.
 	// (std::addressof, not &: ComPtr's own & returns a proxy whose conversion to ComPtr* clears the pointer.)
 	pass_bind(PassHost{std::addressof(g_list_device), &pass_heaps});
