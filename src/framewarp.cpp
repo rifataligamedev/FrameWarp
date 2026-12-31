@@ -107,6 +107,7 @@
 #include "passes.h"
 #include "back_bridge.h"
 #include "smear.h"
+#include "hold.h"
 #pragma comment(lib, "gdi32.lib")
 #pragma comment(lib, "dwmapi.lib")
 
@@ -8484,9 +8485,6 @@ static bool over_thread_stop(DWORD wait_ms)
 	return true;
 }
 
-// (Defined with the HUD-holding pass, further down.)
-static void hold_hud_forget();
-
 // Nothing of ours names the swap chain's buffers or the picture's textures any more. True when the card had finished
 // every list that may name them (the layer's own queue, the plain layer's queue and the add-on's/game's own) and
 // everything was let go of. False when one of the waits failed: nothing is let go of then, and the call is tried
@@ -9053,233 +9051,8 @@ static int spaced_camera(const spaced_2x::Picture &picture, const Frame &before,
 	return step;
 }
 
-// --- Holding the HUD still without the game's help (Games without Streamline) ----------------------
-// No picture without the HUD is handed over in this path (and ULTRAKILL's own full-screen targets are a
-// complete frame stored upside down and a blank one), so the HUD is found by what it does, not by what it
-// is: while the view turns, scene pixels change (they are where the world moved to) and HUD pixels stay
-// exactly the same on screen. Comparing the newest frame with the one before it at the same pixel marks
-// what stayed: the whole body of the HUD (not only its leading edge), plus - harmlessly, as they are the
-// places a turn does not visibly change - scene pixels that look the same in both frames (flat sky, an
-// edge that runs along the motion, anything too smooth to move by a visible amount). Scene pixels with
-// detail change at once, so they are not marked. The comparison is only made when the view has turned
-// enough (HOLD_TURN_DEG) for the scene to have moved: a near-still frame would mark everything.
-//
-// The game's own frame is passed to the shader warp as both the picture to warp and the picture with the
-// HUD, and the mark as the HUD's alpha (uiColorAlpha; alpha 1: this pixel is HUD, leave it as the game made
-// it; alpha 0: background). WarpInputs::hudInColour tells the shader warp that the picture still holds the
-// HUD's own pixels where the mark is set, so it never warps from them: output where the mark is set is the
-// game's frame untouched, the bicubic resample leaves marked texels out and scales the rest to sum to one,
-// and a background pixel whose source is marked keeps the game's own pixel at its own place (one frame old:
-// the hole NVIDIA's runtime leaves). So no HUD colour is dragged out over the scene, and nothing behind the
-// HUD is invented:
-//   out = with_hud + (warped - with_hud) * (1 - alpha)
-// where `warped` is the bicubic over unmarked texels only. This file's side is only the mark (the pass
-// below); see WarpInputs::backbuffer / uiColorAlpha / hudInColour and the shader warp's bicubic_unmarked.
-//
-// Limits, on purpose stated: HUD parts that are see-through or anti-aliased over moving scene do not
-// "stay", so they are not marked (one pixel around what stayed is added, which takes in the anti-aliased
-// rim next to an opaque part); the mask is learned while turning (it starts after the first frame of a
-// turn, is kept for a second at most while the view barely turns), and only the add-on's shader warp is
-// given it (NVIDIA's own feature expects a HUD-free picture, which this path does not have). On by default
-// (HoldHudAuto), but only after auto-calibration has settled: before that a wrong camera step could
-// make the turn check pass when it should not.
+// (Parked switch: true stops the present path from using the HUD hold; the hold itself is in hold.cpp.)
 static constexpr bool HOLD_HUD_TEST_PARKED = false;
-static constexpr uint64_t HOLD_GAP_US = 150000;        // frames further apart than this are not compared
-static constexpr uint64_t HOLD_KEEP_US = 1000000;      // a mark is reused this long while the view barely turns
-static constexpr double HOLD_TURN_DEG = 0.20;          // below this the world has not moved enough to tell
-static constexpr float HOLD_STILL = 0.01f;             // a pixel counts as stayed if no channel moved more than this (2 levels of 8 bits)
-static const char HOLD_SOURCE[] = R"HLSL(
-Texture2D<float4> current : register(t0);
-Texture2D<float4> previous : register(t1);
-RWTexture2D<float4> maskout : register(u0);
-cbuffer how : register(b0) { float4 size_thresholds; float4 unused; }; // xy size, z stayed
-
-float biggest(float3 d) { return max(d.r, max(d.g, d.b)); }
-// The pixel at p is where it was in the frame before: nothing moved there on screen.
-bool stayed(int2 p)
-{
-	p = clamp(p, int2(0, 0), int2(size_thresholds.xy) - 1);
-	float4 c = current.Load(int3(p, 0));
-	float4 s = previous.Load(int3(p, 0));
-	return biggest(abs(c.rgb - s.rgb)) < size_thresholds.z;
-}
-[numthreads(8, 8, 1)]
-void main(uint3 at : SV_DispatchThreadID)
-{
-	int2 p = int2(at.xy);
-	if (p.x >= int(size_thresholds.x) || p.y >= int(size_thresholds.y))
-		return;
-	// One pixel of margin: the anti-aliased HUD edge next to an opaque HUD part then stays with the HUD.
-	bool fixed = stayed(p) || stayed(p + int2(1, 0)) || stayed(p - int2(1, 0)) || stayed(p + int2(0, 1)) || stayed(p - int2(0, 1));
-	maskout[p] = float4(0.0, 0.0, 0.0, fixed ? 1.0 : 0.0);
-}
-)HLSL";
-static bool g_hold_tried = false, g_hold_ok = false;
-static ComPtr<ID3D12RootSignature> g_hold_signature;
-static ComPtr<ID3D12PipelineState> g_hold_pipeline;
-// (The mask is in three textures in turn, like the frame's own: the add-on's layer can be reading the one from
-// the last present while this present writes the next. g_hold_prev is the frame before, to compare with.)
-static ComPtr<ID3D12Resource> g_hold_prev, g_hold_mask[3];
-static int g_hold_slot = 2;
-static uint64_t g_hold_like[3] = {};
-static uint64_t g_hold_prev_us = 0, g_hold_mask_us = 0;
-static double g_hold_step[2] = {};
-static bool g_hold_prev_valid = false, g_hold_mask_valid = false, g_hold_said_used = false;
-
-static void hold_hud_reset()
-{
-	g_hold_prev_valid = g_hold_mask_valid = false;
-	g_hold_prev_us = g_hold_mask_us = 0;
-	g_hold_step[0] = g_hold_step[1] = 0;
-	g_hold_slot = 2;
-	g_hold_said_used = false;
-}
-
-// (Let go of the pass's pictures: only when none of the add-on's lists is under way.)
-static void hold_hud_forget()
-{
-	g_hold_prev.Reset();
-	for (int i = 0; i < 3; i++)
-		g_hold_mask[i].Reset();
-	memset(g_hold_like, 0, sizeof(g_hold_like));
-	hold_hud_reset();
-}
-
-static bool hold_objects(uint32_t width, uint32_t height, DXGI_FORMAT written)
-{
-	if (!g_hold_tried)
-	{
-		g_hold_tried = true;
-		ID3D12Device *device = g_list_device.Get();
-		ComPtr<ID3DBlob> code, errors, blob;
-		if (device != nullptr && SUCCEEDED(D3DCompile(HOLD_SOURCE, sizeof(HOLD_SOURCE) - 1, "hold", nullptr, nullptr, "main", "cs_5_0", 0, 0, &code, &errors)))
-		{
-			D3D12_DESCRIPTOR_RANGE ranges[2] = {};
-			ranges[0].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
-			ranges[0].NumDescriptors = 2;
-			ranges[1].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
-			ranges[1].NumDescriptors = 1;
-			ranges[1].OffsetInDescriptorsFromTableStart = 2;
-			D3D12_ROOT_PARAMETER parameters[2] = {};
-			parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
-			parameters[0].DescriptorTable.NumDescriptorRanges = 2;
-			parameters[0].DescriptorTable.pDescriptorRanges = ranges;
-			parameters[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-			parameters[1].Constants.ShaderRegister = 0;
-			parameters[1].Constants.Num32BitValues = 4;
-			D3D12_ROOT_SIGNATURE_DESC desc = {};
-			desc.NumParameters = 2;
-			desc.pParameters = parameters;
-			D3D12_COMPUTE_PIPELINE_STATE_DESC state = {};
-			if (SUCCEEDED(D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &errors)) &&
-				SUCCEEDED(device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&g_hold_signature))))
-			{
-				state.pRootSignature = g_hold_signature.Get();
-				state.CS = {code->GetBufferPointer(), code->GetBufferSize()};
-				g_hold_ok = SUCCEEDED(device->CreateComputePipelineState(&state, IID_PPV_ARGS(&g_hold_pipeline))) && pass_objects();
-			}
-		}
-		if (!g_hold_ok)
-			say("Frame Warp: the HUD-holding pass could not be made%s%s", errors != nullptr ? ": " : "",
-				errors != nullptr ? static_cast<const char *>(errors->GetBufferPointer()) : "");
-	}
-	if (!g_hold_ok)
-		return false;
-	const uint64_t like[3] = {width, height, static_cast<uint64_t>(written)};
-	if (memcmp(like, g_hold_like, sizeof(like)) != 0 || g_hold_prev == nullptr)
-	{
-		EnterCriticalSection(&g_lock);
-		const auto retire = [&](ComPtr<ID3D12Resource> &old) {
-			if (old != nullptr)
-				g_retired.emplace_back(g_presents.load(std::memory_order_relaxed) + 600, std::move(old));
-		};
-		retire(g_hold_prev);
-		for (int i = 0; i < 3; i++)
-			retire(g_hold_mask[i]);
-		LeaveCriticalSection(&g_lock);
-		memset(g_hold_like, 0, sizeof(g_hold_like));
-		hold_hud_reset();
-		g_hold_prev = texture(written, width, height, D3D12_RESOURCE_FLAG_NONE);
-		bool made = g_hold_prev != nullptr;
-		for (int i = 0; i < 3; i++)
-		{
-			g_hold_mask[i] = texture(DXGI_FORMAT_R8G8B8A8_UNORM, width, height, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
-			made = made && g_hold_mask[i] != nullptr;
-		}
-		if (!made)
-			return false;
-		memcpy(g_hold_like, like, sizeof(like));
-	}
-	return true;
-}
-
-// On `list` (the warp's own), with the frame just copied into g_colour: mark the pixels that stayed since the
-// frame before (see above) and return the mask for the shader warp, or false if there is none yet. `raw_turn`
-// is how far the mouse turned the view since this frame's own camera (not the input delay's): it was the turn
-// from the frame before to this one when the last present saved it, and decides whether the scene moved enough
-// to tell HUD from background. The picture handed to the warp is always this frame itself (g_colour).
-static bool hold_hud_frame(ID3D12GraphicsCommandList *list, Own &own, const double raw_turn[2], uint32_t width, uint32_t height,
-	DXGI_FORMAT written, uint64_t now, ID3D12Resource **mask)
-{
-	*mask = nullptr;
-	if (!hold_objects(width, height, written))
-		return false;
-	const double turned_deg = std::sqrt(g_hold_step[0] * g_hold_step[0] + g_hold_step[1] * g_hold_step[1]) * 57.29577951308232;
-	if (g_hold_prev_valid && now >= g_hold_prev_us && now - g_hold_prev_us <= HOLD_GAP_US && turned_deg >= HOLD_TURN_DEG)
-	{
-		const int slot = (g_hold_slot + 1) % 3;
-		ID3D12Device *device = g_list_device.Get();
-		const uint32_t step = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-		D3D12_CPU_DESCRIPTOR_HANDLE at = own.views->GetCPUDescriptorHandleForHeapStart();
-		at.ptr += 26ull * step;
-		for (ID3D12Resource *read : {g_colour.Get(), g_hold_prev.Get()})
-		{
-			device->CreateShaderResourceView(read, nullptr, at);
-			at.ptr += step;
-		}
-		device->CreateUnorderedAccessView(g_hold_mask[slot].Get(), nullptr, nullptr, at);
-		D3D12_GPU_DESCRIPTOR_HANDLE table = own.views->GetGPUDescriptorHandleForHeapStart();
-		table.ptr += 26ull * step;
-		ID3D12DescriptorHeap *heaps[] = {own.views.Get()};
-		list->SetDescriptorHeaps(1, heaps);
-		list->SetComputeRootSignature(g_hold_signature.Get());
-		list->SetPipelineState(g_hold_pipeline.Get());
-		list->SetComputeRootDescriptorTable(0, table);
-		const float how[4] = {static_cast<float>(width), static_cast<float>(height), HOLD_STILL, 0};
-		list->SetComputeRoot32BitConstants(1, 4, how, 0);
-		D3D12_RESOURCE_BARRIER to = transition(g_hold_mask[slot].Get(), REST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-		list->ResourceBarrier(1, &to);
-		list->Dispatch((width + 7) / 8, (height + 7) / 8, 1);
-		D3D12_RESOURCE_BARRIER from = transition(g_hold_mask[slot].Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, REST);
-		list->ResourceBarrier(1, &from);
-		g_hold_slot = slot;
-		g_hold_mask_valid = true;
-		g_hold_mask_us = now;
-	}
-	// This frame becomes the one the next is compared with.
-	D3D12_RESOURCE_BARRIER to[2] = {transition(g_colour.Get(), REST, D3D12_RESOURCE_STATE_COPY_SOURCE),
-		transition(g_hold_prev.Get(), REST, D3D12_RESOURCE_STATE_COPY_DEST)};
-	list->ResourceBarrier(2, to);
-	list->CopyResource(g_hold_prev.Get(), g_colour.Get());
-	D3D12_RESOURCE_BARRIER from[2] = {transition(g_colour.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, REST),
-		transition(g_hold_prev.Get(), D3D12_RESOURCE_STATE_COPY_DEST, REST)};
-	list->ResourceBarrier(2, from);
-	g_hold_prev_valid = true;
-	g_hold_prev_us = now;
-	g_hold_step[0] = raw_turn[0];
-	g_hold_step[1] = raw_turn[1];
-	if (!g_hold_mask_valid || g_hold_slot < 0 || g_hold_slot >= 3 || g_hold_mask[g_hold_slot] == nullptr ||
-		now < g_hold_mask_us || now - g_hold_mask_us > HOLD_KEEP_US)
-		return false;
-	*mask = g_hold_mask[g_hold_slot].Get();
-	if (!g_hold_said_used)
-	{
-		g_hold_said_used = true;
-		say("Frame Warp: holding the HUD still (%s): marked by what stayed while the world moved; the game's own pixels are laid back where the mark is and the warp never samples them",
-			turned_deg >= HOLD_TURN_DEG ? "fresh mark" : "mark kept, the view barely turns");
-	}
-	return true;
-}
 
 static void warp_at_present(reshade::api::command_queue *queue, reshade::api::swapchain *swapchain, const spaced_2x::Picture &timing)
 {
@@ -10393,7 +10166,7 @@ static void warp_at_present(reshade::api::command_queue *queue, reshade::api::sw
 	ID3D12Resource *hold_mask = nullptr;
 	const bool hold_on = !HOLD_HUD_TEST_PARKED && !left && generic && !frozen && !testing && fg < 2 && cal_trusted() &&
 		g_hold_hud.load(std::memory_order_relaxed) && !g_warp.ngx_in_use() &&
-		hold_hud_frame(list, own, raw_step, static_cast<uint32_t>(desc.Width), desc.Height, written, now, &hold_mask);
+		hold_hud_frame(list, own.views.Get(), g_colour.Get(), raw_step, static_cast<uint32_t>(desc.Width), desc.Height, written, now, &hold_mask);
 	// What the camera holds (the gun, the arms) is left where it is: NVIDIA's mask, filled from the depth.
 	const float gun = g_gun_metres.load(std::memory_order_relaxed);
 	if (depth != nullptr && gun_mask_wanted(generic, frame.profile.mode, frozen, gun, frame.view_to_clip) &&
@@ -12097,15 +11870,6 @@ static void release_pass_objects()
 	pass_forget();
 }
 
-// (g) The HUD-holding fallback.
-static void release_hold_fallback()
-{
-	hold_hud_forget();
-	g_hold_tried = g_hold_ok = false;
-	g_hold_signature.Reset();
-	g_hold_pipeline.Reset();
-}
-
 // (h) The plain layer list and fence.
 static void release_plain_layer()
 {
@@ -12235,7 +11999,7 @@ static bool release_device_objects(ID3D12Device *native)
 	// (f) The edge's smear (its strength setting is not an object).
 	smear_forget();
 	// (g) The HUD-holding fallback.
-	release_hold_fallback();
+	hold_forget();
 	// (h) The plain list and fence. (The layer's queue, fence and own objects went in (b2).)
 	release_plain_layer();
 	// (i) The bare-HUD experiment.
@@ -12743,6 +12507,8 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE addon_module, HMODULE re
 	back_bind(BackBridgeHost{std::addressof(g_list_device)});
 	// The edge smear (smear.cpp) is made on this device and makes and retires its picture through these helpers.
 	smear_bind(SmearHost{std::addressof(g_list_device), &texture, &retire_texture});
+	// The HUD hold (hold.cpp) is made on this device and makes and retires its pictures through these helpers.
+	hold_bind(HoldHost{std::addressof(g_list_device), &texture, &retire_texture});
 	reshade::register_event<reshade::addon_event::init_swapchain>(on_init_swapchain);
 	reshade::register_event<reshade::addon_event::destroy_swapchain>(on_destroy_swapchain);
 	reshade::register_event<reshade::addon_event::destroy_device>(on_destroy_device);

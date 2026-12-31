@@ -177,10 +177,11 @@ static void test_device_lifecycle()
 
 	puts("  device lifecycle 2: card list remade");
 
-	// 3. A half-made state, as after failures partway through start-up: a real bridge and a real edge smear on
-	//    device 1, and the shared passes left by real partial builds. (The passes are let go of first, then made to
-	//    fail on purpose: before a pass is made, after a pass has its root signature but no pipeline, and after all
-	//    twelve are made when the slot heaps cannot be. The last build is left for the release below to clear.)
+	// 3. A half-made state, as after failures partway through start-up: a real bridge, a real edge smear and a real
+	//    HUD hold on device 1, and the shared passes left by real partial builds. (The passes are let go of first,
+	//    then made to fail on purpose: before a pass is made, after a pass has its root signature but no pipeline,
+	//    and after all twelve are made when the slot heaps cannot be. The last build is left for the release below
+	//    to clear.)
 	back_forget();
 	assert(back_objects());
 	assert(back_build_state() == BackBridgeState::Ready);
@@ -200,6 +201,17 @@ static void test_device_lifecycle()
 		assert(smear.signature != nullptr && lifecycle_on(smear.signature, device1.Get()));
 		assert(smear.pipeline != nullptr && lifecycle_on(smear.pipeline, device1.Get()));
 		assert(smear.picture != nullptr && lifecycle_on(smear.picture, device1.Get()));
+	}
+	hold_forget();
+	assert(hold_objects(64, 36, DXGI_FORMAT_R8G8B8A8_UNORM));
+	assert(hold_hud_build_state() == HoldBuildState::Ready);
+	{
+		const HoldHudObjects hold = hold_hud_get();
+		assert(hold.signature != nullptr && lifecycle_on(hold.signature, device1.Get()));
+		assert(hold.pipeline != nullptr && lifecycle_on(hold.pipeline, device1.Get()));
+		assert(hold.previous != nullptr && lifecycle_on(hold.previous, device1.Get()));
+		for (int i = 0; i < 3; i++)
+			assert(hold.masks[i] != nullptr && lifecycle_on(hold.masks[i], device1.Get()));
 	}
 	// The passes: let the complete set go, then make the real build fail at each of its points in turn.
 	pass_forget();
@@ -299,7 +311,14 @@ static void test_device_lifecycle()
 			assert(smear.signature == nullptr && smear.pipeline == nullptr && smear.picture == nullptr);
 		}
 		assert(smear_build_state() == SmearBuildState::Untried);
-		assert(g_hold_signature == nullptr && g_hold_pipeline == nullptr && !g_hold_tried && !g_hold_ok);
+		{
+			const HoldHudObjects hold = hold_hud_get();
+			assert(hold.signature == nullptr && hold.pipeline == nullptr && hold.previous == nullptr);
+			for (int i = 0; i < 3; i++)
+				assert(hold.masks[i] == nullptr);
+			assert(hold.slot == 2 && hold.mask_us == 0);
+		}
+		assert(hold_hud_build_state() == HoldBuildState::Untried);
 		assert(g_plain_list == nullptr && g_plain_inside == nullptr && g_plain_fence == nullptr && g_plain_sent == 0 && g_plains == 0);
 		for (int i = 0; i < 4; i++)
 			assert(g_plain_allocator[i] == nullptr && g_plain_views[i] == nullptr && g_plain_sent_of[i] == 0);

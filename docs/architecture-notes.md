@@ -414,7 +414,7 @@ comments in the source.
 
 Step 2 moved the straight-release stages (b2)-(l) into named helpers that `release_device_objects` calls in the
 order of the table: `release_depth_copies` (b2, followed by `over_forget_objects`), `release_watcher_state` (c),
-`release_pass_objects` (d), `smear_forget` (f), `release_hold_fallback` (g), `release_plain_layer` (h),
+`release_pass_objects` (d), `smear_forget` (f), `hold_forget` (g), `release_plain_layer` (h),
 `release_bare_hud` (i), `release_hud_debug` (j) and `release_device_record` (l). Stages (e) and (k) stay one line
 at the call site, and stages (0), (a), (b) and the pending-release handling stay in `release_device_objects`
 itself. Step 3 moved the picture-measured turn calibration out of `framewarp.cpp` into `src/calibration.cpp` and
@@ -494,6 +494,28 @@ camera buffer as raw arguments instead of `Own &`. The `Edge blur` strength (`g_
 and now calls `smear_forget()`. The lifecycle test builds the real smear on the WARP device, checks the borrowed
 snapshot and `Ready`, and after release checks every borrowed pointer is null and the state is `Untried`.
 `src/smear.cpp` is on all four compile lines (the two add-on builds and the two camera-test builds).
+
+Step 10 extracted the HUD-holding fallback (the pass that marks the pixels that stayed while the view turned, so
+the shader warp can keep the game's HUD still on games without Streamline). Its explanation, shader source, root
+signature, pipeline, the frame-before picture, the mark's three masks and their record, the mark timers and slot,
+the build and picture remake (`hold_objects`), the picture reset, the full release and the per-frame mark
+(`hold_hud_frame`) moved from `framewarp.cpp` into `src/hold.cpp` and `src/hold.h`. The shader text,
+root-signature layout, pass build, mask arithmetic and copy order are unchanged. `hold.h` exposes
+`HoldHudObjects`, `hold_hud_get` (borrowed raw pointers for the signature, pipeline, frame-before picture, the
+three masks, the current slot and its mark time), `HoldBuildState`, `hold_hud_build_state`, `hold_objects`,
+`hold_hud_forget`, `hold_forget`, `hold_hud_frame` and `hold_bind`; `HoldHost` carries the card's device,
+the texture maker (`texture`) and the retired-picture callback (`retire_texture`). The old inline retire put the
+four old pictures on `g_retired` under one `g_lock` hold; the module calls `retire_texture` for each old picture,
+which takes the same lock for each and inserts the same entry. `hold_hud_frame` now takes the slot heap and the
+frame itself (`g_colour`) as raw arguments instead of `Own &`. The `HoldHudAuto` setting (`g_hold_hud`), the
+parked switch (`HOLD_HUD_TEST_PARKED`) and the call-site conditions stay in `framewarp.cpp`. `forget_picture`
+still calls `hold_hud_forget()` in step 9 of its order, letting go of the pictures and keeping the pass. Release
+stage (g) stays in the same place and now calls `hold_forget()`, which does what `release_hold_fallback` did
+(pictures, build flags, signature, pipeline). The lifecycle test builds the real hold on the WARP device, checks the
+borrowed snapshot and `Ready`, and after release checks every borrowed pointer is null, the slot and mark time are
+back to their starting values and the state is `Untried`; `tests/hold.h` reads the slot and the masks through
+`hold_hud_get()` and releases with `hold_forget()`. `src/hold.cpp` is on all four compile lines (the two add-on
+builds and the two camera-test builds).
 
 | Stage | Line | What happens | On failure |
 |---|---|---|---|

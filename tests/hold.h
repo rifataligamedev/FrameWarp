@@ -119,7 +119,7 @@ static void test_hold_hud()
 	ID3D12Resource *mask = nullptr;
 	const double hold_turn[2] = {hold_yaw, hold_pitch};
 	const uint64_t t0 = 1000000;
-	assert(!hold_hud_frame(gpu.list.Get(), g_own[0], hold_turn, W, H, DXGI_FORMAT_R8G8B8A8_UNORM, t0, &mask));
+	assert(!hold_hud_frame(gpu.list.Get(), g_own[0].views.Get(), g_colour.Get(), hold_turn, W, H, DXGI_FORMAT_R8G8B8A8_UNORM, t0, &mask));
 	assert(mask == nullptr);
 	gpu.finish();
 
@@ -127,10 +127,11 @@ static void test_hold_hud()
 	// place, so a mark is possible now.
 	cal_upload(gpu, g_colour.Get(), picture[1].data(), W * 4, W, W * 4, H, DXGI_FORMAT_R8G8B8A8_UNORM);
 	const uint64_t t1 = t0 + 33333;
-	assert(hold_hud_frame(gpu.list.Get(), g_own[0], next_turn, W, H, DXGI_FORMAT_R8G8B8A8_UNORM, t1, &mask));
+	assert(hold_hud_frame(gpu.list.Get(), g_own[0].views.Get(), g_colour.Get(), next_turn, W, H, DXGI_FORMAT_R8G8B8A8_UNORM, t1, &mask));
 	gpu.finish();
-	const int slot = g_hold_slot;
-	assert(slot >= 0 && slot < 3 && mask == g_hold_mask[slot].Get());
+	const HoldHudObjects held = hold_hud_get();
+	const int slot = held.slot;
+	assert(slot >= 0 && slot < 3 && mask == held.masks[slot]);
 	const std::vector<uint8_t> marked = hold_download(gpu, mask, W, H);
 	const auto is_marked = [&](int x, int y) {
 		x = std::clamp(x, 0, static_cast<int>(W) - 1);
@@ -478,30 +479,36 @@ static void test_hold_hud()
 		// (g_colour still holds frame 1. The turn saved at present 1 was next_turn, 0.10 degrees: too little to mark.)
 		ID3D12Resource *kept = nullptr;
 		const uint64_t t2 = t1 + 33333;
-		assert(hold_hud_frame(gpu.list.Get(), g_own[0], next_turn, W, H, DXGI_FORMAT_R8G8B8A8_UNORM, t2, &kept));
+		assert(hold_hud_frame(gpu.list.Get(), g_own[0].views.Get(), g_colour.Get(), next_turn, W, H, DXGI_FORMAT_R8G8B8A8_UNORM, t2, &kept));
 		gpu.finish();
-		assert(kept == mask && g_hold_slot == slot && g_hold_mask_us == t1);
+		{
+			const HoldHudObjects same = hold_hud_get();
+			assert(kept == mask && same.slot == slot && same.mask_us == t1);
+		}
 		// (No new mark was made: the same texture, the same mark time.)
 		// Past HOLD_KEEP_US with the view still barely turning: no mark is handed out.
 		kept = mask;
 		const uint64_t t3 = t1 + HOLD_KEEP_US + 1;
-		assert(!hold_hud_frame(gpu.list.Get(), g_own[0], next_turn, W, H, DXGI_FORMAT_R8G8B8A8_UNORM, t3, &kept));
+		assert(!hold_hud_frame(gpu.list.Get(), g_own[0].views.Get(), g_colour.Get(), next_turn, W, H, DXGI_FORMAT_R8G8B8A8_UNORM, t3, &kept));
 		gpu.finish();
-		assert(kept == nullptr && g_hold_slot == slot);
+		assert(kept == nullptr && hold_hud_get().slot == slot);
 		// (A turn again: the next present marks afresh, in the next of the three textures, and hands it out.)
 		const double turn_again[2] = {1.5 * deg, 0.0};
 		ID3D12Resource *fresh = mask;
 		const uint64_t t4 = t3 + 33333;
 		cal_upload(gpu, g_colour.Get(), picture[0].data(), W * 4, W, W * 4, H, DXGI_FORMAT_R8G8B8A8_UNORM);
-		assert(!hold_hud_frame(gpu.list.Get(), g_own[0], turn_again, W, H, DXGI_FORMAT_R8G8B8A8_UNORM, t4, &fresh));
+		assert(!hold_hud_frame(gpu.list.Get(), g_own[0].views.Get(), g_colour.Get(), turn_again, W, H, DXGI_FORMAT_R8G8B8A8_UNORM, t4, &fresh));
 		gpu.finish();
-		assert(fresh == nullptr && g_hold_slot == slot);
+		assert(fresh == nullptr && hold_hud_get().slot == slot);
 		cal_upload(gpu, g_colour.Get(), picture[1].data(), W * 4, W, W * 4, H, DXGI_FORMAT_R8G8B8A8_UNORM);
 		const uint64_t t5 = t4 + 33333;
-		assert(hold_hud_frame(gpu.list.Get(), g_own[0], turn_again, W, H, DXGI_FORMAT_R8G8B8A8_UNORM, t5, &fresh));
+		assert(hold_hud_frame(gpu.list.Get(), g_own[0].views.Get(), g_colour.Get(), turn_again, W, H, DXGI_FORMAT_R8G8B8A8_UNORM, t5, &fresh));
 		gpu.finish();
 		const int next_slot = (slot + 1) % 3;
-		assert(g_hold_slot == next_slot && fresh == g_hold_mask[next_slot].Get() && g_hold_mask_us == t5);
+		{
+			const HoldHudObjects next = hold_hud_get();
+			assert(next.slot == next_slot && fresh == next.masks[next_slot] && next.mask_us == t5);
+		}
 		printf("  hold keep: mark kept at +33 ms while the view barely turns; none after %.2f s; fresh mark after a turn\n",
 			HOLD_KEEP_US / 1e6);
 		fflush(stdout);
@@ -509,13 +516,10 @@ static void test_hold_hud()
 
 	// (Release the pass's pictures and put the shared state back the way the HUD test that follows expects it: it
 	// makes a device of its own and calls pass_objects() again.)
-	hold_hud_forget();
+	hold_forget();
 	pass_forget();
 	for (Own &own : g_own)
 		own.views.Reset();
-	g_hold_tried = g_hold_ok = false;
-	g_hold_signature.Reset();
-	g_hold_pipeline.Reset();
 	g_colour.Reset();
 	g_fence.Reset();
 	g_list_device.Reset();
