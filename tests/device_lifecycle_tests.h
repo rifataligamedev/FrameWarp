@@ -58,19 +58,42 @@ static bool lifecycle_wait(F done, DWORD ms)
 	return true;
 }
 
-struct LifecyclePasses
+// The twelve shared passes are read through the module's borrowed pointers (see passes.h) and pass_build_state;
+// the test never touches their storage. Index i is the i-th in PassId order.
+static PassObjects lifecycle_pass(int index)
 {
-	ComPtr<ID3D12RootSignature> *signature[12];
-	ComPtr<ID3D12PipelineState> *pipeline[12];
-};
+	return pass_get(static_cast<PassId>(index));
+}
 
-static LifecyclePasses lifecycle_passes()
+static bool lifecycle_pass_on(ID3D12Device *device, int index)
 {
-	return {
-		{&g_cover_signature, &g_mask_signature, &g_apart_signature, &g_unhud_signature, &g_stretch_signature, &g_gate_signature,
-			&g_gate_cover_signature, &g_full_scene_signature, &g_layer_full_scene_signature, &g_swap_signature, &g_pq_scene_signature, &g_last_signature},
-		{&g_cover_pipeline, &g_mask_pipeline, &g_apart_pipeline, &g_unhud_pipeline, &g_stretch_pipeline, &g_gate_pipeline,
-			&g_gate_cover_pipeline, &g_full_scene_pipeline, &g_layer_full_scene_pipeline, &g_swap_pipeline, &g_pq_scene_pipeline, &g_last_pipeline}};
+	const PassObjects pass = lifecycle_pass(index);
+	return pass.signature != nullptr && pass.pipeline != nullptr && lifecycle_on(pass.signature, device) && lifecycle_on(pass.pipeline, device);
+}
+
+static bool lifecycle_passes_on(ID3D12Device *device, int count)
+{
+	for (int i = 0; i < count; i++)
+		if (!lifecycle_pass_on(device, i))
+			return false;
+	return true;
+}
+
+static bool lifecycle_passes_absent(int from, int to)
+{
+	for (int i = from; i < to; i++)
+	{
+		const PassObjects pass = lifecycle_pass(i);
+		if (pass.signature != nullptr || pass.pipeline != nullptr)
+			return false;
+	}
+	return true;
+}
+
+// A host callback for the slot heaps that fails, so pass_objects can be made to fail after all twelve passes.
+static bool lifecycle_heaps_fail()
+{
+	return false;
 }
 
 static void test_device_lifecycle()
@@ -79,7 +102,6 @@ static void test_device_lifecycle()
 	ComPtr<IDXGIAdapter> adapter;
 	assert(SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))));
 	assert(SUCCEEDED(factory->EnumWarpAdapter(IID_PPV_ARGS(&adapter))));
-	const LifecyclePasses passes = lifecycle_passes();
 
 	// 1. Device 1: the add-on's own list, slots, fences, watcher and twelve passes.
 	ComPtr<ID3D12Device> device1 = lifecycle_make_device(adapter.Get());
@@ -99,7 +121,7 @@ static void test_device_lifecycle()
 	g_over_test_format = DXGI_FORMAT_R8G8B8A8_UNORM;
 	assert(own_objects());
 	assert(pass_objects());
-	assert(g_passes_tried && g_passes);
+	assert(pass_build_state() == PassBuildState::Ready);
 	assert(g_list != nullptr && lifecycle_on(g_list.Get(), device1.Get()) && g_list_inside != nullptr);
 	for (int i = 0; i < 4; i++)
 	{
@@ -113,10 +135,7 @@ static void test_device_lifecycle()
 	assert(g_done != nullptr && g_sent_event != nullptr);
 	assert(g_watch_thread != nullptr && !g_watch_stop.load());
 	for (int i = 0; i < 12; i++)
-	{
-		assert(*passes.signature[i] != nullptr && lifecycle_on(passes.signature[i]->Get(), device1.Get()));
-		assert(*passes.pipeline[i] != nullptr && lifecycle_on(passes.pipeline[i]->Get(), device1.Get()));
-	}
+		assert(lifecycle_pass_on(device1.Get(), i));
 
 	puts("  device lifecycle 1: own objects, passes and watcher made on device 1");
 
@@ -144,7 +163,7 @@ static void test_device_lifecycle()
 
 	// 2. A remake of the card's list makes the descriptor heaps again and leaves the passes alone.
 	assert(remake_own_objects());
-	assert(g_passes_tried && g_passes && g_list != nullptr && g_list_inside != nullptr);
+	assert(pass_build_state() == PassBuildState::Ready && g_list != nullptr && g_list_inside != nullptr);
 	assert(g_watch_thread != nullptr && g_sent_event != nullptr && g_fence != nullptr && g_gate != nullptr);
 	for (int i = 0; i < 4; i++)
 	{
@@ -154,12 +173,15 @@ static void test_device_lifecycle()
 		assert(g_own[i].map != nullptr && g_own[i].sent == 0);
 	}
 	for (int i = 0; i < 12; i++)
-		assert(*passes.signature[i] != nullptr && *passes.pipeline[i] != nullptr);
+		assert(lifecycle_pass_on(device1.Get(), i));
 
 	puts("  device lifecycle 2: card list remade");
 
-	// 3. A half-made state, as after a failure partway through start-up: one real bridge signature, one real smear
-	//    signature, and only two of the twelve passes, with the passes flag down though the once-only flag is up.
+	// 3. A half-made state, as after failures partway through start-up: one real bridge signature and one real
+	//    smear signature on device 1, and the shared passes left by real partial builds. (The passes are let go of
+	//    first, then made to fail on purpose: before a pass is made, after a pass has its root signature but no
+	//    pipeline, and after all twelve are made when the slot heaps cannot be. The last build is left for the
+	//    release below to clear.)
 	g_back_bridge = BackBridge{};
 	assert(back_objects());
 	g_back_bridge.write_signature.Reset();
@@ -182,13 +204,44 @@ static void test_device_lifecycle()
 	memset(g_smeared_like, 0, sizeof(g_smeared_like));
 	g_smear_tried = true;
 	assert(g_smear_signature != nullptr && lifecycle_on(g_smear_signature.Get(), device1.Get()));
-	for (int i = 2; i < 12; i++)
+	// The passes: let the complete set go, then make the real build fail at each of its points in turn.
+	pass_forget();
+	assert(pass_build_state() == PassBuildState::Untried && lifecycle_passes_absent(0, 12));
+	// (a) Before a pass is made: the passes before it remain complete, the rest were never made.
+	pass_test_fail("mask", PassTestFail::BeforeCompile);
+	assert(!pass_objects());
+	assert(pass_build_state() == PassBuildState::NotReady && lifecycle_passes_on(device1.Get(), 1) && lifecycle_passes_absent(1, 12));
+	// (The once-only build does not try again after a failure.)
+	assert(!pass_objects() && pass_build_state() == PassBuildState::NotReady && lifecycle_passes_on(device1.Get(), 1) && lifecycle_passes_absent(1, 12));
+	pass_forget();
+	assert(pass_build_state() == PassBuildState::Untried && lifecycle_passes_absent(0, 12));
+	// (b) After a pass's root signature is made but before its pipeline: the half-made pair is kept.
+	pass_test_fail("apart", PassTestFail::AfterSignature);
+	assert(!pass_objects());
+	assert(pass_build_state() == PassBuildState::NotReady && lifecycle_passes_on(device1.Get(), 2));
 	{
-		passes.signature[i]->Reset();
-		passes.pipeline[i]->Reset();
+		const PassObjects apart = pass_get(PassId::Apart);
+		assert(apart.signature != nullptr && lifecycle_on(apart.signature, device1.Get()) && apart.pipeline == nullptr);
 	}
-	g_passes = false;
-	assert(g_passes_tried && !g_passes && *passes.signature[0] != nullptr && *passes.signature[1] != nullptr && *passes.signature[2] == nullptr);
+	assert(lifecycle_passes_absent(3, 12));
+	pass_forget();
+	assert(pass_build_state() == PassBuildState::Untried && lifecycle_passes_absent(0, 12));
+	// (c) After all twelve are made, when the slot heaps cannot be made: every pass remains, the state is not ready.
+	// (std::addressof, not &: ComPtr's own & returns a proxy whose conversion to ComPtr* clears the pointer.)
+	pass_bind(PassHost{std::addressof(g_list_device), lifecycle_heaps_fail});
+	assert(!pass_objects());
+	pass_bind(PassHost{std::addressof(g_list_device), &pass_heaps});
+	assert(pass_build_state() == PassBuildState::NotReady && lifecycle_passes_on(device1.Get(), 12));
+	pass_forget();
+	assert(pass_build_state() == PassBuildState::Untried && lifecycle_passes_absent(0, 12));
+	// The last build fails after the gate's root signature and is left for the release to clear.
+	pass_test_fail("gate", PassTestFail::AfterSignature);
+	assert(!pass_objects());
+	assert(pass_build_state() == PassBuildState::NotReady && lifecycle_passes_on(device1.Get(), 5) && lifecycle_passes_absent(6, 12));
+	{
+		const PassObjects gate = pass_get(PassId::Gate);
+		assert(gate.signature != nullptr && lifecycle_on(gate.signature, device1.Get()) && gate.pipeline == nullptr);
+	}
 
 	puts("  device lifecycle 3: half-made state in place");
 
@@ -227,9 +280,8 @@ static void test_device_lifecycle()
 		assert(g_fence == nullptr && g_gate == nullptr && g_done == nullptr && g_sent_event == nullptr && g_watch_thread == nullptr && !g_watch_stop.load());
 		for (int i = 0; i < 4; i++)
 			assert(g_own[i].views == nullptr && g_own[i].buffer == nullptr && g_own[i].allocator == nullptr && g_own[i].map == nullptr && g_own[i].sent == 0);
-		for (int i = 0; i < 12; i++)
-			assert(*passes.signature[i] == nullptr && *passes.pipeline[i] == nullptr);
-		assert(!g_passes_tried && !g_passes);
+		assert(lifecycle_passes_absent(0, 12));
+		assert(pass_build_state() == PassBuildState::Untried);
 		assert(g_back_bridge.read_signature == nullptr && g_back_bridge.write_signature == nullptr);
 		assert(g_back_bridge.read_pipeline == nullptr && g_back_bridge.write_pipeline == nullptr && g_back_bridge.targets == nullptr);
 		for (int i = 0; i < 4; i++)
@@ -387,7 +439,7 @@ static void test_device_lifecycle()
 	puts("  device lifecycle 5c: own objects made on device 2, making passes");
 	assert(pass_objects());
 	puts("  device lifecycle 5d: passes made on device 2");
-	assert(g_passes_tried && g_passes);
+	assert(pass_build_state() == PassBuildState::Ready);
 	assert(g_list != nullptr && lifecycle_on(g_list.Get(), device2.Get()) && g_list_inside != nullptr);
 	for (int i = 0; i < 4; i++)
 	{
@@ -400,10 +452,7 @@ static void test_device_lifecycle()
 	assert(g_gate != nullptr && lifecycle_on(g_gate.Get(), device2.Get()));
 	assert(g_done != nullptr && g_sent_event != nullptr && g_watch_thread != nullptr);
 	for (int i = 0; i < 12; i++)
-	{
-		assert(*passes.signature[i] != nullptr && lifecycle_on(passes.signature[i]->Get(), device2.Get()));
-		assert(*passes.pipeline[i] != nullptr && lifecycle_on(passes.pipeline[i]->Get(), device2.Get()));
-	}
+		assert(lifecycle_pass_on(device2.Get(), i));
 	assert(g_list_device.Get() == device2.Get() && g_game_device.Get() == device2.Get() && g_device == device2.Get());
 	assert(g_over_thread != nullptr && !g_over_stop.load());
 	const uint64_t shown2 = g_over.shown.load();
@@ -437,7 +486,7 @@ static void test_device_lifecycle()
 	assert(cal_said_since(mark, "a device was destroyed that the add-on does not know"));
 	assert(g_list_device.Get() == list_before && g_game_device.Get() == game_before && g_device == device_before);
 	assert(g_list.Get() == object_before && g_watch_thread == thread_before && g_sent_event == event_before && g_done == done_before);
-	assert(g_fence != nullptr && g_gate != nullptr && *passes.signature[0] != nullptr && *passes.signature[11] != nullptr);
+	assert(g_fence != nullptr && g_gate != nullptr && lifecycle_pass(0).signature != nullptr && lifecycle_pass(11).signature != nullptr);
 	for (int i = 0; i < 4; i++)
 		assert(g_own[i].views != nullptr);
 	assert(g_over_thread != nullptr && g_over_queue != nullptr && g_over_test_chain.load() == chain2.Get());

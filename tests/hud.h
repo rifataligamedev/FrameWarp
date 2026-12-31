@@ -140,7 +140,8 @@ static void test_hud()
 		if (hdr)
 		{
 			// HUD RGB is deliberately out of gamut. Only its alpha belongs in the PQ path.
-			three_into_one(list.Get(), views.Get(), 0, g_pq_scene_signature.Get(), g_pq_scene_pipeline.Get(),
+			const PassObjects pq_scene_pass = pass_get(PassId::PqScene);
+			three_into_one(list.Get(), views.Get(), 0, pq_scene_pass.signature, pq_scene_pass.pipeline,
 				picture.Get(), g_hudless.copy.Get(), g_ui.copy.Get(), out.Get(), 8, 8);
 			copy(out.Get(), 0, false);
 			copy(g_ui.copy.Get(), 1, false);
@@ -150,7 +151,8 @@ static void test_hud()
 		{
 			ui_show_bare(list.Get(), shown.Get(), scene.Get(), REST);
 			move(shown.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, REST);
-			three_into_one(list.Get(), views.Get(), 0, g_last_signature.Get(), g_last_pipeline.Get(), picture.Get(),
+			const PassObjects last_pass = pass_get(PassId::Last);
+			three_into_one(list.Get(), views.Get(), 0, last_pass.signature, last_pass.pipeline, picture.Get(),
 				g_ui.copy.Get(), g_hudless.copy.Get(), out.Get(), 8, 8);
 			copy(shown.Get(), 0, false);
 			copy(out.Get(), 1, false);

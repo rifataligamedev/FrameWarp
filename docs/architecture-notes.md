@@ -439,7 +439,18 @@ reaches the add-on through `PassHost` (the card's `g_list_device` and the `pass_
 the presentation paths, the shader text and the root-signature layouts are unchanged; the look's codes pass and
 the HUD debug pass still live in `framewarp.cpp` and call `pass_compile` for the same recipe. The device lifecycle
 test's WARP checks still build all twelve, remake the slot heaps without touching the passes, and see them cleared
-on release. The line numbers in the tables are still the snapshot at `e5a1b24`.
+on release. Step 6 finished that encapsulation: the twelve root signatures, pipelines and the build state now live
+privately in `src/passes.cpp`, with one `PassBuildState` (Untried, NotReady or Ready) in place of `g_passes_tried`
+and `g_passes`, so an inconsistent pair of flags cannot exist. `passes.h` exposes `PassId`, `pass_get` (a pair of
+borrowed raw pointers, null again after `pass_forget`), `pass_build_state`, `pass_bind`, `pass_compile`,
+`pass_objects` and `pass_forget`; `framewarp.cpp` and the HUD test read the passes through `pass_get`. The device
+lifecycle test no longer reaches into the pass storage: it uses `pass_get`/`pass_build_state` and makes the real
+`pass_objects` fail partway through at three points, using a test-only hook (`FRAMEWARP_TEST_HOOKS`, defined only on
+the camera test's compile line and never in the add-on): before a pass is compiled, after its root signature is made
+but before its pipeline, and (by binding a failing slot-heap callback) after all twelve are made. The `PassHost`
+bindings in `AddonInit` and `install_test_host` now pass `std::addressof(g_list_device)`: `&g_list_device` selects
+`ComPtr`'s own `operator&`, whose conversion to `ComPtr*` clears the pointer. Shader text, pass order, dispatch,
+`pass_heaps` and release stage (d) are unchanged. The line numbers in the tables are still the snapshot at `e5a1b24`.
 
 | Stage | Line | What happens | On failure |
 |---|---|---|---|

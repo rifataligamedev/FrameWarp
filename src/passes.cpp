@@ -6,6 +6,7 @@
 #include <wrl/client.h>
 #include <cstdarg>
 #include <cstdio>
+#include <cstring>
 
 #include "passes.h"
 #include "host.h"
@@ -277,19 +278,69 @@ static const char LAST_SOURCE[] =
 	"	shown[id.xy] = float4(saturate(with.rgb + (1.0 - with.a) * (picture[id.xy].rgb - scene[id.xy].rgb)), 1.0);\n"
 	"}\n";
 
-ComPtr<ID3D12RootSignature> g_cover_signature, g_mask_signature, g_apart_signature, g_unhud_signature, g_swap_signature, g_last_signature;
-ComPtr<ID3D12PipelineState> g_cover_pipeline, g_mask_pipeline, g_apart_pipeline, g_unhud_pipeline, g_swap_pipeline, g_last_pipeline;
-ComPtr<ID3D12RootSignature> g_stretch_signature;
-ComPtr<ID3D12PipelineState> g_stretch_pipeline;
-ComPtr<ID3D12RootSignature> g_gate_signature, g_gate_cover_signature, g_full_scene_signature, g_layer_full_scene_signature;
-ComPtr<ID3D12PipelineState> g_gate_pipeline, g_gate_cover_pipeline, g_full_scene_pipeline, g_layer_full_scene_pipeline;
-ComPtr<ID3D12RootSignature> g_pq_scene_signature;
-ComPtr<ID3D12PipelineState> g_pq_scene_pipeline;
-bool g_passes_tried = false, g_passes = false;
+// One pass: its root signature and its pipeline state. Only this module touches them; other code reads the
+// borrowed pointers through pass_get.
+struct PassSlot
+{
+	ComPtr<ID3D12RootSignature> signature;
+	ComPtr<ID3D12PipelineState> pipeline;
+};
+static constexpr int PASS_COUNT = static_cast<int>(PassId::Count);
+static PassSlot g_passes[PASS_COUNT];
+// How far the once-only build has got. NotReady covers a failure partway through, which may have left passes made.
+static PassBuildState g_pass_build = PassBuildState::Untried;
+
+// What pass_compile needs for each of the twelve passes, in the order of PassId (and of the build).
+struct PassRecipe
+{
+	const char *name;
+	const char *source;
+	size_t size;
+	uint32_t reads;
+	bool numbers;
+};
+static const PassRecipe PASS_RECIPES[PASS_COUNT] = {
+	{"cover", COVER_SOURCE, sizeof(COVER_SOURCE) - 1, 2, false},
+	{"mask", MASK_SOURCE, sizeof(MASK_SOURCE) - 1, 1, true},
+	{"apart", APART_SOURCE, sizeof(APART_SOURCE) - 1, 2, false},
+	{"unhud", UNHUD_SOURCE, sizeof(UNHUD_SOURCE) - 1, 2, false},
+	{"stretch", STRETCH_SOURCE, sizeof(STRETCH_SOURCE) - 1, 1, true},
+	{"gate", GATE_SOURCE, sizeof(GATE_SOURCE) - 1, 2, false},
+	{"gate cover", GATE_COVER_SOURCE, sizeof(GATE_COVER_SOURCE) - 1, 3, false},
+	{"full scene", FULL_SCENE_SOURCE, sizeof(FULL_SCENE_SOURCE) - 1, 3, false},
+	{"layer full scene", LAYER_FULL_SCENE_SOURCE, sizeof(LAYER_FULL_SCENE_SOURCE) - 1, 4, false},
+	{"swap", SWAP_SOURCE, sizeof(SWAP_SOURCE) - 1, 3, false},
+	{"PQ scene", PQ_SCENE_SOURCE, sizeof(PQ_SCENE_SOURCE) - 1, 3, false},
+	{"last", LAST_SOURCE, sizeof(LAST_SOURCE) - 1, 3, false}};
+
+#ifdef FRAMEWARP_TEST_HOOKS
+// Test-only failure injection; see passes.h.
+static const char *g_test_fail_pass = nullptr;
+static PassTestFail g_test_fail_where = PassTestFail::BeforeCompile;
+
+void pass_test_fail(const char *pass, PassTestFail where)
+{
+	g_test_fail_pass = pass;
+	g_test_fail_where = where;
+}
+
+// True once, on the call for the named pass at the chosen point; the hook is then clear.
+static bool pass_test_fires(const char *name, PassTestFail where)
+{
+	if (g_test_fail_pass == nullptr || g_test_fail_where != where || name == nullptr || strcmp(g_test_fail_pass, name) != 0)
+		return false;
+	g_test_fail_pass = nullptr;
+	return true;
+}
+#endif
 
 bool pass_compile(const char *source, size_t size, const char *name, uint32_t reads, bool numbers, ComPtr<ID3D12RootSignature> &signature,
 	ComPtr<ID3D12PipelineState> &pipeline)
 {
+#ifdef FRAMEWARP_TEST_HOOKS
+	if (pass_test_fires(name, PassTestFail::BeforeCompile))
+		return false;
+#endif
 	ID3D12Device *device = pass_host.list_device->Get();
 	ComPtr<ID3DBlob> code, errors, blob;
 	if (FAILED(D3DCompile(source, size, name, nullptr, nullptr, "main", "cs_5_0", 0, 0, &code, &errors)))
@@ -317,62 +368,54 @@ bool pass_compile(const char *source, size_t size, const char *name, uint32_t re
 	if (FAILED(D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &errors)) ||
 		FAILED(device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&signature))))
 		return false;
+#ifdef FRAMEWARP_TEST_HOOKS
+	if (pass_test_fires(name, PassTestFail::AfterSignature))
+		return false;
+#endif
 	D3D12_COMPUTE_PIPELINE_STATE_DESC state = {};
 	state.pRootSignature = signature.Get();
 	state.CS = {code->GetBufferPointer(), code->GetBufferSize()};
 	return SUCCEEDED(device->CreateComputePipelineState(&state, IID_PPV_ARGS(&pipeline)));
 }
 
+PassObjects pass_get(PassId pass)
+{
+	const int index = static_cast<int>(pass);
+	if (index < 0 || index >= PASS_COUNT)
+		return {};
+	return PassObjects{g_passes[index].signature.Get(), g_passes[index].pipeline.Get()};
+}
+
+PassBuildState pass_build_state()
+{
+	return g_pass_build;
+}
+
 bool pass_objects()
 {
-	if (g_passes_tried)
-		return g_passes;
-	g_passes_tried = true;
-	if (!pass_compile(COVER_SOURCE, sizeof(COVER_SOURCE) - 1, "cover", 2, false, g_cover_signature, g_cover_pipeline) ||
-		!pass_compile(MASK_SOURCE, sizeof(MASK_SOURCE) - 1, "mask", 1, true, g_mask_signature, g_mask_pipeline) ||
-		!pass_compile(APART_SOURCE, sizeof(APART_SOURCE) - 1, "apart", 2, false, g_apart_signature, g_apart_pipeline) ||
-		!pass_compile(UNHUD_SOURCE, sizeof(UNHUD_SOURCE) - 1, "unhud", 2, false, g_unhud_signature, g_unhud_pipeline) ||
-		!pass_compile(STRETCH_SOURCE, sizeof(STRETCH_SOURCE) - 1, "stretch", 1, true, g_stretch_signature, g_stretch_pipeline) ||
-		!pass_compile(GATE_SOURCE, sizeof(GATE_SOURCE) - 1, "gate", 2, false, g_gate_signature, g_gate_pipeline) ||
-		!pass_compile(GATE_COVER_SOURCE, sizeof(GATE_COVER_SOURCE) - 1, "gate cover", 3, false, g_gate_cover_signature, g_gate_cover_pipeline) ||
-		!pass_compile(FULL_SCENE_SOURCE, sizeof(FULL_SCENE_SOURCE) - 1, "full scene", 3, false, g_full_scene_signature, g_full_scene_pipeline) ||
-		!pass_compile(LAYER_FULL_SCENE_SOURCE, sizeof(LAYER_FULL_SCENE_SOURCE) - 1, "layer full scene", 4, false, g_layer_full_scene_signature, g_layer_full_scene_pipeline) ||
-		!pass_compile(SWAP_SOURCE, sizeof(SWAP_SOURCE) - 1, "swap", 3, false, g_swap_signature, g_swap_pipeline) ||
-		!pass_compile(PQ_SCENE_SOURCE, sizeof(PQ_SCENE_SOURCE) - 1, "PQ scene", 3, false, g_pq_scene_signature, g_pq_scene_pipeline) ||
-		!pass_compile(LAST_SOURCE, sizeof(LAST_SOURCE) - 1, "last", 3, false, g_last_signature, g_last_pipeline))
-		return false;
+	if (g_pass_build != PassBuildState::Untried)
+		return g_pass_build == PassBuildState::Ready;
+	g_pass_build = PassBuildState::NotReady;
+	for (int i = 0; i < PASS_COUNT; i++)
+	{
+		const PassRecipe &recipe = PASS_RECIPES[i];
+		PassSlot &pass = g_passes[i];
+		if (!pass_compile(recipe.source, recipe.size, recipe.name, recipe.reads, recipe.numbers, pass.signature, pass.pipeline))
+			return false;
+	}
 	if (pass_host.make_heaps == nullptr || !pass_host.make_heaps())
 		return false;
-	g_passes = true;
+	g_pass_build = PassBuildState::Ready;
 	say("Frame Warp: the add-on's own passes (the HUD's cover, the gun's mask) are ready");
 	return true;
 }
 
 void pass_forget()
 {
-	g_cover_signature.Reset();
-	g_cover_pipeline.Reset();
-	g_mask_signature.Reset();
-	g_mask_pipeline.Reset();
-	g_apart_signature.Reset();
-	g_apart_pipeline.Reset();
-	g_unhud_signature.Reset();
-	g_unhud_pipeline.Reset();
-	g_stretch_signature.Reset();
-	g_stretch_pipeline.Reset();
-	g_gate_signature.Reset();
-	g_gate_pipeline.Reset();
-	g_gate_cover_signature.Reset();
-	g_gate_cover_pipeline.Reset();
-	g_full_scene_signature.Reset();
-	g_full_scene_pipeline.Reset();
-	g_layer_full_scene_signature.Reset();
-	g_layer_full_scene_pipeline.Reset();
-	g_swap_signature.Reset();
-	g_swap_pipeline.Reset();
-	g_pq_scene_signature.Reset();
-	g_pq_scene_pipeline.Reset();
-	g_last_signature.Reset();
-	g_last_pipeline.Reset();
-	g_passes_tried = g_passes = false;
+	for (PassSlot &pass : g_passes)
+	{
+		pass.signature.Reset();
+		pass.pipeline.Reset();
+	}
+	g_pass_build = PassBuildState::Untried;
 }

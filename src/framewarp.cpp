@@ -5476,6 +5476,7 @@ static bool cover_objects(uint64_t width, uint32_t height)
 // On `list`: the cover from the frame with the HUD and the frame without it.
 static void work_out_cover(ID3D12GraphicsCommandList *list, Own &own, ID3D12Resource *shown, ID3D12Resource *scene, uint32_t width, uint32_t height)
 {
+	const PassObjects cover_pass = pass_get(PassId::Cover);
 	ID3D12Device *device = g_list_device.Get();
 	const uint32_t step = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
 	D3D12_CPU_DESCRIPTOR_HANDLE at = own.views->GetCPUDescriptorHandleForHeapStart();
@@ -5486,8 +5487,8 @@ static void work_out_cover(ID3D12GraphicsCommandList *list, Own &own, ID3D12Reso
 	device->CreateUnorderedAccessView(g_cover.Get(), nullptr, nullptr, at);
 	ID3D12DescriptorHeap *heaps[] = {own.views.Get()};
 	list->SetDescriptorHeaps(1, heaps);
-	list->SetComputeRootSignature(g_cover_signature.Get());
-	list->SetPipelineState(g_cover_pipeline.Get());
+	list->SetComputeRootSignature(cover_pass.signature);
+	list->SetPipelineState(cover_pass.pipeline);
 	list->SetComputeRootDescriptorTable(0, own.views->GetGPUDescriptorHandleForHeapStart());
 	D3D12_RESOURCE_BARRIER barrier = transition(g_cover.Get(), REST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
 	list->ResourceBarrier(1, &barrier);
@@ -5559,6 +5560,7 @@ static bool stretch_into(ID3D12GraphicsCommandList *list, Own &own, ID3D12Resour
 {
 	if (!pass_objects())
 		return false;
+	const PassObjects stretch_pass = pass_get(PassId::Stretch);
 	const D3D12_RESOURCE_DESC dest = into->GetDesc();
 	if (dest.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || dest.SampleDesc.Count != 1)
 		return false;
@@ -5579,8 +5581,8 @@ static bool stretch_into(ID3D12GraphicsCommandList *list, Own &own, ID3D12Resour
 	table.ptr += 29ull * step;
 	ID3D12DescriptorHeap *heaps[] = {own.views.Get()};
 	list->SetDescriptorHeaps(1, heaps);
-	list->SetComputeRootSignature(g_stretch_signature.Get());
-	list->SetPipelineState(g_stretch_pipeline.Get());
+	list->SetComputeRootSignature(stretch_pass.signature);
+	list->SetPipelineState(stretch_pass.pipeline);
 	list->SetComputeRootDescriptorTable(0, table);
 	const float how[2] = {from_width, from_height};
 	list->SetComputeRoot32BitConstants(1, 2, how, 0);
@@ -5902,6 +5904,7 @@ static bool work_out_stretched(ID3D12GraphicsCommandList *list, Own &own, ID3D12
 	list->SetDescriptorHeaps(1, heaps);
 	// (The gate, at the small picture's size: slot 20, reads at 20 and 21, writes at 22.)
 	{
+		const PassObjects gate_pass = pass_get(PassId::Gate);
 		D3D12_CPU_DESCRIPTOR_HANDLE at = start;
 		at.ptr += 20ull * step;
 		device->CreateShaderResourceView(shown, nullptr, at);
@@ -5918,8 +5921,8 @@ static bool work_out_stretched(ID3D12GraphicsCommandList *list, Own &own, ID3D12
 		device->CreateUnorderedAccessView(g_cover_gate.Get(), nullptr, nullptr, at);
 		D3D12_GPU_DESCRIPTOR_HANDLE table = begin;
 		table.ptr += 20ull * step;
-		list->SetComputeRootSignature(g_gate_signature.Get());
-		list->SetPipelineState(g_gate_pipeline.Get());
+		list->SetComputeRootSignature(gate_pass.signature);
+		list->SetPipelineState(gate_pass.pipeline);
 		list->SetComputeRootDescriptorTable(0, table);
 		D3D12_RESOURCE_BARRIER barrier = transition(g_cover_gate.Get(), REST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
 		list->ResourceBarrier(1, &barrier);
@@ -5929,6 +5932,7 @@ static bool work_out_stretched(ID3D12GraphicsCommandList *list, Own &own, ID3D12
 	}
 	// (The cover at the frame's size: slot 32, reads at 32, 33 and 34, the cover at 35.)
 	{
+		const PassObjects gate_cover_pass = pass_get(PassId::GateCover);
 		D3D12_CPU_DESCRIPTOR_HANDLE at = start;
 		at.ptr += 32ull * step;
 		device->CreateShaderResourceView(shown, nullptr, at);
@@ -5940,8 +5944,8 @@ static bool work_out_stretched(ID3D12GraphicsCommandList *list, Own &own, ID3D12
 		device->CreateUnorderedAccessView(g_cover.Get(), nullptr, nullptr, at);
 		D3D12_GPU_DESCRIPTOR_HANDLE table = begin;
 		table.ptr += 32ull * step;
-		list->SetComputeRootSignature(g_gate_cover_signature.Get());
-		list->SetPipelineState(g_gate_cover_pipeline.Get());
+		list->SetComputeRootSignature(gate_cover_pass.signature);
+		list->SetPipelineState(gate_cover_pass.pipeline);
 		list->SetComputeRootDescriptorTable(0, table);
 		D3D12_RESOURCE_BARRIER barrier = transition(g_cover.Get(), REST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
 		list->ResourceBarrier(1, &barrier);
@@ -5965,8 +5969,9 @@ static bool work_out_stretched(ID3D12GraphicsCommandList *list, Own &own, ID3D12
 			at.ptr += step;
 		}
 		device->CreateUnorderedAccessView(g_scene_full.Get(), nullptr, nullptr, at);
-		list->SetComputeRootSignature(layer != nullptr ? g_layer_full_scene_signature.Get() : g_full_scene_signature.Get());
-		list->SetPipelineState(layer != nullptr ? g_layer_full_scene_pipeline.Get() : g_full_scene_pipeline.Get());
+		const PassObjects full_scene_pass = pass_get(layer != nullptr ? PassId::LayerFullScene : PassId::FullScene);
+		list->SetComputeRootSignature(full_scene_pass.signature);
+		list->SetPipelineState(full_scene_pass.pipeline);
 		list->SetComputeRootDescriptorTable(0, table);
 		D3D12_RESOURCE_BARRIER barrier = transition(g_scene_full.Get(), REST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
 		list->ResourceBarrier(1, &barrier);
@@ -6344,6 +6349,7 @@ static bool work_out_mask(ID3D12GraphicsCommandList *list, Own &own, ID3D12Resou
 {
 	if (!pass_objects())
 		return false;
+	const PassObjects mask_pass = pass_get(PassId::Mask);
 	const D3D12_RESOURCE_DESC desc = depth->GetDesc();
 	if (!mask_depth_format(desc.Format))
 		return false;
@@ -6375,8 +6381,8 @@ static bool work_out_mask(ID3D12GraphicsCommandList *list, Own &own, ID3D12Resou
 	table.ptr += 3ull * step;
 	ID3D12DescriptorHeap *heaps[] = {own.views.Get()};
 	list->SetDescriptorHeaps(1, heaps);
-	list->SetComputeRootSignature(g_mask_signature.Get());
-	list->SetPipelineState(g_mask_pipeline.Get());
+	list->SetComputeRootSignature(mask_pass.signature);
+	list->SetPipelineState(mask_pass.pipeline);
 	list->SetComputeRootDescriptorTable(0, table);
 	const float how[2] = {nearest, inverted ? 1.0f : 0.0f};
 	list->SetComputeRoot32BitConstants(1, 2, how, 0);
@@ -10930,17 +10936,19 @@ static void warp_at_present(reshade::api::command_queue *queue, reshade::api::sw
 		// (The cover: worked out; or the game's own layer of this frame, kept as it is.)
 		if (fg >= 2 && fg_hud_objects(written, desc.Width, desc.Height))
 		{
-			two_into_one(list, own, 5, g_apart_signature.Get(), g_apart_pipeline.Get(), g_colour.Get(), scene.Get(), g_fg_apart.Get(), in.width, in.height);
+			const PassObjects apart_pass = pass_get(PassId::Apart), cover_pass = pass_get(PassId::Cover);
+			two_into_one(list, own, 5, apart_pass.signature, apart_pass.pipeline, g_colour.Get(), scene.Get(), g_fg_apart.Get(), in.width, in.height);
 			if (worked_out)
-				two_into_one(list, own, 8, g_cover_signature.Get(), g_cover_pipeline.Get(), g_colour.Get(), scene.Get(), g_fg_cover.Get(), in.width, in.height);
+				two_into_one(list, own, 8, cover_pass.signature, cover_pass.pipeline, g_colour.Get(), scene.Get(), g_fg_cover.Get(), in.width, in.height);
 			g_fg_layer = worked_out ? nullptr : hud_layer;
 			g_fg_apart_of = index;
 		}
 	}
 	else if (swap)
 	{
-		three_into_one(list, own.views.Get(), 24, pq ? g_pq_scene_signature.Get() : g_swap_signature.Get(),
-			pq ? g_pq_scene_pipeline.Get() : g_swap_pipeline.Get(), g_colour.Get(), near_scene.Get(), near_layer.Get(), g_fg_scene.Get(), in.width, in.height);
+		const PassObjects swap_pass = pass_get(pq ? PassId::PqScene : PassId::Swap);
+		three_into_one(list, own.views.Get(), 24, swap_pass.signature, swap_pass.pipeline,
+			g_colour.Get(), near_scene.Get(), near_layer.Get(), g_fg_scene.Get(), in.width, in.height);
 		in.backbuffer = g_colour.Get();
 		in.colour = g_fg_scene.Get();
 		in.uiColorAlpha = near_layer.Get();
@@ -10953,7 +10961,8 @@ static void warp_at_present(reshade::api::command_queue *queue, reshade::api::sw
 	}
 	else if (unhud)
 	{
-		two_into_one(list, own, 11, g_unhud_signature.Get(), g_unhud_pipeline.Get(), g_colour.Get(), g_fg_apart.Get(), g_fg_scene.Get(), in.width, in.height);
+		const PassObjects unhud_pass = pass_get(PassId::Unhud);
+		two_into_one(list, own, 11, unhud_pass.signature, unhud_pass.pipeline, g_colour.Get(), g_fg_apart.Get(), g_fg_scene.Get(), in.width, in.height);
 		in.backbuffer = g_colour.Get();
 		in.colour = g_fg_scene.Get();
 		in.uiColorAlpha = g_fg_layer != nullptr ? g_fg_layer.Get() : g_fg_cover.Get();
@@ -11414,7 +11423,8 @@ static void hud_last(reshade::api::command_queue *queue, reshade::api::swapchain
 	barriers[0] = transition(back, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
 	barriers[1] = transition(g_bare_in.Get(), D3D12_RESOURCE_STATE_COPY_DEST, REST);
 	list->ResourceBarrier(2, barriers);
-	three_into_one(list, g_bare_views[slot].Get(), 0, g_last_signature.Get(), g_last_pipeline.Get(), g_bare_in.Get(), layer.Get(), scene.Get(), g_bare_out.Get(),
+	const PassObjects last_pass = pass_get(PassId::Last);
+	three_into_one(list, g_bare_views[slot].Get(), 0, last_pass.signature, last_pass.pipeline, g_bare_in.Get(), layer.Get(), scene.Get(), g_bare_out.Get(),
 		static_cast<uint32_t>(desc.Width), desc.Height);
 	D3D12_RESOURCE_BARRIER out = transition(g_bare_out.Get(), REST, D3D12_RESOURCE_STATE_COPY_SOURCE);
 	list->ResourceBarrier(1, &out);
@@ -13674,7 +13684,8 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE addon_module, HMODULE re
 	// and barrier helper through this binding.
 	calibration_bind(CalibrationHost{&g_list_device, &g_fence, &g_generic_auto, &g_generic_turn, &now_us, &transition});
 	// The shared passes (passes.cpp) are made on this device and ask for the slot heaps through this binding.
-	pass_bind(PassHost{&g_list_device, &pass_heaps});
+	// (std::addressof, not &: ComPtr's own & returns a proxy whose conversion to ComPtr* clears the pointer.)
+	pass_bind(PassHost{std::addressof(g_list_device), &pass_heaps});
 	reshade::register_event<reshade::addon_event::init_swapchain>(on_init_swapchain);
 	reshade::register_event<reshade::addon_event::destroy_swapchain>(on_destroy_swapchain);
 	reshade::register_event<reshade::addon_event::destroy_device>(on_destroy_device);
