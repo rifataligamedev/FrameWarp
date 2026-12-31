@@ -182,17 +182,17 @@ static void test_device_lifecycle()
 	//    first, then made to fail on purpose: before a pass is made, after a pass has its root signature but no
 	//    pipeline, and after all twelve are made when the slot heaps cannot be. The last build is left for the
 	//    release below to clear.)
-	g_back_bridge = BackBridge{};
+	back_forget();
 	assert(back_objects());
-	g_back_bridge.write_signature.Reset();
-	g_back_bridge.read_pipeline.Reset();
-	g_back_bridge.write_pipeline.Reset();
-	for (ComPtr<ID3D12DescriptorHeap> &views : g_back_bridge.views)
-		views.Reset();
-	g_back_bridge.targets.Reset();
-	g_back_bridge.tried = true;
-	g_back_bridge.ready = false;
-	assert(g_back_bridge.read_signature != nullptr && lifecycle_on(g_back_bridge.read_signature.Get(), device1.Get()));
+	assert(back_build_state() == BackBridgeState::Ready);
+	{
+		const BackBridgeObjects bridge = back_get();
+		assert(bridge.read_signature != nullptr && lifecycle_on(bridge.read_signature, device1.Get()));
+		assert(bridge.write_signature != nullptr && lifecycle_on(bridge.write_signature, device1.Get()));
+		assert(bridge.read_pipeline != nullptr && bridge.write_pipeline != nullptr && bridge.targets != nullptr);
+		for (int i = 0; i < 4; i++)
+			assert(bridge.views[i] != nullptr && lifecycle_on(bridge.views[i], device1.Get()));
+	}
 	g_smear_signature.Reset();
 	g_smear_pipeline.Reset();
 	g_smeared.Reset();
@@ -289,11 +289,14 @@ static void test_device_lifecycle()
 			assert(g_own[i].views == nullptr && g_own[i].buffer == nullptr && g_own[i].allocator == nullptr && g_own[i].map == nullptr && g_own[i].sent == 0);
 		assert(lifecycle_passes_absent(0, 12));
 		assert(pass_build_state() == PassBuildState::Untried);
-		assert(g_back_bridge.read_signature == nullptr && g_back_bridge.write_signature == nullptr);
-		assert(g_back_bridge.read_pipeline == nullptr && g_back_bridge.write_pipeline == nullptr && g_back_bridge.targets == nullptr);
-		for (int i = 0; i < 4; i++)
-			assert(g_back_bridge.views[i] == nullptr);
-		assert(!g_back_bridge.tried && !g_back_bridge.ready);
+		{
+			const BackBridgeObjects bridge = back_get();
+			assert(bridge.read_signature == nullptr && bridge.write_signature == nullptr);
+			assert(bridge.read_pipeline == nullptr && bridge.write_pipeline == nullptr && bridge.targets == nullptr);
+			for (int i = 0; i < 4; i++)
+				assert(bridge.views[i] == nullptr);
+		}
+		assert(back_build_state() == BackBridgeState::Untried);
 		assert(g_smear_signature == nullptr && g_smear_pipeline == nullptr && g_smeared == nullptr && !g_smear_tried);
 		for (int i = 0; i < 3; i++)
 			assert(g_smeared_like[i] == 0);

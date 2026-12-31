@@ -1176,7 +1176,7 @@ static void test_bgra_back_buffer()
 		assert(colour);
 
 		// Read the BGRA buffer into the RGBA picture, then the picture out to bytes.
-		back_to_colour(gpu.list.Get(), g_back_bridge.views[0].Get(), colour.Get(), back.Get(), W, H, D3D12_RESOURCE_STATE_PRESENT);
+		back_to_colour(gpu.list.Get(), back_get().views[0], colour.Get(), back.Get(), W, H, D3D12_RESOURCE_STATE_PRESENT);
 		barrier = transition(colour.Get(), REST, D3D12_RESOURCE_STATE_COPY_SOURCE);
 		gpu.list->ResourceBarrier(1, &barrier);
 		cal_show_messages(gpu.device.Get());
@@ -1228,7 +1228,7 @@ static void test_bgra_back_buffer()
 		assert(got == rgba);
 	}
 
-	g_back_bridge = BackBridge{};
+	back_forget();
 	g_list_device.Reset();
 	g_device = nullptr;
 	puts("PASS BGRA back buffer bridge on WARP: a BGRA_UNORM and a BGRA_SRGB buffer are read into an RGBA picture and written back texel for texel, stored values unchanged");

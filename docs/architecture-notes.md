@@ -464,6 +464,22 @@ map before the release and checks it is empty afterwards. The release log line n
 used only by the look's codes pass) and the release stage order are unchanged. The line numbers in the tables are
 still the snapshot at `e5a1b24`.
 
+Step 8 began the D3D12 resource-group extraction with the BGRA back bridge, the smallest group that owns its
+resources outright. Its shader sources, comments, root signatures, pipelines, view heaps, render-target heap,
+`BackBridge` storage, build state (`tried`/`ready`), once-only build (`back_objects`) and the two helpers that
+use them (`back_to_colour`, the static `colour_to_back` and `put_on_back`) moved from `framewarp.cpp` into
+`src/back_bridge.cpp` and `src/back_bridge.h`. The shader text and root-signature layouts are copied verbatim.
+`back_bridge.h` exposes `BackBridgeState`, `BackBridgeObjects`, `back_get` (borrowed raw pointers), `back_build_state`,
+`back_objects`, `back_forget` and `back_bind`; `BackBridgeHost` carries only the card's device, so the module
+reaches the rest of the add-on through a binding made in `AddonInit` and `install_test_host` with
+`std::addressof(g_list_device)`. Release stage (e) stays in the same place and now calls `back_forget()`, which
+resets the group's storage and build state as `g_back_bridge = BackBridge{}` did before. `bgra_format`,
+`picture_format` and the present paths stay in `framewarp.cpp`. The lifecycle test no longer writes the bridge's
+internals: it builds the real bridge on the WARP device, checks the borrowed object snapshot and `Ready`, and after
+release checks the snapshot is empty and the state is `Untried`. The BGRA bridge test reads its view through
+`back_get()` and releases with `back_forget()`. `src/back_bridge.cpp` is on all four compile lines (the two add-on
+builds and the two camera-test builds).
+
 | Stage | Line | What happens | On failure |
 |---|---|---|---|
 | (0) | 13999 | Stop `over_thread` with `over_thread_stop(retry ? 0 : stop_ms)` (`OVER_STOP_MS`, or the test override `g_over_test_stop_ms` when `g_over_test`) | Log once, `release_mark_pending(native)`, return false |

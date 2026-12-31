@@ -73,6 +73,8 @@ static void install_test_host()
 	// The shared passes (src/passes.cpp) are made on this device and ask for the slot heaps through this binding.
 	// (std::addressof, not &: ComPtr's own & returns a proxy whose conversion to ComPtr* clears the pointer.)
 	pass_bind(PassHost{std::addressof(g_list_device), &pass_heaps});
+	// The BGRA back bridge (src/back_bridge.cpp) is made on this device.
+	back_bind(BackBridgeHost{std::addressof(g_list_device)});
 }
 // The add-on's use of base_cap: the limiter off by default and the Streamline Reflex lookup and sleep wrapper.
 // (The pure limiter tests, tests/base_cap_tests.h, run in build\logic_test.exe.)
