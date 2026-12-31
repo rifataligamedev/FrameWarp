@@ -114,6 +114,7 @@
 #include "depth_copies.h"
 #include "layer_objects.h"
 #include "device_record.h"
+#include "descriptor_layout.h"
 #pragma comment(lib, "gdi32.lib")
 #pragma comment(lib, "dwmapi.lib")
 
@@ -5065,14 +5066,11 @@ static bool pass_heaps()
 	for (uint32_t i = 0; i < 4; i++)
 	{
 		Own &own = *watcher_own(i);
-		// (Three for the cover's pass, two for the mask's, and three each for the three passes of frame generation's HUD.)
+		// (One named range per dispatch site; the layout of the heap and the compile-time overlap checks are in
+		// descriptor_layout.h.)
 		D3D12_DESCRIPTOR_HEAP_DESC heap = {};
 		heap.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-		// (And for the black view: three for the picture of places, seven for the picture shown. Then four for the
-		// step that puts the game's frame under the HUD of a made picture, and three for the edge's smear.)
-		// (Then three at 20 for the gate, four at 32 for the gate's cover, four at 36 for the picture to warp, and
-		// five at 40 for the picture to warp with the game's own HUD layer.)
-		heap.NumDescriptors = 48;
+		heap.NumDescriptors = warp_views::heap_size;
 		heap.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
 		if (FAILED(device_list()->CreateDescriptorHeap(&heap, IID_PPV_ARGS(&own.views))))
 			return false;
@@ -5096,16 +5094,19 @@ static void work_out_cover(ID3D12GraphicsCommandList *list, Own &own, ID3D12Reso
 	ID3D12Device *device = device_list();
 	const uint32_t step = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
 	D3D12_CPU_DESCRIPTOR_HANDLE at = own.views->GetCPUDescriptorHandleForHeapStart();
+	at.ptr += static_cast<uint64_t>(warp_views::cover.first) * step;
 	device->CreateShaderResourceView(shown, nullptr, at);
 	at.ptr += step;
 	device->CreateShaderResourceView(scene, nullptr, at);
 	at.ptr += step;
 	device->CreateUnorderedAccessView(g_cover.Get(), nullptr, nullptr, at);
+	D3D12_GPU_DESCRIPTOR_HANDLE table = own.views->GetGPUDescriptorHandleForHeapStart();
+	table.ptr += static_cast<uint64_t>(warp_views::cover.first) * step;
 	ID3D12DescriptorHeap *heaps[] = {own.views.Get()};
 	list->SetDescriptorHeaps(1, heaps);
 	list->SetComputeRootSignature(cover_pass.signature);
 	list->SetPipelineState(cover_pass.pipeline);
-	list->SetComputeRootDescriptorTable(0, own.views->GetGPUDescriptorHandleForHeapStart());
+	list->SetComputeRootDescriptorTable(0, table);
 	D3D12_RESOURCE_BARRIER barrier = transition(g_cover.Get(), REST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
 	list->ResourceBarrier(1, &barrier);
 	list->Dispatch((width + 7) / 8, (height + 7) / 8, 1);
@@ -5113,7 +5114,8 @@ static void work_out_cover(ID3D12GraphicsCommandList *list, Own &own, ID3D12Reso
 	list->ResourceBarrier(1, &barrier);
 }
 
-// On `list`: a pass that reads two pictures and writes a third, its views at `slot` of the heap.
+// On `list`: a pass that reads two pictures and writes a third, its views at `slot` of the heap (the first
+// descriptor of one of the warp_views ranges at the call sites on the slot's own heap).
 static void two_into_one(ID3D12GraphicsCommandList *list, Own &own, uint32_t slot, ID3D12RootSignature *signature, ID3D12PipelineState *pipeline,
 	ID3D12Resource *first, ID3D12Resource *second, ID3D12Resource *into, uint32_t width, uint32_t height)
 {
@@ -5170,7 +5172,7 @@ static void three_into_one(ID3D12GraphicsCommandList *list, ID3D12DescriptorHeap
 
 // On `list`: the game's picture (`from`, format `fmt`) stretched into `into` (a picture the back buffer's size).
 // For a game that hands the picture without its HUD over at another size than the buffer it is shown in. The
-// game's picture is in the state the game said (`state`), and is left in it. Its views at slot 29 of the heap.
+// game's picture is in the state the game said (`state`), and is left in it. Its views are at warp_views::stretch.
 static bool stretch_into(ID3D12GraphicsCommandList *list, Own &own, ID3D12Resource *into, ID3D12Resource *from, DXGI_FORMAT fmt,
 	float from_width, float from_height, uint32_t state)
 {
@@ -5183,7 +5185,7 @@ static bool stretch_into(ID3D12GraphicsCommandList *list, Own &own, ID3D12Resour
 	ID3D12Device *device = device_list();
 	const uint32_t step = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
 	D3D12_CPU_DESCRIPTOR_HANDLE at = own.views->GetCPUDescriptorHandleForHeapStart();
-	at.ptr += 29ull * step;
+	at.ptr += static_cast<uint64_t>(warp_views::stretch.first) * step;
 	// (The game's picture may be typeless: the view names the format it is read as.)
 	D3D12_SHADER_RESOURCE_VIEW_DESC read = {};
 	read.Format = fmt;
@@ -5194,7 +5196,7 @@ static bool stretch_into(ID3D12GraphicsCommandList *list, Own &own, ID3D12Resour
 	at.ptr += step;
 	device->CreateUnorderedAccessView(into, nullptr, nullptr, at);
 	D3D12_GPU_DESCRIPTOR_HANDLE table = own.views->GetGPUDescriptorHandleForHeapStart();
-	table.ptr += 29ull * step;
+	table.ptr += static_cast<uint64_t>(warp_views::stretch.first) * step;
 	ID3D12DescriptorHeap *heaps[] = {own.views.Get()};
 	list->SetDescriptorHeaps(1, heaps);
 	list->SetComputeRootSignature(stretch_pass.signature);
@@ -5296,11 +5298,11 @@ static bool work_out_stretched(ID3D12GraphicsCommandList *list, Own &own, ID3D12
 	D3D12_GPU_DESCRIPTOR_HANDLE begin = own.views->GetGPUDescriptorHandleForHeapStart();
 	ID3D12DescriptorHeap *heaps[] = {own.views.Get()};
 	list->SetDescriptorHeaps(1, heaps);
-	// (The gate, at the small picture's size: slot 20, reads at 20 and 21, writes at 22.)
+	// (The gate, at the small picture's size: warp_views::cover_gate, reads first and second, writes third.)
 	{
 		const PassObjects gate_pass = pass_get(PassId::Gate);
 		D3D12_CPU_DESCRIPTOR_HANDLE at = start;
-		at.ptr += 20ull * step;
+		at.ptr += static_cast<uint64_t>(warp_views::cover_gate.first) * step;
 		device->CreateShaderResourceView(shown, nullptr, at);
 		at.ptr += step;
 		// (The game's picture may be typeless (format 90): the view names the format it is read as, as in stretch_into.
@@ -5314,7 +5316,7 @@ static bool work_out_stretched(ID3D12GraphicsCommandList *list, Own &own, ID3D12
 		at.ptr += step;
 		device->CreateUnorderedAccessView(g_cover_gate.Get(), nullptr, nullptr, at);
 		D3D12_GPU_DESCRIPTOR_HANDLE table = begin;
-		table.ptr += 20ull * step;
+		table.ptr += static_cast<uint64_t>(warp_views::cover_gate.first) * step;
 		list->SetComputeRootSignature(gate_pass.signature);
 		list->SetPipelineState(gate_pass.pipeline);
 		list->SetComputeRootDescriptorTable(0, table);
@@ -5324,11 +5326,11 @@ static bool work_out_stretched(ID3D12GraphicsCommandList *list, Own &own, ID3D12
 		barrier = transition(g_cover_gate.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, REST);
 		list->ResourceBarrier(1, &barrier);
 	}
-	// (The cover at the frame's size: slot 32, reads at 32, 33 and 34, the cover at 35.)
+	// (The cover at the frame's size: warp_views::gate_cover, three reads then the cover.)
 	{
 		const PassObjects gate_cover_pass = pass_get(PassId::GateCover);
 		D3D12_CPU_DESCRIPTOR_HANDLE at = start;
-		at.ptr += 32ull * step;
+		at.ptr += static_cast<uint64_t>(warp_views::gate_cover.first) * step;
 		device->CreateShaderResourceView(shown, nullptr, at);
 		at.ptr += step;
 		device->CreateShaderResourceView(scene, nullptr, at);
@@ -5337,7 +5339,7 @@ static bool work_out_stretched(ID3D12GraphicsCommandList *list, Own &own, ID3D12
 		at.ptr += step;
 		device->CreateUnorderedAccessView(g_cover.Get(), nullptr, nullptr, at);
 		D3D12_GPU_DESCRIPTOR_HANDLE table = begin;
-		table.ptr += 32ull * step;
+		table.ptr += static_cast<uint64_t>(warp_views::gate_cover.first) * step;
 		list->SetComputeRootSignature(gate_cover_pass.signature);
 		list->SetPipelineState(gate_cover_pass.pipeline);
 		list->SetComputeRootDescriptorTable(0, table);
@@ -5347,14 +5349,14 @@ static bool work_out_stretched(ID3D12GraphicsCommandList *list, Own &own, ID3D12
 		barrier = transition(g_cover.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, REST);
 		list->ResourceBarrier(1, &barrier);
 	}
-	// (The picture to warp at the frame's size: slot 36, reads at 36, 37 and 38, writes at 39. With the game's own HUD
-	// layer: slot 40, reads at 40, 41, 42 and 43, writes at 44.)
+	// (The picture to warp at the frame's size: warp_views::full_scene, three reads then the write. With the game's
+	// own HUD layer: warp_views::layer_full_scene, four reads then the write.)
 	{
 		D3D12_CPU_DESCRIPTOR_HANDLE at = start;
 		D3D12_GPU_DESCRIPTOR_HANDLE table = begin;
-		const uint32_t slot = layer != nullptr ? 40u : 36u;
-		at.ptr += static_cast<uint64_t>(slot) * step;
-		table.ptr += static_cast<uint64_t>(slot) * step;
+		const uint32_t first = layer != nullptr ? warp_views::layer_full_scene.first : warp_views::full_scene.first;
+		at.ptr += static_cast<uint64_t>(first) * step;
+		table.ptr += static_cast<uint64_t>(first) * step;
 		for (ID3D12Resource *read : {shown, scene, g_cover.Get(), layer})
 		{
 			if (read == nullptr)
@@ -5572,7 +5574,7 @@ static void rebuild(ID3D12GraphicsCommandList *list, Own &own, const WarpInputs 
 	const bool hud = shown != nullptr && cover != nullptr;
 	ID3D12Resource *const reads[6] = {in.output, picture, hud ? shown : picture, hud ? cover : picture, in.depth, in.noWarpMask != nullptr ? in.noWarpMask : in.depth};
 	D3D12_CPU_DESCRIPTOR_HANDLE at = own.views->GetCPUDescriptorHandleForHeapStart();
-	at.ptr += 17ull * step;
+	at.ptr += static_cast<uint64_t>(warp_views::look.first) * step;
 	for (ID3D12Resource *one : reads)
 	{
 		device->CreateShaderResourceView(one, nullptr, at);
@@ -5580,7 +5582,7 @@ static void rebuild(ID3D12GraphicsCommandList *list, Own &own, const WarpInputs 
 	}
 	device->CreateUnorderedAccessView(g_look.Get(), nullptr, nullptr, at);
 	D3D12_GPU_DESCRIPTOR_HANDLE table = own.views->GetGPUDescriptorHandleForHeapStart();
-	table.ptr += 17ull * step;
+	table.ptr += static_cast<uint64_t>(warp_views::look.first) * step;
 	ID3D12DescriptorHeap *heaps[] = {own.views.Get()};
 	list->SetDescriptorHeaps(1, heaps);
 	list->SetComputeRootSignature(g_look_signature.Get());
@@ -5678,12 +5680,12 @@ static bool work_out_mask(ID3D12GraphicsCommandList *list, Own &own, ID3D12Resou
 	ID3D12Device *device = device_list();
 	const uint32_t step = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
 	D3D12_CPU_DESCRIPTOR_HANDLE at = own.views->GetCPUDescriptorHandleForHeapStart();
-	at.ptr += 3ull * step;
+	at.ptr += static_cast<uint64_t>(warp_views::mask.first) * step;
 	device->CreateShaderResourceView(depth, nullptr, at);
 	at.ptr += step;
 	device->CreateUnorderedAccessView(g_mask.Get(), nullptr, nullptr, at);
 	D3D12_GPU_DESCRIPTOR_HANDLE table = own.views->GetGPUDescriptorHandleForHeapStart();
-	table.ptr += 3ull * step;
+	table.ptr += static_cast<uint64_t>(warp_views::mask.first) * step;
 	ID3D12DescriptorHeap *heaps[] = {own.views.Get()};
 	list->SetDescriptorHeaps(1, heaps);
 	list->SetComputeRootSignature(mask_pass.signature);
@@ -9569,9 +9571,9 @@ static void warp_at_present(reshade::api::command_queue *queue, reshade::api::sw
 		if (fg >= 2 && fg_hud_objects(written, desc.Width, desc.Height))
 		{
 			const PassObjects apart_pass = pass_get(PassId::Apart), cover_pass = pass_get(PassId::Cover);
-			two_into_one(list, own, 5, apart_pass.signature, apart_pass.pipeline, g_colour.Get(), scene.Get(), g_fg_apart.Get(), in.width, in.height);
+			two_into_one(list, own, warp_views::fg_apart.first, apart_pass.signature, apart_pass.pipeline, g_colour.Get(), scene.Get(), g_fg_apart.Get(), in.width, in.height);
 			if (worked_out)
-				two_into_one(list, own, 8, cover_pass.signature, cover_pass.pipeline, g_colour.Get(), scene.Get(), g_fg_cover.Get(), in.width, in.height);
+				two_into_one(list, own, warp_views::fg_cover.first, cover_pass.signature, cover_pass.pipeline, g_colour.Get(), scene.Get(), g_fg_cover.Get(), in.width, in.height);
 			g_fg_layer = worked_out ? nullptr : hud_layer;
 			g_fg_apart_of = index;
 		}
@@ -9579,7 +9581,7 @@ static void warp_at_present(reshade::api::command_queue *queue, reshade::api::sw
 	else if (swap)
 	{
 		const PassObjects swap_pass = pass_get(pq ? PassId::PqScene : PassId::Swap);
-		three_into_one(list, own.views.Get(), 24, swap_pass.signature, swap_pass.pipeline,
+		three_into_one(list, own.views.Get(), warp_views::swap_scene.first, swap_pass.signature, swap_pass.pipeline,
 			g_colour.Get(), near_scene.Get(), near_layer.Get(), g_fg_scene.Get(), in.width, in.height);
 		in.backbuffer = g_colour.Get();
 		in.colour = g_fg_scene.Get();
@@ -9594,7 +9596,7 @@ static void warp_at_present(reshade::api::command_queue *queue, reshade::api::sw
 	else if (unhud)
 	{
 		const PassObjects unhud_pass = pass_get(PassId::Unhud);
-		two_into_one(list, own, 11, unhud_pass.signature, unhud_pass.pipeline, g_colour.Get(), g_fg_apart.Get(), g_fg_scene.Get(), in.width, in.height);
+		two_into_one(list, own, warp_views::fg_unhud.first, unhud_pass.signature, unhud_pass.pipeline, g_colour.Get(), g_fg_apart.Get(), g_fg_scene.Get(), in.width, in.height);
 		in.backbuffer = g_colour.Get();
 		in.colour = g_fg_scene.Get();
 		in.uiColorAlpha = g_fg_layer != nullptr ? g_fg_layer.Get() : g_fg_cover.Get();
@@ -9686,7 +9688,7 @@ static void warp_at_present(reshade::api::command_queue *queue, reshade::api::sw
 	{
 		if (!g_codes_filled)
 		{
-			two_into_one(list, own, 14, g_codes_signature.Get(), g_codes_pipeline.Get(), g_look.Get(), g_look.Get(), g_codes.Get(), in.width, in.height);
+			two_into_one(list, own, warp_views::codes_fill.first, g_codes_signature.Get(), g_codes_pipeline.Get(), g_look.Get(), g_look.Get(), g_codes.Get(), in.width, in.height);
 			g_codes_filled = true;
 		}
 		in.colour = g_codes.Get();

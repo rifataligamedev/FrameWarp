@@ -12,6 +12,7 @@
 #include "hold.h"
 #include "passes.h"
 #include "host.h"
+#include "descriptor_layout.h"
 
 using Microsoft::WRL::ComPtr;
 
@@ -219,7 +220,7 @@ bool hold_hud_frame(ID3D12GraphicsCommandList *list, ID3D12DescriptorHeap *views
 		ID3D12Device *device = hold_host.list_device->Get();
 		const uint32_t step = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
 		D3D12_CPU_DESCRIPTOR_HANDLE at = views->GetCPUDescriptorHandleForHeapStart();
-		at.ptr += 26ull * step;
+		at.ptr += static_cast<uint64_t>(warp_views::hold.first) * step;
 		for (ID3D12Resource *read : {colour, g_hold_prev.Get()})
 		{
 			device->CreateShaderResourceView(read, nullptr, at);
@@ -227,7 +228,7 @@ bool hold_hud_frame(ID3D12GraphicsCommandList *list, ID3D12DescriptorHeap *views
 		}
 		device->CreateUnorderedAccessView(g_hold_mask[slot].Get(), nullptr, nullptr, at);
 		D3D12_GPU_DESCRIPTOR_HANDLE table = views->GetGPUDescriptorHandleForHeapStart();
-		table.ptr += 26ull * step;
+		table.ptr += static_cast<uint64_t>(warp_views::hold.first) * step;
 		ID3D12DescriptorHeap *heaps[] = {views};
 		list->SetDescriptorHeaps(1, heaps);
 		list->SetComputeRootSignature(g_hold_signature.Get());

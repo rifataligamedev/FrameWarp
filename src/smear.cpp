@@ -11,6 +11,7 @@
 #include "smear.h"
 #include "passes.h"
 #include "host.h"
+#include "descriptor_layout.h"
 
 using Microsoft::WRL::ComPtr;
 
@@ -195,16 +196,15 @@ void smear_edge(ID3D12GraphicsCommandList *list, ID3D12DescriptorHeap *views, ID
 {
 	ID3D12Device *device = smear_host.list_device->Get();
 	const uint32_t step = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-	const uint32_t slot = 28;
 	D3D12_CPU_DESCRIPTOR_HANDLE at = views->GetCPUDescriptorHandleForHeapStart();
-	at.ptr += static_cast<uint64_t>(slot) * step;
+	at.ptr += static_cast<uint64_t>(warp_views::smear.first) * step;
 	device->CreateShaderResourceView(picture, nullptr, at);
 	at.ptr += step;
 	device->CreateShaderResourceView(cover != nullptr ? cover : picture, nullptr, at);
 	at.ptr += step;
 	device->CreateUnorderedAccessView(g_smeared.Get(), nullptr, nullptr, at);
 	D3D12_GPU_DESCRIPTOR_HANDLE table = views->GetGPUDescriptorHandleForHeapStart();
-	table.ptr += static_cast<uint64_t>(slot) * step;
+	table.ptr += static_cast<uint64_t>(warp_views::smear.first) * step;
 	const float numbers[8] = {static_cast<float>(width), static_cast<float>(height), depth_inverted ? 1e-5f : 0.99999f, strength, cover != nullptr ? 1.0f : 0.0f, 0, 0, 0};
 	ID3D12DescriptorHeap *heaps[] = {views};
 	list->SetDescriptorHeaps(1, heaps);

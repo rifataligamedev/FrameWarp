@@ -213,6 +213,29 @@ static void test_device_lifecycle()
 		assert(smear.signature != nullptr && lifecycle_on(smear.signature, device1.Get()));
 		assert(smear.pipeline != nullptr && lifecycle_on(smear.pipeline, device1.Get()));
 		assert(smear.picture != nullptr && lifecycle_on(smear.picture, device1.Get()));
+		// A new size remakes the picture, keeps the pass, and retires the old picture through the host callback
+		// (it stays on the retired list; it is not destroyed while a list that may name it could still run).
+		ComPtr<ID3D12Resource> old_picture = smear.picture;
+		const size_t retired_before = g_retired.size();
+		assert(smear_objects(DXGI_FORMAT_R8G8B8A8_UNORM, 96, 54));
+		const SmearObjects resized = smear_get();
+		assert(smear_build_state() == SmearBuildState::Ready);
+		assert(resized.signature == smear.signature && resized.pipeline == smear.pipeline);
+		assert(resized.picture != nullptr && resized.picture != old_picture.Get() && lifecycle_on(resized.picture, device1.Get()));
+		{
+			const D3D12_RESOURCE_DESC desc = resized.picture->GetDesc();
+			assert(desc.Width == 96 && desc.Height == 54 && desc.Format == DXGI_FORMAT_R8G8B8A8_UNORM);
+			assert((desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0);
+		}
+		assert(g_retired.size() == retired_before + 1);
+		assert(g_retired.back().first == g_presents.load() + 600);
+		assert(g_retired.back().second.Get() == old_picture.Get() && lifecycle_on(g_retired.back().second.Get(), device1.Get()));
+		// The same size and format is the picture already there: nothing is remade or retired.
+		ComPtr<ID3D12Resource> kept_picture = resized.picture;
+		assert(smear_objects(DXGI_FORMAT_R8G8B8A8_UNORM, 96, 54));
+		const SmearObjects same = smear_get();
+		assert(same.signature == smear.signature && same.pipeline == smear.pipeline && same.picture == kept_picture.Get());
+		assert(g_retired.size() == retired_before + 1);
 	}
 	hold_forget();
 	assert(hold_objects(64, 36, DXGI_FORMAT_R8G8B8A8_UNORM));
@@ -636,5 +659,5 @@ static void test_device_lifecycle()
 	g_over_test_exit_hold.store(false);
 	g_test_wait_fail.store(false);
 	g_over_test.store(false);
-	puts("PASS device lifecycle: own objects and pass heaps are made on WARP, a remake makes the heaps again, a half-made state is released, the layer's thread and its window and swap chain are stopped and released with the device and made again on a second device, a thread that has not left in time makes the release wait and stay pending without letting anything go of, an ended thread is reaped and a failed card drain still lets nothing go of, the game's depth copies are released with their record, and an unknown device is left alone");
+	puts("PASS device lifecycle: own objects and pass heaps are made on WARP, a remake makes the heaps again, a half-made state is released, the layer's thread and its window and swap chain are stopped and released with the device and made again on a second device, a thread that has not left in time makes the release wait and stay pending without letting anything go of, an ended thread is reaped and a failed card drain still lets nothing go of, the game's depth copies are released with their record, the smear's old picture is retired through the host when its size changes, and an unknown device is left alone");
 }
