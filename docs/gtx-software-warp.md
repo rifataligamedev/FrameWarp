@@ -53,7 +53,10 @@ No RTX card and no Streamline are needed.
   `Frame Warp slots:` line gives the refresh period, the pacing, how far after its boundary each picture was
   handed over (least, average, most), how many were a refresh or more late, how often the layer's thread was held
   up past its boundary, and how far after a refresh boundary the game's own presents come. The pacing arithmetic
-  is checked offline (`tests/refresh_slot_tests.h`); its timing in a real game has not been measured yet.
+  is checked offline (`tests/refresh_slot_tests.h`) and was measured in a recorded 60 Hz session: over 29
+  windows (6,500 extra pictures), pictures were handed over 0.29 to 0.50 ms after their refresh boundary on
+  average window by window (worst single hand-over 13.1 ms), none was a refresh or more late, and the layer's
+  thread was held up past its boundary twice in the whole session.
 
 ## Taking the mouse's raw input over (games that read it in batches)
 

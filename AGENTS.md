@@ -64,13 +64,14 @@ several ways of doing the warp:
 
 | File | Contents |
 |---|---|
-| `README.md` | Fork overview (software warp, Streamline 1.x, getting a build), then the upstream install, settings and troubleshooting text (Cyberpunk 2077) |
+| `README.md` | Fork overview: what it is, warp paths, what the fork adds, limits, getting a build, install, settings, the session diagnostics recorder, documentation index, releases and credits |
 | `docs/advanced.md` | Settings and technical notes, latency measurement |
 | `docs/base-fps.md` | How the Base FPS cap works |
 | `docs/gtx-software-warp.md` | Software warp: games without Streamline, GPUs without Reflex 2 |
 | `docs/manual-install.md` | Manual installation |
 | `docs/architecture-notes.md` | Shared state across `framewarp.cpp` and its extracted modules: threads, locks and lock order, atomics by role, device teardown and ownership, descriptor ranges, section map (module-based audit verified against `3028678`) |
 | `docs/plan-upscaler-games.md` | Plan for games with upscaling / frame generation; Bright Memory: Infinite findings |
+| `docs/plan-session-diagnostics.md` | Session diagnostics recorder: design, file layout, limits (implemented in `bdab835`, tag `v1.0-in-progress`) |
 | `docs/log-report-2026-12-26.md` | Analysis of one session log |
 | `installer/README.md` | The setup app and its tests |
 

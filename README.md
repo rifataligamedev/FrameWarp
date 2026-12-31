@@ -1,8 +1,22 @@
-# FrameWarp
+# WarpLatch
 
-FrameWarp is a ReShade add-on that updates the game's picture with the player's most recent mouse or controller
-input just before display, so camera turns feel faster even when the game renders at a lower frame rate. Clicks,
-movement and the game simulation still run on the game's schedule.
+[![Build add-on](https://github.com/rifataligamedev/WarpLatch/actions/workflows/build.yml/badge.svg)](https://github.com/rifataligamedev/WarpLatch/actions/workflows/build.yml)
+[![Latest pre-release](https://img.shields.io/github/v/release/rifataligamedev/WarpLatch?include_prereleases&label=release)](https://github.com/rifataligamedev/WarpLatch/releases)
+
+WarpLatch is a fork of **FrameWarp**, a ReShade add-on that turns the game's picture to where you are aiming
+just before it is shown, so mouse-look feels newer even when the game renders fewer frames than your screen
+shows. Clicks, movement and the game simulation still run on the game's schedule.
+
+> **Status: version 1.0 in progress.** The current pre-release,
+> [Version 1.0 in progress](https://github.com/rifataligamedev/WarpLatch/releases/tag/v1.0-in-progress), is a
+> working baseline for the session diagnostics recorder, not a finished 1.0. Release pages attach no binaries:
+> get the built add-on from the latest successful **Build add-on** workflow run
+> (Actions -> Build add-on -> Artifacts -> `FrameWarp-addon64`) or build it yourself.
+
+## What it is
+
+FrameWarp is a ReShade add-on (Windows x64, Direct3D 12, C++20) that reads the mouse or controller input and
+warps the finished game frame to match it at the last moment, right before display.
 
 This repository is a **fork** of [chasmlol/reflex2-framewarp-reshade](https://github.com/chasmlol/reflex2-framewarp-reshade)
 (upstream v0.6.0, MIT licence). Upstream FrameWarp uses **NVIDIA Reflex 2 Frame Warp** (`nvngx_latewarp.dll`)
@@ -10,7 +24,12 @@ and was built for Cyberpunk 2077 on RTX cards: NVIDIA's runtime is RTX-only, and
 and depth to Streamline. This fork keeps that path and adds independent work so the same idea runs on Pascal
 cards (developed on a GeForce GTX 1050 Ti) and in games the NVIDIA runtime cannot reach.
 
-| Warp path | How it works | Needs |
+The add-on keeps upstream's names: the file is `FrameWarp.addon64`, log lines start with `[FrameWarp]`, and
+settings live under `FrameWarp` in `ReShade.ini`. "WarpLatch" is the name of this repository and its releases.
+
+## Warp paths
+
+| Path | How it works | Needs |
 |---|---|---|
 | NVIDIA Reflex 2 Frame Warp (upstream) | Calls NVIDIA's `nvngx_latewarp.dll` (NGX feature 15) just before the frame is presented, in a game that uses Streamline 2.x | An RTX GPU; e.g. Cyberpunk 2077 with DLSS and DLSS Frame Generation |
 | Software warp ("Games without Streamline") | The add-on's own Direct3D 12 compute shader (`src/shaderwarp.*`) reprojects the game's frame using the mouse movement the game has not shown yet | Any Direct3D 12 GPU; no RTX, no NVIDIA runtime, no Streamline |
@@ -34,8 +53,9 @@ cards (developed on a GeForce GTX 1050 Ti) and in games the NVIDIA runtime canno
 - **Extra frames** - between real game frames, warped copies of the game's newest frame aimed where the mouse
   points at that moment. In this fork the Extra frames setting defaults to 60 (0 turns it off). Each picture is
   handed over just after a screen refresh, a whole number of refreshes apart, so the turn updates at a steady
-  interval rather than in bursts; the setting is the upper limit (on a 144 Hz screen, 60 comes to every third
-  refresh, 48 a second). The pacing is checked offline only; its in-game timing has not been measured yet.
+  interval rather than in bursts; the setting is an upper limit (on a 144 Hz screen, 60 comes to every third
+  refresh, 48 a second; on a 60 Hz screen it is every refresh). The value is a cap, not a promise: in a recorded
+  30 fps session the layer handed over 40 to 55 extra pictures a second.
 - **Raw mouse input takeover** - for games that read the mouse in batches through `GetRawInputBuffer` (Unity
   games such as ULTRAKILL): the add-on hooks `GetRawInputData`, `GetRawInputBuffer` and
   `RegisterRawInputDevices`, keeps the reports, and hands them back to the game in the same order it reads them,
@@ -45,166 +65,185 @@ cards (developed on a GeForce GTX 1050 Ti) and in games the NVIDIA runtime canno
   depth and layer tags from a Streamline 1.x game reach the add-on. Hooks that are placed stay placed; if an
   essential one (`slSetConstants`, `slSetTag`, `slEvaluateFeature`) is missing, the game is treated as one
   without Streamline and the missing ones are tried again about once a second.
+- **Session diagnostics recorder** (opt-in, off until enabled) - writes a per-run record of what each picture
+  was, when it was handed over and what the card was doing, so a play session can be described accurately
+  afterwards. See [Session diagnostics recorder](#session-diagnostics-recorder) below.
 
-The software warp's limits are stated plainly in the docs: HUD parts that are see-through or anti-aliased over a
-moving scene are not held, pixels revealed at the screen edge keep the nearest edge colour (or smear with **Edge
-blur**), moving objects ghost, and the fallback needs a game that turns the view with the mouse and draws its HUD
-in the same place from frame to frame. A BGRA swap chain (`B8G8R8A8_UNORM` or `_SRGB`) is warped too: two
-small bridge passes carry the buffer's texels into and out of the add-on's RGBA pictures, with sRGB values left
-as stored; that path has been tested on WARP only, not yet in a game.
+## Limits, stated plainly
 
-### Where to read more
+- Moving objects ghost, as they do with NVIDIA's runtime: the warp has no motion vectors and keeps no history.
+- Pixels revealed at the screen edge keep the nearest edge colour, or are smeared along the motion if **Edge
+  blur** is set.
+- With the software warp, HUD parts that are see-through or anti-aliased over a moving scene are not held (the
+  one-pixel margin takes in the rim next to an opaque part), and animated counters and HUD elements that move
+  with the view are not held either. The un-warped strip beside the HUD is one frame old, as with NVIDIA's
+  runtime.
+- The software warp needs a game that turns the view with the mouse and draws its HUD in the same place from
+  frame to frame (ULTRAKILL's HUD does; a HUD that slides in or bounces does not hold). It is written for
+  `R8G8B8A8`, `B8G8R8A8`, `R10G10B10A2` and `R16G16B16A16_FLOAT` swap chains; another format is shown unwarped
+  and logged once.
+- A BGRA swap chain (`B8G8R8A8_UNORM` or `_SRGB`) is warped through two small bridge passes, with sRGB values
+  left as stored; that path has been tested on WARP only, not yet seen in a real game.
+- **Never load this into an online or anti-cheat game.** It hooks game functions and modifies HUD shaders in
+  memory; it is for single-player use only.
 
-- [Software warp: games without Streamline and GPUs without Reflex 2](docs/gtx-software-warp.md) - what the
-  fallback does, its limits, the `ReShade.log` lines that say which path is in use, and the offline tests.
-- [Plan: FrameWarp for games with upscaling / frame generation](docs/plan-upscaler-games.md) - what was verified
-  about Bright Memory: Infinite and Streamline 1.5 (a dated proposal; the 1.x hook now lives in `src/sl1hook.*`).
-- [Plan: session diagnostics](docs/plan-session-diagnostics.md) - the proposed opt-in record (a per-picture
-  hand-over timeline, cadence and stall counts, not-shown reason codes, card state, incident snapshots,
-  markers) that lets a play session be described accurately afterwards; a dated plan, not implemented yet.
-- [docs/research/](docs/research/) - dated research notes: Streamline 1.x Frame Warp on a GTX 1050 Ti, whether
-  `nvngx_latewarp.dll` can run on Pascal, mouse-look smoothness at 30 fps, and Reflex 2 / OptiScaler on AMD.
-- [docs/log-report-2026-12-26.md](docs/log-report-2026-12-26.md) - analysis of one ULTRAKILL session log.
-- [Advanced settings and technical notes](docs/advanced.md) and [AGENTS.md](AGENTS.md) - settings details and a
-  map of the repository for contributors.
+## Getting the add-on
 
-## Getting this fork
+Release pages for this fork attach **no binaries** (`v1.0-in-progress`, `v1.0-beta` and `v0.5` are source
+tags only). Two ways to get `FrameWarp.addon64`:
 
-This fork has **no GitHub Releases of its own yet**. Its builds are numbered from 0.5: the tree tagged
-`v0.5` is the 0.5 build, and the tree tagged `v1.0-beta` is the **1.0 beta** build (source only, no add-on
-binary attached). It is labelled beta, not a final 1.0, because it has not yet passed the gameplay checks in
-[docs/plan-v1.0.md](docs/plan-v1.0.md). The download links in
-[the upstream README](#upstream-readme-cyberpunk-2077-and-nvidia-reflex-2-v060) below point to the upstream
-v0.6.0 downloads (Cyberpunk 2077 / RTX) and do **not** include this fork's software-warp or Streamline 1.x work.
+1. **GitHub Actions (nothing to install).** Open the repository's **Actions -> Build add-on**, pick the latest
+   successful run and download **FrameWarp-addon64** from its **Artifacts** section. The ZIP contains
+   `FrameWarp.addon64`. CI runs the software-warp maths check, `build.bat` and `tests\run.bat`.
+2. **Build it yourself.** You need Windows 10/11 x64, Visual Studio 2022 or newer (or its Build Tools) with the
+   "Desktop development with C++" workload, Git with Git LFS, and Python 3 on PATH for the maths check. Run
+   `build.bat`, then `tests\run.bat`. Both fetch the ReShade, ImGui and Streamline NGX headers into `deps/`
+   first. The add-on is written to `build\FrameWarp.addon64`.
 
-- **Prebuilt add-on:** GitHub Actions runs `.github/workflows/build.yml` on every push (software warp maths
-  check, `build.bat`, offline tests). On GitHub open **Actions -> Build add-on**, pick the latest successful
-  run and download **FrameWarp-addon64** from its **Artifacts** section; the ZIP contains `FrameWarp.addon64`.
-  Put it next to ReShade's `dxgi.dll` and the game's executable.
-- **Build yourself:** Windows 10/11 x64, Visual Studio 2022 or newer (or its Build Tools) with "Desktop
-  development with C++", Git with Git LFS, and Python 3 on PATH for the test script. Run `build.bat`, then
-  `tests\run.bat`; both fetch the ReShade, ImGui and Streamline NGX headers and import library into `deps/`
-  first. The add-on is written to `build\FrameWarp.addon64`. See [AGENTS.md](AGENTS.md) for the build table.
-
-In `ReShade.log`, one of these lines says which warp path was used:
-
-- `Frame Warp: NGX initialised for the add-on` - NVIDIA's runtime was used (RTX card);
-- `Frame Warp: shader warp ready (compute shader; no NVIDIA runtime needed)` - the software warp is in use;
-- `Frame Warp: neither NVIDIA's runtime nor the shader warp is usable here: ...` - with the reason.
-
-The offline tests cover the logic (calibration on turning scenes, the HUD mark rule, the renormalised bicubic
-resample, the warp maths, camera tracking, the limiter, latency); they run on D3D12 WARP without a GPU. A passing
+The offline tests cover logic only (software-warp maths, calibration, the HUD mark rule, the resampled picture,
+camera tracking, the limiter, latency, the recorder); they run without a game and without a GPU. A passing
 offline test proves logic, not in-game behaviour.
 
----
+Runtime files that are not distributed here:
 
-## Upstream README: Cyberpunk 2077 and NVIDIA Reflex 2 (v0.6.0)
+- `nvngx_latewarp.dll` - NVIDIA's Frame Warp runtime, needed only for the Reflex 2 path (RTX + Streamline 2.x).
+  `scripts\get-frame-warp-file.cmd` fetches it. The software warp needs no NVIDIA runtime.
+- `dxcompiler.dll` and `dxil.dll` - Microsoft's shader compiler, needed only for the Cyberpunk 2077 HUD rebuild
+  (upstream path); `scripts\get-shader-compiler.cmd` fetches them.
 
-The text below is the upstream project's README for v0.6.0, kept for reference. It describes the RTX /
-Cyberpunk 2077 path only; release links go to `chasmlol/reflex2-framewarp-reshade`, the installer and Discord
-belong to upstream, and this fork's settings defaults can differ (for example **Extra frames** starts at 60 fps
-here; see `src/framewarp.cpp` and [AGENTS.md](AGENTS.md)).
+The `installer/` folder is upstream's Cyberpunk 2077 setup app and is not used by this fork's builds.
 
-FrameWarp is a ReShade add-on that uses NVIDIA Reflex 2 Frame Warp to update your view with recent mouse or controller input just before display. Camera turns can feel faster even when the game renders at a lower frame rate. Clicks, movement and the game simulation still run on the game's schedule.
+## Install and first run
 
-**[Download v0.6.0](https://github.com/chasmlol/reflex2-framewarp-reshade/releases/tag/v0.6.0)** · [Manual install](docs/manual-install.md) · [Settings](#settings) · [Troubleshooting](#troubleshooting) · [Discord](https://discord.gg/zd5C6dv3y)
+1. Install ReShade with **full add-on support** into the game folder (`dxgi.dll` or `d3d12.dll`).
+2. Copy `FrameWarp.addon64` next to ReShade's `dxgi.dll`, usually in the game's executable folder. Add NVIDIA's
+   runtime file beside it only if you are using the Reflex 2 path.
+3. Start the game and open ReShade's overlay (default key Home); the **Frame Warp** tab is the add-on's page.
+   **F10** switches the warp on and off (a high beep for on, a low one for off).
+4. In `ReShade.log` (next to ReShade's `dxgi.dll`), one of these lines says which warp path is in use:
+   - `Frame Warp: NGX initialised for the add-on` - NVIDIA's runtime (RTX card);
+   - `Frame Warp: shader warp ready (compute shader; no NVIDIA runtime needed)` - the software warp;
+   - `Frame Warp: neither NVIDIA's runtime nor the shader warp is usable here: ...` - with the reason.
 
-> **Enable DLSS and DLSS Frame Generation in Cyberpunk's graphics settings.** The separate **Frame generation** checkbox in ReShade is optional. [Why are there two switches?](#first-launch)
+The upstream manual-install guide for Cyberpunk 2077 on RTX cards (ReShade, NVIDIA's runtime, the HUD
+compiler) is kept for reference in [docs/manual-install.md](docs/manual-install.md).
 
-### Install or update
+## Settings
 
-Use Windows 10 or 11 x64, a GeForce RTX GPU with DLSS Frame Generation available in Cyberpunk, and ReShade with **full add-on support**. Tested on Cyberpunk 2077 PC 2.51 (Steam `3.0.5832351`) with ReShade 6.8.0. Game updates can affect camera and HUD support.
+Settings live under `FrameWarp` in `ReShade.ini`; the menu is on the add-on's ReShade page.
 
-Close Cyberpunk and choose **one** download.
+| Menu label | Config key | Default | Notes |
+|---|---|---|---|
+| Frame Warp (F10) | - | on | Switches the warp on and off during play. |
+| Movement | `Movement` | off | Moves the warped picture to the newest camera the game has made. |
+| Controller | `Controller` | on | The warp and Draw ahead follow a controller's stick too. |
+| Base FPS cap / Base FPS | `BaseFpsCap`, `BaseFpsLimit` | off (80 fps when ticked) | 10 to 500 fps; caps the game's own frames only. |
+| Frame generation / Multiplier / Frame generation timing | `FrameGen`, `FrameGenMult`, `FrameGenTiming` | off / 0 (game's) / Original | Shown only when the game asks Streamline for DLSS Frame Generation (RTX 40/50 cards, e.g. Cyberpunk 2077): enables generated frames under the warp, and Extra frames are off while it is on. Spaced reads input as each picture arrives; try it for judder at 2x. |
+| Extra frames (fps) | `ExtraFps` | 60 | 0 turns it off; the far-right setting removes the limit. Borderless or windowed, 8-bit or 10-bit swap chain. |
+| Input delay (ms) | `InputDelay` | 0 | 0 to 50; aims the warp where the mouse pointed this many ms ago. |
+| Draw ahead | - (stored in `framewarp-ahead.txt`) | 0.70 | 0 to 2.0; predicts where you will look when the warp runs. PgUp/PgDn adjust it in game. |
+| Edge blur | `EdgeBlur` | 0 | Smears the revealed edge instead of keeping the nearest edge colour. |
 
-| Download | Best for |
+**Games without Streamline** (software warp):
+
+| Menu label | Config key | Default | Notes |
+|---|---|---|---|
+| Fallback when the game does not use Streamline | `GenericFallback` | on | Turns on the software warp when the game does not hand its camera to Streamline. |
+| Turn per mouse count (deg) | `TurnDegreesPerCount` | learned | Dragging the slider sets the value by hand and switches auto-calibration off. |
+| Learn the turn from the picture (auto-calibrate) | `TurnAutoCalibrate` | on | Keeps the slider on the value measured from the pictures. |
+| Vertical field of view (deg) | `VerticalFov` | - | 20 to 140; match the game's own setting. |
+| Depth direction | `DepthDirection` | auto | 0 auto, 1 normal, 2 reversed; set by hand if the picture warps the wrong way. |
+| Keep the HUD still while the world turns | `HoldHudAuto` | on | Marks pixels that stay put and keeps the game's own pixel there. Starts once the turn per count is measured. |
+
+The software warp also leaves what is nearer than 0.75 m (the gun and arms) out of the warp; change the
+distance in `framewarp-gun.txt` beside the add-on (0 leaves nothing out).
+
+**Advanced** on the add-on's page, for looking at the warp rather than for play: Freeze the frame, Zoom out,
+Black where nothing is warped and Gun held still (draws the gun and arms where the game put them while the world
+is drawn ahead) are not kept between runs. Hide the small counters and Big fps and latency are saved. Record
+mouse and frames (3 min) writes `framewarp-record.csv` for tuning Draw ahead, untick itself when done, and is
+separate from the session recorder below.
+
+## Session diagnostics recorder
+
+An opt-in record of what a play session was like. It is **observation only**: the warp, pacing, hold-back,
+extra-frames layer and presentation paths are unchanged, and the hooks never gate on it.
+
+**Turning it on:** create an empty file named `framewarp-session.on` beside the add-on (next to
+`FrameWarp.addon64`). Without that file nothing is created and no extra work is done. With it, the add-on
+creates a folder `framewarp-sessions\` beside itself, and each run writes its own set of files named after the
+local start time and process id (for example `20261231-194841-p276`). Delete the switch file to turn it off
+again.
+
+| File | Contents |
 |---|---|
-| [FrameWarp-Setup.exe](https://github.com/chasmlol/reflex2-framewarp-reshade/releases/download/v0.6.0/FrameWarp-Setup.exe) | **Easy install or update.** Finds Cyberpunk and installs missing dependencies. Launch your game normally afterwards. |
-| [FrameWarp-v0.6.0.zip](https://github.com/chasmlol/reflex2-framewarp-reshade/releases/download/v0.6.0/FrameWarp-v0.6.0.zip) | **Manual install.** Includes the add-on, [instructions](docs/manual-install.md) and optional download scripts. |
-| [FrameWarp.addon64](https://github.com/chasmlol/reflex2-framewarp-reshade/releases/download/v0.6.0/FrameWarp.addon64) | **Manual update.** If the dependencies are already installed, replace only this file in `Cyberpunk 2077\bin\x64`. |
+| `<run>-report.txt` | The whole-session report: totals, percentiles, worst windows, worst stalls, outcomes with reasons, marker and counter checks. |
+| `<run>-events.log` | The run's `[FrameWarp]` lines plus lifecycle and state-change lines. |
+| `<run>-frames.csv` | One row per hand-over: what was shown, when, the aim, the mouse, the camera. |
+| `<run>-incident-<n>.txt` | Snapshot of the moments around a stall or failure (at most 20 per run). |
 
-#### Using setup
+- Every 5 s window is written and flushed to disk, so a hard exit loses at most the current window; a clean
+  exit closes the session and finishes the report.
+- The newest 20 run sets are kept; older ones are deleted at the start of the next session.
+- Size: a 10-minute run is about 4 MB of timeline and about 3 MB of event log.
+- **Nothing is uploaded.** The files stay on your disk under `framewarp-sessions\`.
+- What it records: the hand-over timeline (layer, extra-aim and game hand-overs), gaps and cadence, warp
+  outcomes with reason codes, hold-back and the layer's own fence timings, card state (video and shared memory
+  samples, present-hook and layer-thread cost, the recorder's own cost and drops), camera and mouse samples, and
+  per-window display statistics (deltas of the swap chains' `GetFrameStatistics` counters).
+- Things to know when reading a report: the gap and stall counts include the game's own frame cadence (at 30 fps
+  the game's frames arrive about 33 ms apart, so the "stalls" count designed gaps too), and the game-chain
+  counters are labelled as chain counters that can jump in bulk. A window summary line looks like this one from
+  a recorded session:
 
-1. Run the unsigned Windows installer. Check the game folder or browse to `bin\x64\Cyberpunk2077.exe`.
-2. Select **Install FrameWarp** or **Update FrameWarp**. Leave existing files in place. Setup keeps your settings and skips Steam sign-in when it verifies `nvngx_latewarp.dll` in the game folder.
-3. If the runtime is missing, setup can reuse a copy from THE FINALS or **Use a local NVIDIA file**. Otherwise add [THE FINALS](https://store.steampowered.com/app/2073850/) to your Steam library for free. Scan the QR code with Steam Guard and approve the DepotDownloader sign-in you started. Only the runtime file is requested from the game.
+```text
+[   20.000] [15.000-20.000 s] Frame Warp card: video memory 2.51 of 3.30 GB in use (budget 3.30; peak sample 2.51), shared 0.10 of 3.57 GB; the recorder cost 0.5 us a record on average (at most 32.6 us; present hook 0.5, layer thread 0.5, logging 0.4, poller 0.0, marker 0.0 us) and 0 records were dropped; ...
+```
 
-Setup includes FrameWarp, checks GitHub for updates and verifies file hashes. It fetches ReShade 6.8.0, Microsoft's x64 shader compiler files and [DepotDownloader](https://github.com/SteamRE/DepotDownloader) as needed. If it flags an existing graphics mod, check which files that mod needs before replacing anything. You can use the [manual route](docs/manual-install.md) with a compatible ReShade installation.
+The recorder was added on 31 December 2026 and its offline tests pass. Earlier builds were exercised in real
+sessions; the clean-shutdown and hand-over check lines added in this baseline are test-verified, and one real
+session on this build is still pending. The design notes are in
+[docs/plan-session-diagnostics.md](docs/plan-session-diagnostics.md).
 
-### First launch
+## Documentation
 
-1. In **Cyberpunk → Settings → Graphics**, turn on **DLSS** (DLAA works too) and **DLSS Frame Generation**. FrameWarp uses DLSS for depth and the game's Frame Generation setting to receive the scene without the HUD.
-2. Load a save. Open **Home → Add-ons → Frame Warp**. Leave **Frame generation** unchecked for warp alone, or check it and choose a **Multiplier** to display generated frames too.
-3. Close the menu and pan past a nearby object. Press **F10** to compare Frame Warp on and off. Your base FPS cap stays in effect either way.
-
-### Settings
-
-Fresh installs use the defaults below. Updates keep saved choices in `ReShade.ini` and the existing FrameWarp text files.
-
-| Setting | Default | What to change |
-|---|---|---|
-| Frame Warp | On | Press **F10** to toggle during play. |
-| Frame generation | Off | Enable to warp generated frames. Available multipliers depend on your GPU and game files. |
-| Frame generation timing | Original | If you see outlines, ghosting or judder when turning with frame generation, try [Spaced](#frame-generation-timing). |
-| Base FPS cap | Off | Limit real frames before generation. [Choosing a cap](#base-fps-cap) |
-| Draw ahead | 0.70 | **Page Up / Page Down** adjust prediction by 0.10 for all cameras. Lower it if the view overshoots when you stop. |
-| Input delay | 0 ms | Increase to reduce edge smearing at the cost of a slower mouse turn. |
-| Edge blur | Off | Soften the exposed strip at the edge of the screen. |
-| Controller | On | Follow the game's right-stick turn rate when the look code is available. |
-| Movement | Off | Include first-person position changes on real frames. |
-| Extra frames | Off | Reuse the latest frame with updated aim. [Restrictions and overlay conflicts](docs/advanced.md#extra-frames) |
-| Counters | Small on, big off | Under **Advanced**, use **Hide the small counters** and **Big fps and latency** independently. Both checkboxes start unchecked. |
-
-#### Frame generation timing
-
-With **Frame generation** checked, look below **Multiplier**. **Original** spaces input samples across pictures delivered together. **Spaced** reads input as each picture arrives. At 2×, it also tracks the halfway camera position when frame markers shift. You choose the mode and ReShade remembers it. GPU model and HDR never select it automatically.
-
-If Original feels smooth, leave it there. To compare, stand still and pan past a high-contrast object in the centre of the screen. Switch modes in the same scene. Spaced helped on a reported RTX 4090 Laptop setup at 2×, though some uneven pacing remained. Combining FrameWarp with frame generation is experimental.
-
-#### Base FPS cap
-
-Disable Cyberpunk's Maximum FPS setting and other limits such as RTSS or a driver cap for this game. Tick **Base FPS cap**, enter **Base FPS** and press Enter. Valid rates run from 10 to 500, including fractional values like 59.94.
-
-**80 base FPS at fixed 4×** allows up to 320 displayed FPS. Choose a base rate your PC can sustain. Leave the cap off with Dynamic Multi Frame Generation. [How the limiter works](docs/base-fps.md)
-
-#### Latency counter
-
-Pan continuously and toggle **F10**. **Turn latency** estimates the time from mouse reports to a matching display refresh. **Turn to GPU** ends earlier, at GPU completion, when display timestamps are unavailable. Compare readings with the same label. Dashes mean there are too few recent samples.
-
-The big counter shows Frame Warp ON or OFF and the requested input delay. The reading already includes the delay applied to the picture. It excludes mouse hardware and monitor response. [Measurement details](docs/advanced.md#latency)
-
-### Troubleshooting
-
-| Symptom | Try this |
+| Document | What is in it |
 |---|---|
-| Frame Warp is missing from ReShade | Check for the full add-on build and `FrameWarp.addon64` beside `Cyberpunk2077.exe`. |
-| F10 makes no visible difference | Check both **in-game** graphics switches, close the ReShade menu and test while turning in gameplay. |
-| Bright outlines or trails around objects | Compare with **Frame generation** off in ReShade, then try **Spaced** with it on. Keep the in-game switch on. |
-| Smearing at the screen edges | Fast turns expose areas outside the rendered picture. Try a higher base FPS or adjust Draw ahead, Input delay or Edge blur. |
-| Hands or held items jitter | Check **Advanced → Gun held still** and any `framewarp-gun.txt` override. The default first-person exclusion is 0.75 m. |
-| HUD or minimap moves with the scene | Check for `dxcompiler.dll` and `dxil.dll` and look for HUD messages in `ReShade.log`. [HDR and RenoDX](#hdr-and-renodx) |
-| Extra frames stay off | Disable ReShade's Frame generation option and close the menu. RTSS and OBS Game Capture can also block Extra frames. |
+| [docs/advanced.md](docs/advanced.md) | Settings and technical notes: camera prediction, frame generation and the HUD, latency, extra frames, diagnostics. |
+| [docs/gtx-software-warp.md](docs/gtx-software-warp.md) | The software warp: what the fallback does, raw input takeover, limits, checking the build. |
+| [docs/base-fps.md](docs/base-fps.md) | How the Base FPS cap works. |
+| [docs/plan-session-diagnostics.md](docs/plan-session-diagnostics.md) | The session recorder's design and file layout. |
+| [docs/plan-upscaler-games.md](docs/plan-upscaler-games.md) | Bright Memory: Infinite findings (dated proposal; the Streamline 1.x hook now lives in `src/sl1hook.*`). |
+| [docs/plan-v1.0.md](docs/plan-v1.0.md), [v1.1](docs/plan-v1.1.md), [v1.2](docs/plan-v1.2.md) | Dated work plans. |
+| [docs/log-report-2026-12-26.md](docs/log-report-2026-12-26.md) | Analysis of one ULTRAKILL session log. |
+| [docs/architecture-notes.md](docs/architecture-notes.md) | Contributor map: threads, locks, ownership, shared state. |
+| [docs/manual-install.md](docs/manual-install.md) | Upstream manual install for Cyberpunk 2077 on RTX cards (reference). |
+| [docs/research/](docs/research/) | Dated research notes: Frame Warp on Streamline 1.x, mouse-look smoothness, whether `nvngx_latewarp.dll` runs on Pascal, Reflex 2 on AMD, motion-aware reprojection, and more. |
+| [AGENTS.md](AGENTS.md) | Repository map and build/test commands for contributors. |
 
-#### HDR and RenoDX
+## Releases and version history
 
-v0.6.0 improves HUD separation for HDR10 PQ, including FP16 scene and HUD textures seen with RenoDX. This works with either timing mode. Regular Cyberpunk RenoDX is optional. Setup leaves it alone.
+| Release or tag | What it is |
+|---|---|
+| [v1.0-in-progress](https://github.com/rifataligamedev/WarpLatch/releases/tag/v1.0-in-progress) | **Version 1.0 in progress** (pre-release): the session diagnostics baseline. Source only. |
+| [v1.0-beta](https://github.com/rifataligamedev/WarpLatch/tree/v1.0-beta) | 1.0 beta: trust and rate fixes, per-device lifecycle, extra-layer stop log, offline checks. Source only; not yet passed the gameplay checks in `docs/plan-v1.0.md`. |
+| [v0.5](https://github.com/rifataligamedev/WarpLatch/tree/v0.5) | Fork version 0.5: refresh-paced extra layer, optional waitable swap chain, BGRA swap chains, steadier calibration verdicts. |
 
-**Crash on startup with RenoDX DLSS 5 v10.8.0?** Close the game and move `renodx-dlss5.addon64` outside the game folder to confirm the cause. Leave `renodx-cp2077.addon64` in place. Turning off the DLSS 5 effect alone may still allow the startup crash.
+The upstream project's own releases (v0.6.0, Cyberpunk 2077 and RTX cards) are on
+[chasmlol/reflex2-framewarp-reshade](https://github.com/chasmlol/reflex2-framewarp-reshade/releases) and do not
+include this fork's work.
 
-If that fixes startup and you want to keep DLSS 5, restore the file with the game closed and place [00-FrameWarp-NGX-Compat.addon64](https://github.com/chasmlol/reflex2-framewarp-reshade/releases/download/v0.6.0/00-FrameWarp-NGX-Compat.addon64) beside it in `bin\x64`. Keep the filename. This **optional, experimental** helper keeps three already-loaded NVIDIA libraries in memory until game exit. It allowed startup on one affected system. [Checks and removal](docs/advanced.md#dlss-5-startup-helper)
+## Credits and licence
 
-Skip the helper if the game already starts. Neither setup nor the manual ZIP installs it. FrameWarp doesn't include RenoDX or DLSS 5.
+- **Upstream:** [chasmlol/reflex2-framewarp-reshade](https://github.com/chasmlol/reflex2-framewarp-reshade),
+  MIT licence, Copyright (c) 2026 chasmlol. The runtime wrapper follows
+  [chasmlol/reflex2-warp-lab](https://github.com/chasmlol/reflex2-warp-lab).
+- **Bundled third-party code:** Microsoft Detours 4.0.1 in `third_party/detours/` (MIT, Copyright (c) Microsoft
+  Corporation).
+- **Fetched at build time (not in this repository):** ReShade 6.8.0 add-on headers (BSD 3-Clause), Dear ImGui
+  1.92.5 (MIT), NVIDIA Streamline v2.12.0 NGX SDK headers and import library.
+- **Not included and not covered by this repository's licence:** NVIDIA's runtime DLLs (`nvngx_latewarp.dll`)
+  and Microsoft's shader compiler (`dxcompiler.dll`, `dxil.dll`).
 
-### Uninstall
-
-Close the game. Run setup and choose **Uninstall** for a managed installation. For a manual install, remove `FrameWarp.addon64`. Remove the optional helper separately if you added it. Keep shared DLLs that other mods use. Settings remain available for reinstalling.
-
-### Help and development
-
-[Discord](https://discord.gg/zd5C6dv3y) · [Report an issue](https://github.com/chasmlol/reflex2-framewarp-reshade/issues) · [Advanced settings and building from source](docs/advanced.md) · [Installer development](installer/README.md)
-
-For bug reports, include the game version, GPU, driver, base FPS, multiplier, timing mode, HDR setting and relevant `[Frame Warp]` lines from `bin\x64\ReShade.log`. Review logs for personal paths before sharing.
-
-**Single-player Cyberpunk 2077 only.** FrameWarp hooks game functions and modifies HUD shaders in memory. Never load it into an anti-cheat or online game, including THE FINALS.
-
-[MIT licence](LICENSE) for this project's code. The NVIDIA runtime is obtained separately. This project is independent of NVIDIA, Embark Studios, CD PROJEKT RED and ReShade.
+The licence text is in [LICENSE](LICENSE) (MIT, plus a paragraph saying it covers only the files in this
+repository; GitHub therefore shows it as "Other" rather than detecting MIT). Use it in single-player games only.

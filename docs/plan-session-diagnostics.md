@@ -3,7 +3,10 @@
 Date: 31 December 2026
 Base: main at ff87b83 (add-on build 3028678; the v1.0-beta tag is 580b09f, v0.5 is 6a0753f; the build stays
 beta).
-Status: plan only - not implemented yet. No source file has been changed for it.
+Status: implemented in commit bdab835 (31 December 2026, tag v1.0-in-progress): `src/session_record.h/.cpp`,
+the observation hooks in `src/framewarp.cpp`, the result codes in `src/layer_objects.*`, and offline tests in
+`tests/session_record_tests.h`. One real session on that built add-on is still to be run to confirm the
+clean shutdown and the hand-over check lines in the field.
 
 Revision 2 (31 December 2026): the timeline is a hand-over timeline, not a record of what the monitor showed;
 the layer's completion is read from the layer's own fence, not the watcher's; pictures that were not handed
