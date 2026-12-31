@@ -7012,6 +7012,9 @@ static bool aim_again(Own &own, uint64_t now, uint64_t *selected = nullptr)
 	// a whole game frame at a time, whenever the game hands its next camera over.)
 	if (!own.extra && own.aim_next && aim_next_camera(own, now))
 		return true;
+	// (Nothing asks for this aim: return before reading the stick or taking g_next_lock.)
+	if (!own.again && !(own.extra && (own.again_mouse || own.again_reads)))
+		return false;
 	gate_aim::AgainIn in;
 	in.extra = own.extra;
 	in.again = own.again;
