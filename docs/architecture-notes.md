@@ -413,7 +413,7 @@ Do not reorder these stages without proving the dependency the new order would c
 comments in the source.
 
 Step 2 moved the straight-release stages (b2)-(l) into named helpers that `release_device_objects` calls in the
-order of the table: `release_depth_copies` (b2, followed by `over_forget_objects`), `release_watcher_state` (c),
+order of the table: `depth_forget` (b2, followed by `over_forget_objects`), `release_watcher_state` (c),
 `release_pass_objects` (d), `smear_forget` (f), `hold_forget` (g), `plain_forget` (h),
 `bare_forget` (i), `hudlook_forget` (j) and `release_device_record` (l). Stages (e) and (k) stay one line
 at the call site, and stages (0), (a), (b) and the pending-release handling stay in `release_device_objects`
@@ -584,6 +584,25 @@ draws go at the next look's start). The lifecycle test records two pipelines thr
 checks the count and, after release, checks the map is empty through `hudlook_pipeline_count`; it no longer touches
 the diagnostic's storage. `src/hud_look.cpp` is on all four compile lines (the two add-on builds and the two
 camera-test builds).
+
+Step 14 extracted the game's depth copies (release stage (b2)). The tagged resource (`DepthTag`) and its state and size,
+the three copied textures and their size-and-format record, the copy counter, the format families
+(`depth_copy_format`) and the copying (`depth_copy`, formerly `copy_depth`) moved from `framewarp.cpp` into
+`src/depth_copies.cpp` and `src/depth_copies.h`. The copying and the record are unchanged; the host supplies the lock
+(`&g_lock`), the device (`&g_device`), the texture maker, the retired-picture callback (the old direct retired-list
+push under the lock now goes through `retire_texture`; the critical section is recursive), the retired list's clear and
+the two frame markers (`frame_note_depth` and `frames_forget_depth` in `framewarp.cpp`, which replace the old direct
+`frame_for` writes and all-frame loop). `depth_copies.h` exposes `DepthHost`, `depth_bind`, `DepthTag`, `DepthCopies`,
+`depth_get`, `depth_set_tag`, `depth_copy`, `depth_copy_format`, `depth_copies_taken` and `depth_forget`. The
+handlers set the tag through `depth_set_tag`; `sl1_evaluate` reads it through `depth_get`; the report takes the
+counter through `depth_copies_taken`; the present path takes the frame's texture through `depth_get`. Release stage
+(b2) stays in the same place and now calls `depth_forget()`, which does what `release_depth_copies` did under the same
+lock (the three copies, their record, the tag, the retired list and every frame's depth marker). `AddonInit` and the
+camera test's `install_test_host` bind `DepthHost`. The lifecycle test makes the three ring copies the real way
+through `depth_copy` on a list of device 1, stages the tagged depth and a retired picture, checks the record, the ring
+and the frame markers before and after release through `depth_get`, and no longer touches the module's storage; the
+Streamline 1.x HUD test sets the tag and resets through the module's calls. `src/depth_copies.cpp` is on all four
+compile lines (the two add-on builds and the two camera-test builds).
 
 | Stage | Line | What happens | On failure |
 |---|---|---|---|

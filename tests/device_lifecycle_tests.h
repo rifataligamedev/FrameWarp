@@ -296,29 +296,38 @@ static void test_device_lifecycle()
 
 	// 3b. The game's depth copies as they stand after the game's frames were copied on device 1: three textures of
 	//     the ring, their size-and-format record, one texture retired from the ring, the game's tagged depth resource
-	//     remembered, and a frame pointing into the ring. A new device must not find any of this.
+	//     remembered, and a frame pointing into the ring. A new device must not find any of this. (The three copies
+	//     are made the real way, through depth_copy on a list of this device.)
 	ComPtr<ID3D12Resource> tagged = texture(DXGI_FORMAT_R32_TYPELESS, 64, 36, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);
 	assert(tagged != nullptr && lifecycle_on(tagged.Get(), device1.Get()));
 	tagged->SetName(L"lifecycle tagged depth");
-	for (ComPtr<ID3D12Resource> &depth : g_depth)
-	{
-		depth = texture(DXGI_FORMAT_R32_TYPELESS, 64, 36, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);
-		assert(depth != nullptr && lifecycle_on(depth.Get(), device1.Get()));
-		depth->SetName(L"lifecycle depth ring");
-	}
-	g_depth_like[0] = 64;
-	g_depth_like[1] = 36;
-	g_depth_like[2] = static_cast<uint64_t>(DXGI_FORMAT_R32_TYPELESS);
+	ComPtr<ID3D12CommandAllocator> depth_allocator;
+	ComPtr<ID3D12GraphicsCommandList> depth_list;
+	assert(SUCCEEDED(device1->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&depth_allocator))));
+	assert(SUCCEEDED(device1->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, depth_allocator.Get(), nullptr, IID_PPV_ARGS(&depth_list))));
+	DepthTag depth_tag;
+	depth_tag.texture = tagged.Get();
+	depth_tag.state = static_cast<uint32_t>(D3D12_RESOURCE_STATE_DEPTH_WRITE);
+	depth_tag.size[0] = 64;
+	depth_tag.size[1] = 36;
+	depth_set_tag(depth_tag);
+	for (uint32_t i = 0; i < 3; i++)
+		depth_copy(i, depth_list.Get());
+	assert(SUCCEEDED(depth_list->Close()));
+	depth_list.Reset();
+	depth_allocator.Reset();
 	g_retired.clear();
 	g_retired.emplace_back(g_presents.load() + 600, texture(DXGI_FORMAT_R32_TYPELESS, 64, 36, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL));
 	assert(g_retired.back().second != nullptr && lifecycle_on(g_retired.back().second.Get(), device1.Get()));
 	g_retired.back().second->SetName(L"lifecycle retired depth");
-	g_depth_tag.texture = tagged.Get();
-	g_depth_tag.state = static_cast<uint32_t>(D3D12_RESOURCE_STATE_DEPTH_WRITE);
-	g_depth_tag.size[0] = 64;
-	g_depth_tag.size[1] = 36;
-	for (Frame &frame : g_frames)
-		frame.depth = 0;
+	{
+		const DepthCopies depths = depth_get();
+		for (int i = 0; i < 3; i++)
+			assert(depths.depth[i] != nullptr && lifecycle_on(depths.depth[i], device1.Get()));
+		assert(depths.like[0] == 64 && depths.like[1] == 36 && depths.like[2] == static_cast<uint64_t>(DXGI_FORMAT_R32_FLOAT));
+		assert(depths.tag.texture == tagged.Get() && depths.tag.state == static_cast<uint32_t>(D3D12_RESOURCE_STATE_DEPTH_WRITE));
+	}
+	assert(frame_for(0).depth == 0 && frame_for(1).depth == 1 && frame_for(2).depth == 2);
 
 	puts("  device lifecycle 3b: depth copies in place");
 
@@ -367,9 +376,12 @@ static void test_device_lifecycle()
 		assert(!g_over_screen_up.load() && g_over_test_chain.load() == nullptr && g_over_window.load() == nullptr);
 		// The game's depth copies, their record, the tagged resource and the retired textures are gone, and no frame
 		// points into the ring.
-		for (int i = 0; i < 3; i++)
-			assert(g_depth[i] == nullptr && g_depth_like[i] == 0);
-		assert(g_depth_tag.texture == nullptr && g_depth_tag.state == 0 && g_depth_tag.size[0] == 0 && g_depth_tag.size[1] == 0);
+		{
+			const DepthCopies depths = depth_get();
+			for (int i = 0; i < 3; i++)
+				assert(depths.depth[i] == nullptr && depths.like[i] == 0);
+			assert(depths.tag.texture == nullptr && depths.tag.state == 0 && depths.tag.size[0] == 0 && depths.tag.size[1] == 0);
+		}
 		assert(g_retired.empty());
 		for (const Frame &frame : g_frames)
 			assert(frame.depth == -1);
@@ -407,12 +419,15 @@ static void test_device_lifecycle()
 	assert(g_list != nullptr && g_fence != nullptr && g_gate != nullptr && g_watch_thread != nullptr && g_done != nullptr && g_sent_event != nullptr);
 	for (int i = 0; i < 4; i++)
 		assert(g_own[i].views != nullptr && g_own[i].buffer != nullptr && g_own[i].allocator != nullptr && g_own[i].map != nullptr);
-	for (int i = 0; i < 3; i++)
-		assert(g_depth[i] != nullptr);
-	assert(g_depth_like[0] == 64 && g_depth_like[1] == 36 && g_depth_like[2] == static_cast<uint64_t>(DXGI_FORMAT_R32_TYPELESS));
-	assert(g_depth_tag.texture == tagged.Get() && !g_retired.empty());
-	for (const Frame &frame : g_frames)
-		assert(frame.depth == 0);
+	{
+		const DepthCopies depths = depth_get();
+		for (int i = 0; i < 3; i++)
+			assert(depths.depth[i] != nullptr);
+		assert(depths.like[0] == 64 && depths.like[1] == 36 && depths.like[2] == static_cast<uint64_t>(DXGI_FORMAT_R32_FLOAT));
+		assert(depths.tag.texture == tagged.Get());
+	}
+	assert(!g_retired.empty());
+	assert(frame_for(0).depth == 0 && frame_for(1).depth == 1 && frame_for(2).depth == 2);
 	// Making the add-on's objects again while the release is pending changes nothing.
 	assert(!own_objects());
 	assert(g_list_device.Get() == device1.Get() && g_release_pending.load() && g_release_device.Get() == device1.Get());
@@ -440,13 +455,16 @@ static void test_device_lifecycle()
 	assert(g_release_pending.load() && g_release_device.Get() == device1.Get());
 	assert(g_over_queue != nullptr && g_over_fence != nullptr);
 	assert(g_extra_list != nullptr && g_extra_allocator != nullptr && g_extra_own != nullptr);
-	for (int i = 0; i < 3; i++)
-		assert(g_depth[i] != nullptr);
-	assert(g_depth_like[0] == 64 && g_depth_like[1] == 36 && g_depth_like[2] == static_cast<uint64_t>(DXGI_FORMAT_R32_TYPELESS));
-	assert(g_depth_tag.texture == tagged.Get() && g_depth_tag.state == static_cast<uint32_t>(D3D12_RESOURCE_STATE_DEPTH_WRITE));
-	assert(g_depth_tag.size[0] == 64 && g_depth_tag.size[1] == 36 && !g_retired.empty() && g_retired.back().second != nullptr);
-	for (const Frame &frame : g_frames)
-		assert(frame.depth == 0);
+	{
+		const DepthCopies depths = depth_get();
+		for (int i = 0; i < 3; i++)
+			assert(depths.depth[i] != nullptr);
+		assert(depths.like[0] == 64 && depths.like[1] == 36 && depths.like[2] == static_cast<uint64_t>(DXGI_FORMAT_R32_FLOAT));
+		assert(depths.tag.texture == tagged.Get() && depths.tag.state == static_cast<uint32_t>(D3D12_RESOURCE_STATE_DEPTH_WRITE));
+		assert(depths.tag.size[0] == 64 && depths.tag.size[1] == 36);
+	}
+	assert(!g_retired.empty() && g_retired.back().second != nullptr);
+	assert(frame_for(0).depth == 0 && frame_for(1).depth == 1 && frame_for(2).depth == 2);
 	assert(g_list != nullptr && g_fence != nullptr && g_gate != nullptr);
 	for (int i = 0; i < 4; i++)
 		assert(g_own[i].views != nullptr && g_own[i].buffer != nullptr && g_own[i].allocator != nullptr && g_own[i].map != nullptr);

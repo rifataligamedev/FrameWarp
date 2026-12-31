@@ -256,22 +256,19 @@ static void test_sl1_hud_and_gun_warp()
 	draw_signature.Reset();
 
 	// 1. The depth copied into the add-on's own, as Streamline 1.x's tag leads to it; the copy is read as its float plane.
-	for (ComPtr<ID3D12Resource> &old : g_depth)
-		old.Reset();
-	memset(g_depth_like, 0, sizeof(g_depth_like));
-	for (Frame &frame : g_frames)
-		frame.depth = -1;
-	g_depth_tag = DepthTag{};
-	g_depth_tag.texture = game_depth.Get();
-	g_depth_tag.state = D3D12_RESOURCE_STATE_DEPTH_WRITE;
-	g_depth_tag.size[0] = W;
-	g_depth_tag.size[1] = H;
-	copy_depth(5, gpu.list.Get());
+	depth_forget();
+	DepthTag tag;
+	tag.texture = game_depth.Get();
+	tag.state = D3D12_RESOURCE_STATE_DEPTH_WRITE;
+	tag.size[0] = W;
+	tag.size[1] = H;
+	depth_set_tag(tag);
+	depth_copy(5, gpu.list.Get());
 	gpu.finish();
-	g_depth_tag = DepthTag{};
+	depth_set_tag(DepthTag{});
 	Frame &frame = frame_for(5);
 	assert(frame.index == 5 && frame.depth >= 0 && frame.depth_size[0] == W && frame.depth_size[1] == H);
-	ID3D12Resource *const copied_depth = g_depth[frame.depth].Get();
+	ID3D12Resource *const copied_depth = depth_get().depth[frame.depth];
 	assert(copied_depth->GetDesc().Format == DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS);
 
 	// 2. The gun's mask from that depth: every pixel of the gun's region (nearer than the distance) marked, no other.
@@ -639,12 +636,7 @@ static void test_sl1_hud_and_gun_warp()
 	}
 
 	// (Put the shared state back for the tests that follow, as test_hold_hud does.)
-	g_depth_tag = DepthTag{};
-	for (ComPtr<ID3D12Resource> &old : g_depth)
-		old.Reset();
-	memset(g_depth_like, 0, sizeof(g_depth_like));
-	for (Frame &f : g_frames)
-		f.depth = -1;
+	depth_forget();
 	pass_forget();
 	for (Own &own : g_own)
 		own.views.Reset();
