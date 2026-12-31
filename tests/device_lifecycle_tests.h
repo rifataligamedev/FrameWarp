@@ -242,6 +242,13 @@ static void test_device_lifecycle()
 		const PassObjects gate = pass_get(PassId::Gate);
 		assert(gate.signature != nullptr && lifecycle_on(gate.signature, device1.Get()) && gate.pipeline == nullptr);
 	}
+	// A pipeline seen by the HUD look diagnostic on device 1: release stage (j) must clear its map.
+	{
+		std::lock_guard<std::mutex> lock(g_hudlook_lock);
+		g_hud_pipelines[1] = HudPipeline{};
+		g_hud_pipelines[2] = HudPipeline{};
+		assert(!g_hud_pipelines.empty());
+	}
 
 	puts("  device lifecycle 3: half-made state in place");
 
@@ -314,13 +321,6 @@ static void test_device_lifecycle()
 			assert(g_bare_allocator[i] == nullptr && g_bare_views[i] == nullptr && g_bare_sent_of[i] == 0);
 		for (int i = 0; i < 3; i++)
 			assert(g_bare_like[i] == 0);
-		assert(g_hud_list == nullptr && g_hud_fence == nullptr && g_hud_done == nullptr);
-		assert(g_hud_in == nullptr && g_hud_cand_copy == nullptr && g_hud_out == nullptr && g_hud_sent == 0 && g_hud_dbg_lists == 0 && !g_hud_failed);
-		for (int i = 0; i < 4; i++)
-			assert(g_hud_allocator[i] == nullptr && g_hud_views[i] == nullptr && g_hud_sent_of[i] == 0);
-		for (int i = 0; i < 3; i++)
-			assert(g_hud_like[i] == 0);
-		assert(g_hud_signature == nullptr && g_hud_pipeline == nullptr);
 		{
 			std::lock_guard<std::mutex> lock(g_hudlook_lock);
 			assert(g_hud_pipelines.empty());
@@ -400,7 +400,7 @@ static void test_device_lifecycle()
 	g_test_wait_fail.store(false);
 	mark = test_lines.size();
 	assert(release_device_objects(device1.Get()));
-	assert(cal_said_since(mark, "Frame Warp device: let go of the objects made on this device (own objects, passes, bridge, smear, hold, plain fence, layer thread and its objects, depth copies, bare HUD, HUD debug, calibration)"));
+	assert(cal_said_since(mark, "Frame Warp device: let go of the objects made on this device (own objects, passes, bridge, smear, hold, plain fence, layer thread and its objects, depth copies, bare HUD, HUD look, calibration)"));
 	// The thread has really ended: the handle the test kept is signalled. Its window is destroyed, and its swap chain
 	// let go of (the test's copy was the only reference left beside the thread's own).
 	assert(WaitForSingleObject(thread1, 0) == WAIT_OBJECT_0);

@@ -62,7 +62,7 @@ enum class PassBuildState
 PassBuildState pass_build_state();
 
 // A compute pass that reads `reads` textures and writes one (and takes two numbers, if `numbers`). Also used by
-// the add-on's other compute passes (the black view's codes and the HUD debug pass), which stay in framewarp.cpp.
+// the add-on's other compute pass (the black view's codes), which stays in framewarp.cpp.
 bool pass_compile(const char *source, size_t size, const char *name, uint32_t reads, bool numbers,
 	Microsoft::WRL::ComPtr<ID3D12RootSignature> &signature, Microsoft::WRL::ComPtr<ID3D12PipelineState> &pipeline);
 // Makes the twelve passes once, then the slot heaps. A failure leaves what was already made and the state NotReady.

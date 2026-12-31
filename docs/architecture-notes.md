@@ -450,7 +450,19 @@ the camera test's compile line and never in the add-on): before a pass is compil
 but before its pipeline, and (by binding a failing slot-heap callback) after all twelve are made. The `PassHost`
 bindings in `AddonInit` and `install_test_host` now pass `std::addressof(g_list_device)`: `&g_list_device` selects
 `ComPtr`'s own `operator&`, whose conversion to `ComPtr*` clears the pointer. Shader text, pass order, dispatch,
-`pass_heaps` and release stage (d) are unchanged. The line numbers in the tables are still the snapshot at `e5a1b24`.
+`pass_heaps` and release stage (d) are unchanged. Step 7 removed the parked green-tint HUD experiment: the
+`HUD_EXPERIMENT_PARKED` switch and everything that existed only for it in `framewarp.cpp` (the candidate records
+and tuning atomics, `hud_debug_wanted`/`hud_debug_note_state`/`hud_debug_clear`/`hud_debug_targets`, the
+`HUD_DEBUG_SOURCE` shader, its device objects, `hud_objects`, `hud_save_bmp`, `hud_debug_present`, its call before
+`warp_at_present`, its four config reads in `AddonInit`, and its globals in the lifecycle test's release checks).
+The shared infrastructure it sat beside is kept: `game_depth_barrier` and `game_depth_targets` (depth tracking for
+the generic fallback) and their registrations, and the separate `framewarp-hud.on` diagnostic (`g_hud_pipelines`,
+`g_hud_lists`, `hudlook_*` and its event registrations). Release stage (j) remains in the same position and now
+calls `release_hud_look()`, which clears `g_hud_pipelines` under `g_hudlook_lock`; the lifecycle test fills that
+map before the release and checks it is empty afterwards. The release log line names `HUD look` in place of
+`HUD debug`. The twelve passes, their recipes, dispatch, shader text, root-signature layouts, `pass_compile` (now
+used only by the look's codes pass) and the release stage order are unchanged. The line numbers in the tables are
+still the snapshot at `e5a1b24`.
 
 | Stage | Line | What happens | On failure |
 |---|---|---|---|

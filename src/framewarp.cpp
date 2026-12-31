@@ -1967,150 +1967,6 @@ static constexpr uint32_t BARRIER_NOTES = 256;
 static BarrierNote g_barrier_notes[BARRIER_NOTES];
 static uint32_t g_barrier_next = 0;
 
-// --- The HUD experiment: what counts as HUD, shown as a green tint -------------------------------
-// PARKED: ULTRAKILL's two full-screen targets turned out to be the complete frame (stored upside down)
-// and a blank white target, so comparing against them can never isolate the HUD. The code is kept for
-// reference, but it is off: not ticked in the menu, not loaded from the ini, not called at the present.
-static constexpr bool HUD_EXPERIMENT_PARKED = true;
-// A pixel counts as HUD when it differs from a picture without the HUD. That picture is taken to be
-// the last full-screen target the game drew into that is not one of the swap chain's own buffers:
-// at the present it is copied on the add-on's own command list (never inside the game's frame),
-// into a texture of ours. The slider is the difference a pixel must have (the largest of red, green
-// and blue) before it starts to count: the tint fades in from the slider's value to twice it.
-// Which target is the right one is up to the game; the settings hold a hidden index (HudCandidate,
-// 0 = the one drawn into last) for trying the ones before it.
-static std::atomic<bool> g_hud_show{true};
-static std::atomic<float> g_hud_threshold{0.03f};
-static std::atomic<int> g_hud_view{0};       // 0: the picture with the green tint; 1: the picture without the HUD
-static std::atomic<int> g_hud_pick{0};       // which candidate, newest first (not in the menu)
-static constexpr int HUD_CANDS = 16;
-struct HudCand
-{
-	uint64_t handle = 0;
-	ComPtr<ID3D12Resource> resource;
-	DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
-	uint32_t state = 0;
-	bool state_known = false;
-	uint64_t bound = 0;                      // the present count when it was last bound to draw into
-	uint64_t serial = 0;                     // bind order: higher is later (binds in one frame share the present count)
-};
-static HudCand g_hud_cands[HUD_CANDS];
-static uint64_t g_hud_bind_serial = 0;
-static uint64_t g_hud_backs[16];
-static uint32_t g_hud_back_count = 0;
-static std::atomic<uint64_t> g_hud_seen{0}, g_hud_missed{0}, g_hud_drawn{0};
-static uint64_t g_hud_told_us = 0;
-// 1: the pictures are asked for (the menu's button); 2: they are on their way back from the card; 0: nothing.
-static std::atomic<int> g_hud_save{0};
-
-static bool hud_debug_wanted()
-{
-	return !HUD_EXPERIMENT_PARKED && (g_hud_show.load(std::memory_order_relaxed) || g_hud_view.load(std::memory_order_relaxed) != 0);
-}
-
-// (Under the lock, from the barrier event.)
-static void hud_debug_note_state(uint64_t handle, uint32_t state)
-{
-	for (HudCand &one : g_hud_cands)
-		if (one.handle == handle)
-		{
-			one.state = state;
-			one.state_known = true;
-		}
-}
-
-static void hud_debug_clear()
-{
-	EnterCriticalSection(&g_lock);
-	for (HudCand &one : g_hud_cands)
-		one = HudCand{};
-	g_hud_back_count = 0;
-	LeaveCriticalSection(&g_lock);
-}
-
-// A render target bound for drawing: a full-screen target of the swap chain's size and a format the
-// compare reads is remembered (the swap chain's own buffers are left out at the present).
-static void hud_debug_targets(reshade::api::command_list *list, uint32_t count, const reshade::api::resource_view *targets)
-{
-	if (!hud_debug_wanted() || list == nullptr || targets == nullptr || count == 0)
-		return;
-	reshade::api::device *const device = list->get_device();
-	if (device == nullptr || device->get_api() != reshade::api::device_api::d3d12)
-		return;
-	const uint32_t back_w = g_back_width.load(std::memory_order_relaxed), back_h = g_back_height.load(std::memory_order_relaxed);
-	if (back_w == 0 || back_h == 0)
-		return;
-	for (uint32_t i = 0; i < count; i++)
-	{
-		if (targets[i].handle == 0)
-			continue;
-		const reshade::api::resource from = device->get_resource_from_view(targets[i]);
-		if (from.handle == 0)
-			continue;
-		const uint64_t handle = from.handle;
-		bool known = false;
-		EnterCriticalSection(&g_lock);
-		for (HudCand &one : g_hud_cands)
-			if (one.handle == handle)
-			{
-				one.bound = g_presents.load(std::memory_order_relaxed);
-				one.serial = ++g_hud_bind_serial;
-				known = true;
-				break;
-			}
-		LeaveCriticalSection(&g_lock);
-		if (known)
-			continue;
-		const reshade::api::resource_desc desc = device->get_resource_desc(from);
-		if (desc.type != reshade::api::resource_type::texture_2d || desc.texture.samples != 1 || desc.texture.depth_or_layers != 1 ||
-			desc.texture.width != back_w || desc.texture.height != back_h)
-			continue;
-		const DXGI_FORMAT made = readable(static_cast<DXGI_FORMAT>(static_cast<uint32_t>(desc.texture.format)));
-		if (made != DXGI_FORMAT_R8G8B8A8_UNORM && made != DXGI_FORMAT_R8G8B8A8_UNORM_SRGB)
-			continue;
-		EnterCriticalSection(&g_lock);
-		int slot = -1;
-		uint64_t oldest = ~0ull;
-		for (int c = 0; c < HUD_CANDS; c++)
-		{
-			if (g_hud_cands[c].handle == handle)
-			{
-				slot = c;
-				break;
-			}
-			if (g_hud_cands[c].handle == 0)
-			{
-				slot = c;
-				break;
-			}
-			if (g_hud_cands[c].serial < oldest)
-			{
-				oldest = g_hud_cands[c].serial;
-				slot = c;
-			}
-		}
-		HudCand &one = g_hud_cands[slot];
-		one = HudCand{};
-		one.handle = handle;
-		one.resource = reinterpret_cast<ID3D12Resource *>(handle);
-		one.format = made;
-		one.bound = g_presents.load(std::memory_order_relaxed);
-		one.serial = ++g_hud_bind_serial;
-		for (uint32_t n = 0; n < BARRIER_NOTES; n++)
-		{
-			const BarrierNote &note = g_barrier_notes[(g_barrier_next + BARRIER_NOTES - 1 - n) % BARRIER_NOTES];
-			if (note.resource == handle)
-			{
-				one.state = note.state;
-				one.state_known = true;
-				break;
-			}
-		}
-		g_hud_seen.fetch_add(1, std::memory_order_relaxed);
-		LeaveCriticalSection(&g_lock);
-	}
-}
-
 // Every transition the game puts on its resources (under the lock: the present reads the same).
 static void game_depth_barrier(reshade::api::command_list *, uint32_t count, const reshade::api::resource *resources, const reshade::api::resource_usage *,
 	const reshade::api::resource_usage *after)
@@ -2128,7 +1984,6 @@ static void game_depth_barrier(reshade::api::command_list *, uint32_t count, con
 		if (handle == 0)
 			continue;
 		g_barrier_notes[g_barrier_next++ % BARRIER_NOTES] = {handle, state};
-		hud_debug_note_state(handle, state);
 		if (g_game_depth.resource != nullptr && handle == reinterpret_cast<uint64_t>(g_game_depth.resource.Get()))
 			g_game_depth.state = static_cast<D3D12_RESOURCE_STATES>(state);
 	}
@@ -2139,7 +1994,6 @@ static void game_depth_barrier(reshade::api::command_list *, uint32_t count, con
 // up), single-sampled, and the largest such seen for this swap chain.
 static void game_depth_targets(reshade::api::command_list *list, uint32_t count, const reshade::api::resource_view *targets, reshade::api::resource_view dsv)
 {
-	hud_debug_targets(list, count, targets);
 	if (list == nullptr || dsv.handle == 0)
 		return;
 	reshade::api::device *const device = list->get_device();
@@ -11444,416 +11298,6 @@ static void hud_last(reshade::api::command_queue *queue, reshade::api::swapchain
 	g_bare_laid.fetch_add(1, std::memory_order_relaxed);
 }
 
-// --- The HUD experiment: at the present ---------------------------------------------------------
-
-static const char HUD_DEBUG_SOURCE[] = R"(
-cbuffer Params : register(b0)
-{
-	float DiffThreshold;
-	float Mode;
-};
-Texture2D<float4> Hudless : register(t0);
-Texture2D<float4> PresentCopy : register(t1);
-RWTexture2D<float4> Out : register(u0);
-[numthreads(8, 8, 1)]
-void main(uint3 at : SV_DispatchThreadID)
-{
-	uint width, height;
-	Out.GetDimensions(width, height);
-	if (at.x >= width || at.y >= height)
-		return;
-	float4 present = PresentCopy.Load(int3(at.xy, 0));
-	float4 hudless = Hudless.Load(int3(at.xy, 0));
-	if (Mode > 0.5)
-	{
-		Out[at.xy] = float4(hudless.rgb, present.a);
-		return;
-	}
-	float3 diff = abs(hudless.rgb - present.rgb);
-	float delta = max(max(diff.r, diff.g), diff.b);
-	float uiMask = smoothstep(DiffThreshold, DiffThreshold * 2.0, delta);
-	float3 tinted = lerp(present.rgb, float3(0.1, 1.0, 0.2), uiMask * 0.4);
-	Out[at.xy] = float4(tinted, present.a);
-}
-)";
-
-static ComPtr<ID3D12GraphicsCommandList> g_hud_list;
-static ComPtr<ID3D12CommandAllocator> g_hud_allocator[4];
-static ComPtr<ID3D12DescriptorHeap> g_hud_views[4];
-static uint64_t g_hud_sent_of[4] = {}, g_hud_sent = 0, g_hud_dbg_lists = 0;
-static ComPtr<ID3D12Fence> g_hud_fence;
-static HANDLE g_hud_done = nullptr;
-static ComPtr<ID3D12Resource> g_hud_in, g_hud_cand_copy, g_hud_out;
-static uint64_t g_hud_like[3] = {};
-static bool g_hud_failed = false;
-static ComPtr<ID3D12RootSignature> g_hud_signature;
-static ComPtr<ID3D12PipelineState> g_hud_pipeline;
-
-// What the experiment needs for pictures of this size: its own list (a few in turn), the pass and
-// three textures of ours (the picture shown, the picture without the HUD, the result).
-static bool hud_objects(const D3D12_RESOURCE_DESC &desc)
-{
-	if (g_hud_failed)
-		return false;
-	ID3D12Device *const device = g_device;
-	if (device == nullptr)
-		return false;
-	if (g_list_device == nullptr)
-		g_list_device = device;
-	if (g_hud_list == nullptr)
-	{
-		g_hud_failed = true;
-		if (!pass_compile(HUD_DEBUG_SOURCE, sizeof(HUD_DEBUG_SOURCE) - 1, "HUD debug", 2, true, g_hud_signature, g_hud_pipeline))
-			return false;
-		g_hud_done = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-		if (g_hud_done == nullptr || FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&g_hud_fence))))
-			return false;
-		for (int i = 0; i < 4; i++)
-		{
-			D3D12_DESCRIPTOR_HEAP_DESC heap = {};
-			heap.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-			heap.NumDescriptors = 3;
-			heap.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
-			if (FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&g_hud_allocator[i]))) ||
-				FAILED(device->CreateDescriptorHeap(&heap, IID_PPV_ARGS(&g_hud_views[i]))))
-				return false;
-		}
-		if (FAILED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, g_hud_allocator[0].Get(), nullptr, IID_PPV_ARGS(&g_hud_list))))
-			return false;
-		g_hud_list->Close();
-	}
-	const uint64_t like[3] = {desc.Width, desc.Height, static_cast<uint64_t>(desc.Format)};
-	if (memcmp(like, g_hud_like, sizeof(like)) != 0 || g_hud_in == nullptr || g_hud_cand_copy == nullptr || g_hud_out == nullptr)
-	{
-		EnterCriticalSection(&g_lock);
-		for (ComPtr<ID3D12Resource> *old : {std::addressof(g_hud_in), std::addressof(g_hud_cand_copy), std::addressof(g_hud_out)})
-			if (*old != nullptr)
-				g_retired.emplace_back(g_presents.load(std::memory_order_relaxed) + 600, std::move(*old));
-		LeaveCriticalSection(&g_lock);
-		g_hud_in = texture(desc.Format, desc.Width, desc.Height, D3D12_RESOURCE_FLAG_NONE);
-		// (The candidate's copy is read as plain R8G8B8A8 like the back buffer; an sRGB target copies in as it is.)
-		g_hud_cand_copy = texture(DXGI_FORMAT_R8G8B8A8_UNORM, desc.Width, desc.Height, D3D12_RESOURCE_FLAG_NONE);
-		g_hud_out = texture(desc.Format, desc.Width, desc.Height, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
-		memcpy(g_hud_like, like, sizeof(like));
-	}
-	g_hud_failed = false;
-	return g_hud_in != nullptr && g_hud_cand_copy != nullptr && g_hud_out != nullptr;
-}
-
-// (One of the HUD experiment's pictures, as the card wrote it, into a BMP next to the add-on.)
-static bool hud_save_bmp(const wchar_t *name, const uint8_t *bytes, const D3D12_PLACED_SUBRESOURCE_FOOTPRINT &print)
-{
-	const uint32_t width = print.Footprint.Width, height = print.Footprint.Height, pitch = print.Footprint.RowPitch;
-	// (The game's own pictures are often R8G8B8A8_TYPELESS: their bytes are the same as UNORM's.)
-	if (bytes == nullptr || width == 0 || height == 0 ||
-		(print.Footprint.Format != DXGI_FORMAT_R8G8B8A8_TYPELESS && print.Footprint.Format != DXGI_FORMAT_R8G8B8A8_UNORM &&
-			print.Footprint.Format != DXGI_FORMAT_R8G8B8A8_UNORM_SRGB))
-		return false;
-	FILE *const file = _wfsopen(beside(name).c_str(), L"wb", _SH_DENYWR);
-	if (file == nullptr)
-		return false;
-	BITMAPFILEHEADER head = {};
-	BITMAPINFOHEADER info = {};
-	head.bfType = 0x4D42;
-	head.bfOffBits = sizeof(head) + sizeof(info);
-	head.bfSize = head.bfOffBits + width * height * 3;
-	info.biSize = sizeof(info);
-	info.biWidth = static_cast<LONG>(width);
-	info.biHeight = -static_cast<LONG>(height);
-	info.biPlanes = 1;
-	info.biBitCount = 24;
-	fwrite(&head, sizeof(head), 1, file);
-	fwrite(&info, sizeof(info), 1, file);
-	std::vector<uint8_t> line((width * 3 + 3) & ~3u);
-	for (uint32_t y = 0; y < height; y++)
-	{
-		const uint8_t *from = bytes + print.Offset + static_cast<size_t>(y) * pitch;
-		for (uint32_t x = 0; x < width; x++)
-		{
-			line[x * 3 + 0] = from[x * 4 + 2];
-			line[x * 3 + 1] = from[x * 4 + 1];
-			line[x * 3 + 2] = from[x * 4 + 0];
-		}
-		fwrite(line.data(), 1, line.size(), file);
-	}
-	fclose(file);
-	return true;
-}
-
-// At the present, before the warp: the picture about to be shown is tinted green where it differs
-// from the copy of the candidate (the picture without the HUD), or that copy itself is shown (the
-// view setting). The result goes back into the back buffer before the warp takes it, so the tint
-// (or the picture without the HUD) is warped together with the frame and stays on the HUD's pixels.
-// (Comparing after the warp compared the warped picture with the unwarped one: every moved edge
-// counted as HUD.)
-static void hud_debug_present(reshade::api::command_queue *queue, reshade::api::swapchain *swapchain)
-{
-	if ((!hud_debug_wanted() && g_hud_save.load(std::memory_order_relaxed) != 1) || queue == nullptr || swapchain == nullptr)
-		return;
-	const uint64_t now = now_us();
-	// (Only when the game does not hand its frames to Streamline: the Streamline path's HUD is not touched.)
-	const uint64_t last_sl = g_last_sl_camera_us.load(std::memory_order_relaxed);
-	if (last_sl != 0 && now - last_sl <= 2000000)
-		return;
-	reshade::api::device *const rdev = swapchain->get_device();
-	if (rdev == nullptr || rdev->get_api() != reshade::api::device_api::d3d12)
-		return;
-	ID3D12Resource *const back = reinterpret_cast<ID3D12Resource *>(swapchain->get_current_back_buffer().handle);
-	ID3D12CommandQueue *const native_queue = reinterpret_cast<ID3D12CommandQueue *>(queue->get_native());
-	ID3D12Device *const device = reinterpret_cast<ID3D12Device *>(rdev->get_native());
-	if (back == nullptr || native_queue == nullptr || device == nullptr)
-		return;
-	const D3D12_RESOURCE_DESC desc = back->GetDesc();
-	if (desc.Format != DXGI_FORMAT_R8G8B8A8_UNORM)
-		return;
-	if (g_device == nullptr)
-		g_device = device;
-	EnterCriticalSection(&g_lock);
-	if (g_game_device == nullptr)
-		g_game_device = device;
-	LeaveCriticalSection(&g_lock);
-	const uint32_t backs = std::min<uint32_t>(swapchain->get_back_buffer_count(), 16);
-	EnterCriticalSection(&g_lock);
-	g_hud_back_count = backs;
-	for (uint32_t i = 0; i < backs; i++)
-		g_hud_backs[i] = swapchain->get_back_buffer(i).handle;
-	// (Candidates drawn into since the last few presents, newest first (by the order they were bound in:
-	// binds within one frame share the present count), the swap chain's buffers left out.)
-	struct Fresh
-	{
-		int index;
-		uint64_t serial, handle;
-	};
-	Fresh fresh[HUD_CANDS];
-	int fresh_count = 0;
-	const uint64_t present_now = g_presents.load(std::memory_order_relaxed);
-	for (int c = 0; c < HUD_CANDS; c++)
-	{
-		const HudCand &one = g_hud_cands[c];
-		if (one.handle == 0 || one.resource == nullptr || one.bound + 3 < present_now)
-			continue;
-		bool is_back = false;
-		for (uint32_t i = 0; i < g_hud_back_count; i++)
-			if (g_hud_backs[i] == one.handle)
-				is_back = true;
-		if (!is_back)
-			fresh[fresh_count++] = {c, one.serial, one.handle};
-	}
-	std::sort(fresh, fresh + fresh_count, [](const Fresh &a, const Fresh &b) { return a.serial != b.serial ? a.serial > b.serial : a.handle > b.handle; });
-	const int pick = std::clamp(g_hud_pick.load(std::memory_order_relaxed), 0, HUD_CANDS - 1);
-	HudCand chosen;
-	const bool have = pick < fresh_count && g_hud_cands[fresh[pick].index].state_known;
-	if (have)
-		chosen = g_hud_cands[fresh[pick].index];
-	// (What each fresh candidate is, for the log: number, handle, format, state and how many presents
-	// ago it was last drawn into. "state -1" means its state was never seen.)
-	char notes[HUD_CANDS * 48] = {};
-	const bool tell = now - g_hud_told_us > 5000000;
-	if (tell)
-	{
-		g_hud_told_us = now;
-		size_t used = 0;
-		for (int f = 0; f < fresh_count && f < 8; f++)
-		{
-			const HudCand &one = g_hud_cands[fresh[f].index];
-			const int wrote = snprintf(notes + used, sizeof(notes) - used, "%s%d: %llX fmt %d state %d age %llu", f == 0 ? "" : ", ", f,
-				static_cast<unsigned long long>(one.handle & 0xFFFFFF), static_cast<int>(one.format),
-				one.state_known ? static_cast<int>(one.state) : -1, static_cast<unsigned long long>(present_now - one.bound));
-			if (wrote > 0 && static_cast<size_t>(wrote) < sizeof(notes) - used)
-				used += static_cast<size_t>(wrote);
-		}
-	}
-	LeaveCriticalSection(&g_lock);
-	if (tell)
-		say("Frame Warp HUD experiment: %llu candidates seen, %llu frames tinted, %llu presents without one (%d to choose from now; pick %d; the one used: %s; %s)",
-			static_cast<unsigned long long>(g_hud_seen.load(std::memory_order_relaxed)), static_cast<unsigned long long>(g_hud_drawn.load(std::memory_order_relaxed)),
-			static_cast<unsigned long long>(g_hud_missed.load(std::memory_order_relaxed)), fresh_count, pick,
-			have ? "its state was seen" : "none", notes);
-	if (!have || !hud_objects(desc))
-	{
-		g_hud_missed.fetch_add(1, std::memory_order_relaxed);
-		return;
-	}
-	const D3D12_RESOURCE_STATES before = static_cast<D3D12_RESOURCE_STATES>(chosen.state);
-	const bool already = (chosen.state & D3D12_RESOURCE_STATE_COPY_SOURCE) != 0;
-	const int slot = static_cast<int>(g_hud_dbg_lists++ % 4);
-	if (g_hud_fence->GetCompletedValue() < g_hud_sent_of[slot] && SUCCEEDED(g_hud_fence->SetEventOnCompletion(g_hud_sent_of[slot], g_hud_done)))
-		WaitForSingleObject(g_hud_done, 2000);
-	if (FAILED(g_hud_allocator[slot]->Reset()) || FAILED(g_hud_list->Reset(g_hud_allocator[slot].Get(), nullptr)))
-		return;
-	ID3D12GraphicsCommandList *const list = g_hud_list.Get();
-	// (The picture shown into ours.)
-	D3D12_RESOURCE_BARRIER to[2] = {transition(back, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_SOURCE),
-		transition(g_hud_in.Get(), REST, D3D12_RESOURCE_STATE_COPY_DEST)};
-	list->ResourceBarrier(2, to);
-	list->CopyResource(g_hud_in.Get(), back);
-	// (The candidate into ours, then back to the state the game left it in.)
-	D3D12_RESOURCE_BARRIER cand[2] = {transition(chosen.resource.Get(), before, D3D12_RESOURCE_STATE_COPY_SOURCE),
-		transition(g_hud_cand_copy.Get(), REST, D3D12_RESOURCE_STATE_COPY_DEST)};
-	list->ResourceBarrier(already ? 1 : 2, already ? &cand[1] : cand);
-	list->CopyResource(g_hud_cand_copy.Get(), chosen.resource.Get());
-	D3D12_RESOURCE_BARRIER undone[3] = {transition(g_hud_in.Get(), D3D12_RESOURCE_STATE_COPY_DEST, REST),
-		transition(g_hud_cand_copy.Get(), D3D12_RESOURCE_STATE_COPY_DEST, REST),
-		transition(chosen.resource.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, before)};
-	list->ResourceBarrier(already ? 2 : 3, undone);
-	// (The compare: the candidate is t0, the picture shown t1, the result u0.)
-	ID3D12Device *const maker = g_list_device.Get();
-	const uint32_t step = maker->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-	D3D12_CPU_DESCRIPTOR_HANDLE at = g_hud_views[slot]->GetCPUDescriptorHandleForHeapStart();
-	maker->CreateShaderResourceView(g_hud_cand_copy.Get(), nullptr, at);
-	at.ptr += step;
-	maker->CreateShaderResourceView(g_hud_in.Get(), nullptr, at);
-	at.ptr += step;
-	maker->CreateUnorderedAccessView(g_hud_out.Get(), nullptr, nullptr, at);
-	ID3D12DescriptorHeap *const heaps[] = {g_hud_views[slot].Get()};
-	list->SetDescriptorHeaps(1, heaps);
-	list->SetComputeRootSignature(g_hud_signature.Get());
-	list->SetPipelineState(g_hud_pipeline.Get());
-	list->SetComputeRootDescriptorTable(0, g_hud_views[slot]->GetGPUDescriptorHandleForHeapStart());
-	const float how[2] = {std::clamp(g_hud_threshold.load(std::memory_order_relaxed), 0.0005f, 1.0f),
-		g_hud_view.load(std::memory_order_relaxed) != 0 ? 1.0f : 0.0f};
-	list->SetComputeRoot32BitConstants(1, 2, how, 0);
-	D3D12_RESOURCE_BARRIER out = transition(g_hud_out.Get(), REST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-	list->ResourceBarrier(1, &out);
-	list->Dispatch(static_cast<uint32_t>((desc.Width + 7) / 8), static_cast<uint32_t>((desc.Height + 7) / 8), 1);
-	// (The result into the back buffer, which goes back as it was found.)
-	D3D12_RESOURCE_BARRIER two[2] = {transition(g_hud_out.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
-		transition(back, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST)};
-	list->ResourceBarrier(2, two);
-	list->CopyResource(back, g_hud_out.Get());
-	D3D12_RESOURCE_BARRIER last[2] = {transition(back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT),
-		transition(g_hud_out.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, REST)};
-	list->ResourceBarrier(2, last);
-	// (The pictures for checking, if the menu's button was pressed: the frame as it is shown, and every picture it
-	// could be compared with, copied into memory the processor reads; written next to the add-on once the card is done.)
-	const bool save = g_hud_save.load(std::memory_order_relaxed) == 1;
-	const int save_count = save ? std::min(fresh_count, HUD_CANDS - 1) : 0;
-	struct SavedOne
-	{
-		ComPtr<ID3D12Resource> buffer;
-		D3D12_PLACED_SUBRESOURCE_FOOTPRINT print = {};
-	};
-	SavedOne saved[HUD_CANDS + 1];
-	bool saved_copied[HUD_CANDS + 1] = {}, saved_ready = false;
-	if (save)
-	{
-		ID3D12Resource *sources[HUD_CANDS + 1] = {};
-		sources[0] = g_hud_in.Get();
-		for (int f = 0; f < save_count; f++)
-			sources[1 + f] = g_hud_cands[fresh[f].index].resource.Get();
-		saved_ready = true;
-		for (int f = 0; f <= save_count && saved_ready; f++)
-		{
-			const D3D12_RESOURCE_DESC picture = sources[f]->GetDesc();
-			uint64_t bytes = 0;
-			g_device->GetCopyableFootprints(&picture, 0, 1, 0, &saved[f].print, nullptr, nullptr, &bytes);
-			D3D12_HEAP_PROPERTIES heap = {};
-			heap.Type = D3D12_HEAP_TYPE_READBACK;
-			D3D12_RESOURCE_DESC buffer = {};
-			buffer.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-			buffer.Width = bytes;
-			buffer.Height = 1;
-			buffer.DepthOrArraySize = 1;
-			buffer.MipLevels = 1;
-			buffer.SampleDesc.Count = 1;
-			buffer.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-			if (FAILED(g_device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &buffer, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
-					IID_PPV_ARGS(&saved[f].buffer))))
-				saved_ready = false;
-		}
-		if (saved_ready)
-		{
-			const auto keep = [&](ID3D12Resource *const source, int f, D3D12_RESOURCE_STATES was) {
-				D3D12_TEXTURE_COPY_LOCATION from = {}, into = {};
-				from.pResource = source;
-				from.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-				into.pResource = saved[f].buffer.Get();
-				into.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-				into.PlacedFootprint = saved[f].print;
-				D3D12_RESOURCE_BARRIER to = transition(source, was, D3D12_RESOURCE_STATE_COPY_SOURCE);
-				list->ResourceBarrier(1, &to);
-				list->CopyTextureRegion(&into, 0, 0, 0, &from, nullptr);
-				D3D12_RESOURCE_BARRIER undone = transition(source, D3D12_RESOURCE_STATE_COPY_SOURCE, was);
-				list->ResourceBarrier(1, &undone);
-				saved_copied[f] = true;
-			};
-			keep(sources[0], 0, REST);
-			for (int f = 0; f < save_count; f++)
-				if (g_hud_cands[fresh[f].index].state_known)
-					keep(sources[1 + f], 1 + f, static_cast<D3D12_RESOURCE_STATES>(g_hud_cands[fresh[f].index].state));
-		}
-	}
-	if (FAILED(list->Close()))
-		return;
-	ID3D12CommandList *const lists[] = {list};
-	native_queue->ExecuteCommandLists(1, lists);
-	g_hud_sent_of[slot] = ++g_hud_sent;
-	native_queue->Signal(g_hud_fence.Get(), g_hud_sent);
-	g_hud_drawn.fetch_add(1, std::memory_order_relaxed);
-	if (save)
-	{
-		if (!saved_ready)
-		{
-			g_hud_save.store(0, std::memory_order_relaxed);
-			say("Frame Warp HUD experiment: the pictures could not be saved (no memory for them, or none of the game's to compare with)");
-		}
-		else
-		{
-			if (g_hud_fence->SetEventOnCompletion(g_hud_sent, g_hud_done) == S_OK)
-				WaitForSingleObject(g_hud_done, 4000);
-			int written = 0;
-			// (What became of each picture that was not written, for the log: not copied, no memory to read it
-			// into, Map failed, or the BMP could not be written, with its format and size.)
-			char why[(HUD_CANDS + 1) * 40] = {};
-			size_t why_used = 0;
-			const auto note = [&](const char *what, int f) {
-				if (why_used + 40 < sizeof(why))
-					why_used += snprintf(why + why_used, sizeof(why) - why_used, " %d:%s", f, what);
-			};
-			for (int f = 0; f <= save_count; f++)
-			{
-				void *map = nullptr;
-				if (!saved_copied[f])
-				{
-					note("not copied", f);
-					continue;
-				}
-				if (saved[f].buffer == nullptr)
-				{
-					note("no buffer", f);
-					continue;
-				}
-				const HRESULT mapped = saved[f].buffer->Map(0, nullptr, &map);
-				if (FAILED(mapped) || map == nullptr)
-				{
-					char what[28];
-					snprintf(what, sizeof(what), "map %08X", static_cast<unsigned>(mapped));
-					note(what, f);
-					continue;
-				}
-				wchar_t name[48];
-				if (f == 0)
-					wcscpy_s(name, L"framewarp-hud-present.bmp");
-				else
-					swprintf_s(name, L"framewarp-hud-%d.bmp", f - 1);
-				if (hud_save_bmp(name, static_cast<const uint8_t *>(map), saved[f].print))
-					written++;
-				else
-				{
-					char what[36];
-					snprintf(what, sizeof(what), "not written fmt %u %ux%u", static_cast<unsigned>(saved[f].print.Footprint.Format),
-						saved[f].print.Footprint.Width, saved[f].print.Footprint.Height);
-					note(what, f);
-				}
-				saved[f].buffer->Unmap(0, nullptr);
-			}
-			g_hud_save.store(0, std::memory_order_relaxed);
-			say("Frame Warp HUD experiment: %d pictures written next to the add-on (framewarp-hud-present.bmp is the frame as it is shown; framewarp-hud-0.bmp is the picture drawn into last, then the ones before it in the order they were drawn into); the one compared is number %d; of %d asked for:%s",
-				written, pick, save_count + 1, why_used != 0 ? why : " all written");
-		}
-	}
-}
-
 // --- A look at how the game presents ---------------------------------------------
 
 // With a file framewarp-presents.on next to the add-on when the game starts:
@@ -12889,11 +12333,6 @@ static void on_present_inner(reshade::api::command_queue *queue, reshade::api::s
 	}
 	open_stale_gates(now_us());
 	g_taken_now = false;
-	// (The HUD experiment compares the picture with the one without the HUD before the warp takes it,
-	// so the tint (or that picture) is warped with the frame instead of being put on a moved picture.
-	// Parked: see HUD_EXPERIMENT_PARKED.)
-	if constexpr (!HUD_EXPERIMENT_PARKED)
-		hud_debug_present(queue, swapchain);
 	warp_at_present(queue, swapchain, picture);
 	// (A frame that was not warped is shown on the add-on's own layer as it is.)
 	if (!g_taken_now && g_extra_fps.load(std::memory_order_relaxed) > 0 && g_on.load() && !g_gave_up.load())
@@ -13066,34 +12505,11 @@ static void release_bare_hud()
 	g_bare_failed = false;
 }
 
-// (j) The HUD debug experiment.
-static void release_hud_debug()
+// (j) The HUD look diagnostic's pipeline map (framewarp-hud.on).
+static void release_hud_look()
 {
-	g_hud_list.Reset();
-	for (int i = 0; i < 4; i++)
-	{
-		g_hud_allocator[i].Reset();
-		g_hud_views[i].Reset();
-		g_hud_sent_of[i] = 0;
-	}
-	g_hud_sent = g_hud_dbg_lists = 0;
-	g_hud_fence.Reset();
-	if (g_hud_done != nullptr)
-	{
-		CloseHandle(g_hud_done);
-		g_hud_done = nullptr;
-	}
-	g_hud_in.Reset();
-	g_hud_cand_copy.Reset();
-	g_hud_out.Reset();
-	memset(g_hud_like, 0, sizeof(g_hud_like));
-	g_hud_failed = false;
-	g_hud_signature.Reset();
-	g_hud_pipeline.Reset();
-	{
-		std::lock_guard<std::mutex> hold(g_hudlook_lock);
-		g_hud_pipelines.clear();
-	}
+	std::lock_guard<std::mutex> hold(g_hudlook_lock);
+	g_hud_pipelines.clear();
 }
 
 // (l) The record of the device itself, when it is this one.
@@ -13184,14 +12600,14 @@ static bool release_device_objects(ID3D12Device *native)
 	release_plain_layer();
 	// (i) The bare-HUD experiment.
 	release_bare_hud();
-	// (j) The HUD debug experiment.
-	release_hud_debug();
+	// (j) The HUD look diagnostic's pipeline map.
+	release_hud_look();
 	// (k) The picture-measured turn.
 	cal_forget_all();
 	// (l) The record of the device itself, when it is this one.
 	release_device_record(native);
 	// (m) One line for the log.
-	say("Frame Warp device: let go of the objects made on this device (own objects, passes, bridge, smear, hold, plain fence, layer thread and its objects, depth copies, bare HUD, HUD debug, calibration)");
+	say("Frame Warp device: let go of the objects made on this device (own objects, passes, bridge, smear, hold, plain fence, layer thread and its objects, depth copies, bare HUD, HUD look, calibration)");
 	g_release_said_stage.store(0, std::memory_order_relaxed);
 	g_release_pending.store(false, std::memory_order_release);
 	g_release_device.Reset();
@@ -13233,7 +12649,6 @@ static void on_destroy_device(reshade::api::device *device)
 		g_big_texture = {};
 		g_big_view = {};
 	}
-	hud_debug_clear();
 	// (The game's depth buffer and the copy of it are of this device: let go of them.)
 	EnterCriticalSection(&g_lock);
 	g_game_depth = GameDepth{};
@@ -13552,7 +12967,6 @@ static void draw_settings(reshade::api::effect_runtime *)
 		}
 		tip("Leaves the HUD and other pixels that stay put where they are while the world behind them turns.\nStarts once the turn per count has been measured. The warp never samples the HUD: where the scene behind it was\nhidden, the game's own pixel is kept for a frame. Extra frames use the same HUD and the same mark.");
 	}
-	// The HUD experiment (what counts as HUD, tinted green) is parked: see HUD_EXPERIMENT_PARKED above.
 	// A look at the warp itself: not for play, and not kept from one run of the game to the next.
 	if (!ImGui::CollapsingHeader("Advanced", 0))
 		return;
@@ -13629,8 +13043,6 @@ static void on_init_swapchain(reshade::api::swapchain *swapchain, bool resize)
 	g_latency_at.store(0);
 	g_back_width.store(desc.texture.width);
 	g_back_height.store(desc.texture.height);
-	// (A new or resized swap chain: the full-screen targets followed for the HUD experiment are of the old one.)
-	hud_debug_clear();
 	// (A new or resized swap chain: the depth buffer followed before is of the old one; look for the game's again.)
 	EnterCriticalSection(&g_lock);
 	if (g_game_depth.resource != nullptr)
@@ -13711,22 +13123,6 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE addon_module, HMODULE re
 	reshade::register_event<reshade::addon_event::clear_depth_stencil_view>(game_depth_clear);
 	load_generic();
 	load_movement();
-	// (HoldHudAuto is read in load_generic; the HUD experiment below is still parked.)
-	if constexpr (!HUD_EXPERIMENT_PARKED)
-	{
-		bool show = false;
-		if (host::get_config("HudShow", show))
-			g_hud_show.store(show);
-		float threshold = 0.03f;
-		if (host::get_config("HudThreshold", threshold))
-			g_hud_threshold.store(std::clamp(threshold, 0.003f, 0.50f));
-		int view = 0;
-		if (host::get_config("HudView", view))
-			g_hud_view.store(std::clamp(view, 0, 1));
-		int pick = 0;
-		if (host::get_config("HudCandidate", pick))
-			g_hud_pick.store(std::clamp(pick, 0, HUD_CANDS - 1));
-	}
 	float limit = 80.f;
 	host::get_config("BaseFpsLimit", limit);
 	bool cap = false;
