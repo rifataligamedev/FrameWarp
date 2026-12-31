@@ -414,7 +414,7 @@ comments in the source.
 
 Step 2 moved the straight-release stages (b2)-(l) into named helpers that `release_device_objects` calls in the
 order of the table: `release_depth_copies` (b2, followed by `over_forget_objects`), `release_watcher_state` (c),
-`release_pass_objects` (d), `release_smear` (f), `release_hold_fallback` (g), `release_plain_layer` (h),
+`release_pass_objects` (d), `smear_forget` (f), `release_hold_fallback` (g), `release_plain_layer` (h),
 `release_bare_hud` (i), `release_hud_debug` (j) and `release_device_record` (l). Stages (e) and (k) stay one line
 at the call site, and stages (0), (a), (b) and the pending-release handling stay in `release_device_objects`
 itself. Step 3 moved the picture-measured turn calibration out of `framewarp.cpp` into `src/calibration.cpp` and
@@ -479,6 +479,21 @@ internals: it builds the real bridge on the WARP device, checks the borrowed obj
 release checks the snapshot is empty and the state is `Untried`. The BGRA bridge test reads its view through
 `back_get()` and releases with `back_forget()`. `src/back_bridge.cpp` is on all four compile lines (the two add-on
 builds and the two camera-test builds).
+
+Step 9 extracted the edge smear, the next group that owns its resources outright. Its shader source and comment, root
+signature, pipeline, picture (`g_smeared`), picture record (`g_smeared_like`), build state (`g_smear_tried`), the
+build and picture remake (`smear_objects`), the release and the dispatch (`smear_edge`) moved from `framewarp.cpp`
+into `src/smear.cpp` and `src/smear.h`. The shader text, root-signature layout, dispatch body and release body are
+unchanged. `smear.h` exposes `SmearBuildState`, `SmearObjects`, `smear_get` (borrowed raw pointers),
+`smear_build_state`, `smear_objects`, `smear_forget`, `smear_edge` and `smear_bind`; `SmearHost` carries the
+card's device, the texture maker (`texture`) and the retired-picture callback (`retire_texture`, which takes
+`g_lock` and puts the old picture on `g_retired` as the inline code did). `smear_edge` takes the slot heap and the
+camera buffer as raw arguments instead of `Own &`. The `Edge blur` strength (`g_smear`) and the counter
+(`g_smears`) stay in `framewarp.cpp`; the present path calls `smear_edge` and reads the written picture through
+`smear_get().picture` for its barriers and `put_on_back` in the same order. Release stage (f) stays in the same place
+and now calls `smear_forget()`. The lifecycle test builds the real smear on the WARP device, checks the borrowed
+snapshot and `Ready`, and after release checks every borrowed pointer is null and the state is `Untried`.
+`src/smear.cpp` is on all four compile lines (the two add-on builds and the two camera-test builds).
 
 | Stage | Line | What happens | On failure |
 |---|---|---|---|

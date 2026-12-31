@@ -177,11 +177,10 @@ static void test_device_lifecycle()
 
 	puts("  device lifecycle 2: card list remade");
 
-	// 3. A half-made state, as after failures partway through start-up: one real bridge signature and one real
-	//    smear signature on device 1, and the shared passes left by real partial builds. (The passes are let go of
-	//    first, then made to fail on purpose: before a pass is made, after a pass has its root signature but no
-	//    pipeline, and after all twelve are made when the slot heaps cannot be. The last build is left for the
-	//    release below to clear.)
+	// 3. A half-made state, as after failures partway through start-up: a real bridge and a real edge smear on
+	//    device 1, and the shared passes left by real partial builds. (The passes are let go of first, then made to
+	//    fail on purpose: before a pass is made, after a pass has its root signature but no pipeline, and after all
+	//    twelve are made when the slot heaps cannot be. The last build is left for the release below to clear.)
 	back_forget();
 	assert(back_objects());
 	assert(back_build_state() == BackBridgeState::Ready);
@@ -193,17 +192,15 @@ static void test_device_lifecycle()
 		for (int i = 0; i < 4; i++)
 			assert(bridge.views[i] != nullptr && lifecycle_on(bridge.views[i], device1.Get()));
 	}
-	g_smear_signature.Reset();
-	g_smear_pipeline.Reset();
-	g_smeared.Reset();
-	memset(g_smeared_like, 0, sizeof(g_smeared_like));
-	g_smear_tried = false;
+	smear_forget();
 	assert(smear_objects(DXGI_FORMAT_R8G8B8A8_UNORM, 64, 36));
-	g_smear_pipeline.Reset();
-	g_smeared.Reset();
-	memset(g_smeared_like, 0, sizeof(g_smeared_like));
-	g_smear_tried = true;
-	assert(g_smear_signature != nullptr && lifecycle_on(g_smear_signature.Get(), device1.Get()));
+	assert(smear_build_state() == SmearBuildState::Ready);
+	{
+		const SmearObjects smear = smear_get();
+		assert(smear.signature != nullptr && lifecycle_on(smear.signature, device1.Get()));
+		assert(smear.pipeline != nullptr && lifecycle_on(smear.pipeline, device1.Get()));
+		assert(smear.picture != nullptr && lifecycle_on(smear.picture, device1.Get()));
+	}
 	// The passes: let the complete set go, then make the real build fail at each of its points in turn.
 	pass_forget();
 	assert(pass_build_state() == PassBuildState::Untried && lifecycle_passes_absent(0, 12));
@@ -297,9 +294,11 @@ static void test_device_lifecycle()
 				assert(bridge.views[i] == nullptr);
 		}
 		assert(back_build_state() == BackBridgeState::Untried);
-		assert(g_smear_signature == nullptr && g_smear_pipeline == nullptr && g_smeared == nullptr && !g_smear_tried);
-		for (int i = 0; i < 3; i++)
-			assert(g_smeared_like[i] == 0);
+		{
+			const SmearObjects smear = smear_get();
+			assert(smear.signature == nullptr && smear.pipeline == nullptr && smear.picture == nullptr);
+		}
+		assert(smear_build_state() == SmearBuildState::Untried);
 		assert(g_hold_signature == nullptr && g_hold_pipeline == nullptr && !g_hold_tried && !g_hold_ok);
 		assert(g_plain_list == nullptr && g_plain_inside == nullptr && g_plain_fence == nullptr && g_plain_sent == 0 && g_plains == 0);
 		for (int i = 0; i < 4; i++)

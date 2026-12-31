@@ -75,6 +75,8 @@ static void install_test_host()
 	pass_bind(PassHost{std::addressof(g_list_device), &pass_heaps});
 	// The BGRA back bridge (src/back_bridge.cpp) is made on this device.
 	back_bind(BackBridgeHost{std::addressof(g_list_device)});
+	// The edge smear (src/smear.cpp) is made on this device and makes and retires its picture through these helpers.
+	smear_bind(SmearHost{std::addressof(g_list_device), &texture, &retire_texture});
 }
 // The add-on's use of base_cap: the limiter off by default and the Streamline Reflex lookup and sleep wrapper.
 // (The pure limiter tests, tests/base_cap_tests.h, run in build\logic_test.exe.)
