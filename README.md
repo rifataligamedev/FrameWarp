@@ -9,9 +9,10 @@ shows. Clicks, movement and the game simulation still run on the game's schedule
 
 > **Status: version 1.0 in progress.** The current pre-release,
 > [Version 1.0 in progress](https://github.com/rifataligamedev/WarpLatch/releases/tag/v1.0-in-progress), is a
-> working baseline for the session diagnostics recorder, not a finished 1.0. Release pages attach no binaries:
-> get the built add-on from the latest successful **Build add-on** workflow run
-> (Actions -> Build add-on -> Artifacts -> `FrameWarp-addon64`) or build it yourself.
+> working baseline for the session diagnostics recorder, not a finished 1.0. The baseline add-on
+> (`FrameWarp.addon64`, built from `bdab835`) is attached to that release; you can also get it from the latest
+> successful **Build add-on** workflow run (Actions -> Build add-on -> Artifacts -> `FrameWarp-addon64`) or
+> build it yourself.
 
 > **Testing status:** this fork has been tested only in **Bright Memory: Infinite** (on a GeForce GTX 1050 Ti).
 > It should work with other Streamline games, but none has been tested yet.
@@ -92,13 +93,19 @@ settings live under `FrameWarp` in `ReShade.ini`. "WarpLatch" is the name of thi
 
 ## Getting the add-on
 
-Release pages for this fork attach **no binaries** (`v1.0-in-progress`, `v1.0-beta` and `v0.5` are source
-tags only). Two ways to get `FrameWarp.addon64`:
+`FrameWarp.addon64` is available three ways. The
+[v1.0-in-progress release](https://github.com/rifataligamedev/WarpLatch/releases/tag/v1.0-in-progress) attaches
+the baseline build (built from `bdab835`, 718,336 bytes, SHA256
+`DD4A4812AD8D0300572D17BF64D9EF3924B1B43974BABD02B5798826F1BDBB22`); `v1.0-beta` and `v0.5` are source tags
+only.
 
-1. **GitHub Actions (nothing to install).** Open the repository's **Actions -> Build add-on**, pick the latest
+1. **Release download.** Open the [v1.0-in-progress release](https://github.com/rifataligamedev/WarpLatch/releases/tag/v1.0-in-progress)
+   and download `FrameWarp.addon64` from its assets. Check the SHA256 above after downloading.
+2. **GitHub Actions (nothing to install).** Open the repository's **Actions -> Build add-on**, pick the latest
    successful run and download **FrameWarp-addon64** from its **Artifacts** section. The ZIP contains
-   `FrameWarp.addon64`. CI runs the software-warp maths check, `build.bat` and `tests\run.bat`.
-2. **Build it yourself.** You need Windows 10/11 x64, Visual Studio 2022 or newer (or its Build Tools) with the
+   `FrameWarp.addon64`. CI runs the software-warp maths check, `build.bat` and `tests\run.bat`. The artifact
+   expires after 90 days; the release asset above does not.
+3. **Build it yourself.** You need Windows 10/11 x64, Visual Studio 2022 or newer (or its Build Tools) with the
    "Desktop development with C++" workload, Git with Git LFS, and Python 3 on PATH for the maths check. Run
    `build.bat`, then `tests\run.bat`. Both fetch the ReShade, ImGui and Streamline NGX headers into `deps/`
    first. The add-on is written to `build\FrameWarp.addon64`.
@@ -228,7 +235,7 @@ session on this build is still pending. The design notes are in
 
 | Release or tag | What it is |
 |---|---|
-| [v1.0-in-progress](https://github.com/rifataligamedev/WarpLatch/releases/tag/v1.0-in-progress) | **Version 1.0 in progress** (pre-release): the session diagnostics baseline. Source only. |
+| [v1.0-in-progress](https://github.com/rifataligamedev/WarpLatch/releases/tag/v1.0-in-progress) | **Version 1.0 in progress** (pre-release): the session diagnostics baseline. `FrameWarp.addon64` (built from `bdab835`) is attached. |
 | [v1.0-beta](https://github.com/rifataligamedev/WarpLatch/tree/v1.0-beta) | 1.0 beta: trust and rate fixes, per-device lifecycle, extra-layer stop log, offline checks. Source only; not yet passed the gameplay checks in `docs/plan-v1.0.md`. |
 | [v0.5](https://github.com/rifataligamedev/WarpLatch/tree/v0.5) | Fork version 0.5: refresh-paced extra layer, optional waitable swap chain, BGRA swap chains, steadier calibration verdicts. |
 
