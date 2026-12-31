@@ -429,8 +429,17 @@ add-on state). The two functions in `framewarp.cpp` remain as wrappers that gath
 cameras' matrices and update the same counters and record. `aim_again` still tries the next camera first, still
 takes `g_next_lock` to copy `g_next` before calling the pure decision when `own.place`, and still runs under
 `g_late_lock`; the lock order is unchanged. The old bodies were compared with the wrappers over an input table
-with no mismatch before they were removed, and `tests/gate_aim_tests.h` checks the pure decisions directly. The
-line numbers in the tables are still the snapshot at `e5a1b24`.
+with no mismatch before they were removed, and `tests/gate_aim_tests.h` checks the pure decisions directly. Step 5 moved
+the twelve shared compute passes out of `framewarp.cpp` into `src/passes.cpp` and `src/passes.h`: the shader sources
+and their comments, the root signatures and pipelines (`g_*_signature` and `g_*_pipeline`), `g_passes_tried` and
+`g_passes`, `one_pass` (now `pass_compile`) and `pass_objects` (build the twelve in order, then make the slot heaps).
+`pass_forget` resets all twelve passes and both flags, and release stage (d) calls it in the same place. The module
+reaches the add-on through `PassHost` (the card's `g_list_device` and the `pass_heaps` callback), bound in
+`AddonInit` and in the camera test's `install_test_host`. `pass_heaps`, every dispatch function, the pass order,
+the presentation paths, the shader text and the root-signature layouts are unchanged; the look's codes pass and
+the HUD debug pass still live in `framewarp.cpp` and call `pass_compile` for the same recipe. The device lifecycle
+test's WARP checks still build all twelve, remake the slot heaps without touching the passes, and see them cleared
+on release. The line numbers in the tables are still the snapshot at `e5a1b24`.
 
 | Stage | Line | What happens | On failure |
 |---|---|---|---|

@@ -69,6 +69,8 @@ static void install_test_host()
 	host::hooks.set_float = test_set_float;
 	// The picture-measured turn calibration (src/calibration.cpp) reads these add-on globals through its binding.
 	calibration_bind(CalibrationHost{&g_list_device, &g_fence, &g_generic_auto, &g_generic_turn, &now_us, &transition});
+	// The shared passes (src/passes.cpp) are made on this device and ask for the slot heaps through this binding.
+	pass_bind(PassHost{&g_list_device, &pass_heaps});
 }
 // The add-on's use of base_cap: the limiter off by default and the Streamline Reflex lookup and sleep wrapper.
 // (The pure limiter tests, tests/base_cap_tests.h, run in build\logic_test.exe.)

@@ -186,7 +186,7 @@ static void test_sl1_hud_and_gun_warp()
 	g_device = gpu.device.Get();
 	g_list_device = gpu.device;
 	g_fence = gpu.fence;
-	g_passes_tried = g_passes = false;
+	pass_forget();
 	g_mask_like[0] = g_mask_like[1] = 0;
 
 	const uint32_t W = 96, H = 56;
@@ -645,23 +645,9 @@ static void test_sl1_hud_and_gun_warp()
 	memset(g_depth_like, 0, sizeof(g_depth_like));
 	for (Frame &f : g_frames)
 		f.depth = -1;
-	g_passes_tried = g_passes = false;
+	pass_forget();
 	for (Own &own : g_own)
 		own.views.Reset();
-	g_cover_signature.Reset();
-	g_cover_pipeline.Reset();
-	g_mask_signature.Reset();
-	g_mask_pipeline.Reset();
-	g_apart_signature.Reset();
-	g_apart_pipeline.Reset();
-	g_unhud_signature.Reset();
-	g_unhud_pipeline.Reset();
-	g_swap_signature.Reset();
-	g_swap_pipeline.Reset();
-	g_pq_scene_signature.Reset();
-	g_pq_scene_pipeline.Reset();
-	g_last_signature.Reset();
-	g_last_pipeline.Reset();
 	g_cover.Reset();
 	g_mask.Reset();
 	g_mask_like[0] = g_mask_like[1] = 0;

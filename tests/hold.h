@@ -48,7 +48,7 @@ static void test_hold_hud()
 	g_device = gpu.device.Get();
 	g_list_device = gpu.device;
 	g_fence = gpu.fence;
-	g_passes_tried = g_passes = false;  // (nothing on this device yet)
+	pass_forget();  // (nothing on this device yet)
 
 	const uint32_t W = 320, H = 180;
 	const float near_z = 0.1f, far_z = 1000.0f;
@@ -510,23 +510,9 @@ static void test_hold_hud()
 	// (Release the pass's pictures and put the shared state back the way the HUD test that follows expects it: it
 	// makes a device of its own and calls pass_objects() again.)
 	hold_hud_forget();
-	g_passes_tried = g_passes = false;
+	pass_forget();
 	for (Own &own : g_own)
 		own.views.Reset();
-	g_cover_signature.Reset();
-	g_cover_pipeline.Reset();
-	g_mask_signature.Reset();
-	g_mask_pipeline.Reset();
-	g_apart_signature.Reset();
-	g_apart_pipeline.Reset();
-	g_unhud_signature.Reset();
-	g_unhud_pipeline.Reset();
-	g_swap_signature.Reset();
-	g_swap_pipeline.Reset();
-	g_pq_scene_signature.Reset();
-	g_pq_scene_pipeline.Reset();
-	g_last_signature.Reset();
-	g_last_pipeline.Reset();
 	g_hold_tried = g_hold_ok = false;
 	g_hold_signature.Reset();
 	g_hold_pipeline.Reset();
