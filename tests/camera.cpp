@@ -70,9 +70,12 @@ static void install_test_host()
 	// The device record (src/device_record.cpp) holds the card's device, the game's device and the list's device;
 	// the bindings below take its slots so that every module and the release routine read the same record.
 	device_bind(DeviceHost{&g_lock});
+	// The warp's own working objects (src/watcher_state.cpp) hold the slots, list, fences, gate and watcher; the
+	// bindings below share its fence, wait event and build, and the watcher reaches the gate's aim again through it.
+	watcher_bind(WatcherHost{&g_late_lock, &now_us, device_card_slot(), &fence_wait, &aim_again, &finish_release_pending, &forget_picture, &pass_heaps, &over_thread_start, &device_list_take, device_list_slot(), &g_reach_us, &g_lag_sum_us, &g_lag_count, &g_lag_most_us, &g_game_delay_us, &g_osd_game_ms, &g_osd_warp_ms});
 	// The picture-measured turn calibration (src/calibration.cpp) reads the device, fence, auto switch, turn and
 	// barrier helper through this binding.
-	calibration_bind(CalibrationHost{device_list_slot(), std::addressof(g_fence), &g_generic_auto, &g_generic_turn, &now_us, &transition});
+	calibration_bind(CalibrationHost{device_list_slot(), watcher_fence_slot(), &g_generic_auto, &g_generic_turn, &now_us, &transition});
 	// The shared passes (src/passes.cpp) are made on this device and ask for the slot heaps through this binding.
 	pass_bind(PassHost{device_list_slot(), &pass_heaps});
 	// The BGRA back bridge (src/back_bridge.cpp) is made on this device.
@@ -82,9 +85,9 @@ static void install_test_host()
 	// The HUD hold (src/hold.cpp) is made on this device and makes and retires its pictures through these helpers.
 	hold_bind(HoldHost{device_list_slot(), &texture, &retire_texture});
 	// The plain layer (src/plain_layer.cpp) is made on this device and copies into the picture of the day.
-	plain_bind(PlainHost{device_list_slot(), std::addressof(g_output), std::addressof(g_colour), &g_done, &g_picture_like, &texture, &turn_pictures, &plain_taken});
+	plain_bind(PlainHost{device_list_slot(), std::addressof(g_output), std::addressof(g_colour), watcher_done_slot(), &g_picture_like, &texture, &turn_pictures, &plain_taken});
 	// The bare-HUD experiment (src/bare_hud.cpp) is made on this device and lays the HUD on through the last pass.
-	bare_bind(BareHost{device_list_slot(), &texture, &retire_texture, &own_objects, &three_into_one});
+	bare_bind(BareHost{device_list_slot(), &texture, &retire_texture, &watcher_objects, &three_into_one});
 	// The HUD-look diagnostic (src/hud_look.cpp) only reads, and removes its trigger file through this callback when done.
 	hudlook_bind(HudLookHost{&hudlook_trigger_done});
 	// The game's depth copies (src/depth_copies.cpp) copy under the lock, make and retire pictures through these helpers.

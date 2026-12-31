@@ -413,11 +413,13 @@ Do not reorder these stages without proving the dependency the new order would c
 comments in the source.
 
 Step 2 moved the straight-release stages (b2)-(l) into named helpers that `release_device_objects` calls in the
-order of the table: `depth_forget` (b2, followed by `layer_forget`), `release_watcher_state` (c),
+order of the table: `depth_forget` (b2, followed by `layer_forget`), `watcher_forget` (c),
 `release_pass_objects` (d), `smear_forget` (f), `hold_forget` (g), `plain_forget` (h),
 `bare_forget` (i), `hudlook_forget` (j) and `device_forget` (l). Stages (e) and (k) stay one line
 at the call site, and stages (0), (a), (b) and the pending-release handling stay in `release_device_objects`
-itself. Step 3 moved the picture-measured turn calibration out of `framewarp.cpp` into `src/calibration.cpp` and
+itself. Since Step 17 stage (a) asks the watcher to stop through `watcher_stop(3000)`; the join, the
+close and the log/pending handling on failure stay as before (the failure line and `release_mark_pending`
+are still in `release_device_objects`). Step 3 moved the picture-measured turn calibration out of `framewarp.cpp` into `src/calibration.cpp` and
 `src/calibration.h`: the `CAL_*` constants, `CalSlot`/`CalPending`/`CalSnap`/`CalState`, `g_cal` and every `cal_*`
 function. The calibration owns that state and reaches the card and the add-on through one binding
 (`CalibrationHost`: list device, fence, auto switch, turn per count, clock and barrier helper), made in
@@ -638,6 +640,35 @@ it replaces the comparison in the unknown-device check) and `device_forget` (rel
 `device_card_slot()` instead of `std::addressof(g_list_device)` and `&g_device`. The offline tests make and
 reset the three through the slots, `device_card_set` and the getters; the checks are unchanged.
 `src/device_record.cpp` is on all four compile lines (the two add-on builds and the two camera-test builds).
+
+Step 17 extracted the core watcher/list/fence group, the last and largest group, after all the others. The warp's
+four slots (`Own`: allocators, upload buffers, view heaps, sent marks and the aim records), the command list (and the
+thread-local flag that catches it as ReShade makes it), the list the card's queue takes (`g_list_inside`), the fence
+the queue signals, the gate fence the card waits on, the card watcher thread (`watch_the_card`), the wait and stop
+events, the gate times and the 64-entry timing rings, and the late and forced-gate counters moved from
+`framewarp.cpp` into `src/watcher_state.cpp` and `src/watcher_state.h` (the lag, reach, delay and on-screen
+counters stay in `framewarp.cpp`; the watcher updates them through the binding). The shared `Vec3`/`vec`/`dot`/`Axes` moved
+to `src/axes.h` so `Own` and `camera_profiles.h` can use them; `Own` itself is declared in `watcher_state.h`. The
+storage is private; `watcher_state.h` exposes `WatcherHost`, `watcher_bind`, `Own`, `WatcherObjects`, `watcher_get`,
+`WatcherRings`, `watcher_rings`, `WatcherCounters`, `watcher_take_counters`, `watcher_own`, `watcher_list`,
+`watcher_fence`, `watcher_sent`, `watcher_done`, `watcher_fence_slot`, `watcher_done_slot`,
+`watcher_made_command_list`, `watcher_objects`, `watcher_remake`, `watcher_reset_slot`, `watcher_close_list`,
+`WatcherRun`, `watcher_run_gate`, `watcher_signal_present`, `watcher_notice`, `watcher_wait`, `watcher_wait_all`,
+`watcher_finished`, `watcher_card_done`, `watcher_behind`, `watcher_open_all_gates`, `watcher_open_stale_gates`,
+`watcher_warp_report`, `watcher_completed_us`, `watcher_stop` and `watcher_forget`. `WatcherHost` carries the late
+lock, clock, card and list devices, card wait, gate aim-again helper, pending-release finish, `forget_picture`, pass
+heaps, layer-thread start, device-list take and the watcher-updated counters; `AddonInit` and the camera test's
+`install_test_host` bind it. Release stage (a) calls `watcher_stop(3000)` (the timeout log and pending-release
+handling stay in `release_device_objects`); stage (c) calls `watcher_forget()`, which does what
+`release_watcher_state` did. The gate comment moved with the gate; `g_late_lock` and `g_warps` stay in
+`framewarp.cpp`. The untouched behaviour: `forget_picture` still opens all gates first and then waits on the layer,
+the plain layer and all watcher signals; `on_init_command_list` still records the list the same way;
+`warp_at_present`, `on_present_inner`, the present tail, `on_destroy_swapchain`, the marker experiments and
+`warp_at_present`'s control flow are unchanged in order. The lifecycle test now checks the watcher through
+`watcher_get`, `watcher_own`, `watcher_rings` and the same borrowed slots (including the open flag, the rings and
+the unknown-device no-touch check); the camera-test setup binds `WatcherHost` and uses `watcher_fence_slot()`,
+`watcher_done_slot()` and `watcher_objects` where it used the globals. `src/watcher_state.cpp` is on all four
+compile lines (the two add-on builds and the two camera-test builds).
 
 | Stage | Line | What happens | On failure |
 |---|---|---|---|

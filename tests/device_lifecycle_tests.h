@@ -119,21 +119,25 @@ static void test_device_lifecycle()
 	g_over_test_width = 64;
 	g_over_test_height = 36;
 	g_over_test_format = DXGI_FORMAT_R8G8B8A8_UNORM;
-	assert(own_objects());
+	assert(watcher_objects());
 	assert(pass_objects());
 	assert(pass_build_state() == PassBuildState::Ready);
-	assert(g_list != nullptr && lifecycle_on(g_list.Get(), device1.Get()) && g_list_inside != nullptr);
+	{
+		const WatcherObjects watcher = watcher_get();
+		assert(watcher.list != nullptr && lifecycle_on(watcher.list, device1.Get()) && watcher.inside != nullptr);
+		assert(watcher.fence != nullptr && lifecycle_on(watcher.fence, device1.Get()));
+		assert(watcher.gate != nullptr && lifecycle_on(watcher.gate, device1.Get()));
+		assert(watcher.done != nullptr && watcher.sent_event != nullptr);
+		assert(watcher.watch_thread != nullptr && !watcher.watch_stop);
+	}
 	for (int i = 0; i < 4; i++)
 	{
-		assert(g_own[i].views != nullptr && lifecycle_on(g_own[i].views.Get(), device1.Get()));
-		assert(g_own[i].buffer != nullptr && lifecycle_on(g_own[i].buffer.Get(), device1.Get()));
-		assert(g_own[i].allocator != nullptr && lifecycle_on(g_own[i].allocator.Get(), device1.Get()));
-		assert(g_own[i].map != nullptr && g_own[i].sent == 0);
+		Own *own = watcher_own(i);
+		assert(own->views != nullptr && lifecycle_on(own->views.Get(), device1.Get()));
+		assert(own->buffer != nullptr && lifecycle_on(own->buffer.Get(), device1.Get()));
+		assert(own->allocator != nullptr && lifecycle_on(own->allocator.Get(), device1.Get()));
+		assert(own->map != nullptr && own->sent == 0);
 	}
-	assert(g_fence != nullptr && lifecycle_on(g_fence.Get(), device1.Get()));
-	assert(g_gate != nullptr && lifecycle_on(g_gate.Get(), device1.Get()));
-	assert(g_done != nullptr && g_sent_event != nullptr);
-	assert(g_watch_thread != nullptr && !g_watch_stop.load());
 	for (int i = 0; i < 12; i++)
 		assert(lifecycle_pass_on(device1.Get(), i));
 
@@ -165,15 +169,19 @@ static void test_device_lifecycle()
 	puts("  device lifecycle 1b: layer thread showing on device 1");
 
 	// 2. A remake of the card's list makes the descriptor heaps again and leaves the passes alone.
-	assert(remake_own_objects());
-	assert(pass_build_state() == PassBuildState::Ready && g_list != nullptr && g_list_inside != nullptr);
-	assert(g_watch_thread != nullptr && g_sent_event != nullptr && g_fence != nullptr && g_gate != nullptr);
+	assert(watcher_remake());
+	{
+		const WatcherObjects watcher = watcher_get();
+		assert(pass_build_state() == PassBuildState::Ready && watcher.list != nullptr && watcher.inside != nullptr);
+		assert(watcher.watch_thread != nullptr && watcher.sent_event != nullptr && watcher.fence != nullptr && watcher.gate != nullptr);
+	}
 	for (int i = 0; i < 4; i++)
 	{
-		assert(g_own[i].views != nullptr && lifecycle_on(g_own[i].views.Get(), device1.Get()));
-		assert(g_own[i].buffer != nullptr && lifecycle_on(g_own[i].buffer.Get(), device1.Get()));
-		assert(g_own[i].allocator != nullptr && lifecycle_on(g_own[i].allocator.Get(), device1.Get()));
-		assert(g_own[i].map != nullptr && g_own[i].sent == 0);
+		Own *own = watcher_own(i);
+		assert(own->views != nullptr && lifecycle_on(own->views.Get(), device1.Get()));
+		assert(own->buffer != nullptr && lifecycle_on(own->buffer.Get(), device1.Get()));
+		assert(own->allocator != nullptr && lifecycle_on(own->allocator.Get(), device1.Get()));
+		assert(own->map != nullptr && own->sent == 0);
 	}
 	for (int i = 0; i < 12; i++)
 		assert(lifecycle_pass_on(device1.Get(), i));
@@ -340,10 +348,15 @@ static void test_device_lifecycle()
 			const DeviceRecord record = device_get();
 			assert(record.list == nullptr && record.game == nullptr && record.card == nullptr);
 		}
-		assert(g_list == nullptr && g_list_inside == nullptr);
-		assert(g_fence == nullptr && g_gate == nullptr && g_done == nullptr && g_sent_event == nullptr && g_watch_thread == nullptr && !g_watch_stop.load());
+		const WatcherObjects watcher = watcher_get();
+		assert(watcher.list == nullptr && watcher.inside == nullptr);
+		assert(watcher.fence == nullptr && watcher.gate == nullptr && watcher.done == nullptr && watcher.sent_event == nullptr && watcher.watch_thread == nullptr && !watcher.watch_stop);
+		assert(!watcher.list_open);
 		for (int i = 0; i < 4; i++)
-			assert(g_own[i].views == nullptr && g_own[i].buffer == nullptr && g_own[i].allocator == nullptr && g_own[i].map == nullptr && g_own[i].sent == 0);
+		{
+			const Own *own = watcher_own(i);
+			assert(own->views == nullptr && own->buffer == nullptr && own->allocator == nullptr && own->map == nullptr && own->sent == 0);
+		}
 		assert(lifecycle_passes_absent(0, 12));
 		assert(pass_build_state() == PassBuildState::Untried);
 		{
@@ -381,7 +394,6 @@ static void test_device_lifecycle()
 			assert(layer.queue == nullptr && layer.fence == nullptr && layer.sent == 0 && !layer.tried);
 			assert(layer.list == nullptr && layer.inside == nullptr && layer.allocator == nullptr && layer.own == nullptr && !layer.open);
 		}
-		assert(!g_list_open);
 		assert(!g_over_screen_up.load() && g_over_test_chain.load() == nullptr && g_over_window.load() == nullptr);
 		// The game's depth copies, their record, the tagged resource and the retired textures are gone, and no frame
 		// points into the ring.
@@ -406,10 +418,11 @@ static void test_device_lifecycle()
 		}
 		assert(hudlook_pipeline_count() == 0);
 		assert(!g_cal.tried && !g_cal.ready && g_cal.signature == nullptr && g_cal.pipeline == nullptr);
-		assert(g_sent == 0 && g_sent_known.load() == 0 && g_gates == 0);
+		const WatcherRings rings = watcher_rings();
+		assert(watcher.sent == 0 && rings.sent_known == 0 && watcher.gates == 0);
 		for (int i = 0; i < 64; i++)
-			assert(g_gate_at_us[i] == 0 && g_completed_us[i] == 0 && g_warp_report[i] == 0 && g_sent_at_us[i].load() == 0 &&
-				g_sent_simulated_us[i].load() == 0 && g_sent_gate[i].load() == 0 && g_sent_kind[i].load() == 0 && g_sent_slot[i].load() == 0);
+			assert(rings.gate_at_us[i] == 0 && rings.completed_us[i] == 0 && rings.warp_report[i] == 0 && rings.sent_at_us[i] == 0 &&
+				rings.sent_simulated_us[i] == 0 && rings.sent_gate[i] == 0 && rings.sent_kind[i] == 0 && rings.sent_slot[i] == 0);
 	};
 
 	// 4. Release with device 1 while the layer's thread is showing pictures on it: the thread is asked to leave and
@@ -428,9 +441,15 @@ static void test_device_lifecycle()
 		assert(layer.queue != nullptr && layer.fence != nullptr);
 		assert(layer.list != nullptr && layer.allocator != nullptr && layer.own != nullptr && layer.inside != nullptr);
 	}
-	assert(g_list != nullptr && g_fence != nullptr && g_gate != nullptr && g_watch_thread != nullptr && g_done != nullptr && g_sent_event != nullptr);
+	{
+		const WatcherObjects watcher = watcher_get();
+		assert(watcher.list != nullptr && watcher.fence != nullptr && watcher.gate != nullptr && watcher.watch_thread != nullptr && watcher.done != nullptr && watcher.sent_event != nullptr);
+	}
 	for (int i = 0; i < 4; i++)
-		assert(g_own[i].views != nullptr && g_own[i].buffer != nullptr && g_own[i].allocator != nullptr && g_own[i].map != nullptr);
+	{
+		const Own *own = watcher_own(i);
+		assert(own->views != nullptr && own->buffer != nullptr && own->allocator != nullptr && own->map != nullptr);
+	}
 	{
 		const DepthCopies depths = depth_get();
 		for (int i = 0; i < 3; i++)
@@ -441,7 +460,7 @@ static void test_device_lifecycle()
 	assert(!g_retired.empty());
 	assert(frame_for(0).depth == 0 && frame_for(1).depth == 1 && frame_for(2).depth == 2);
 	// Making the add-on's objects again while the release is pending changes nothing.
-	assert(!own_objects());
+	assert(!watcher_objects());
 	assert(device_list() == device1.Get() && g_release_pending.load() && g_release_device.Get() == device1.Get());
 	assert(g_over_thread != nullptr && g_over_stop.load() && g_over_screen_up.load() && g_over_test_chain.load() == chain1.Get());
 
@@ -462,7 +481,7 @@ static void test_device_lifecycle()
 	g_test_wait_fail.store(true);
 	assert(!release_device_objects(device1.Get()));
 	assert(g_over_thread == nullptr && !g_over_stop.load());
-	assert(g_watch_thread == nullptr);
+	assert(watcher_get().watch_thread == nullptr);
 	assert(cal_said_since(mark, "Frame Warp device: the card has not finished with this device's work; nothing is let go of on this release"));
 	assert(g_release_pending.load() && g_release_device.Get() == device1.Get());
 	{
@@ -480,10 +499,16 @@ static void test_device_lifecycle()
 	}
 	assert(!g_retired.empty() && g_retired.back().second != nullptr);
 	assert(frame_for(0).depth == 0 && frame_for(1).depth == 1 && frame_for(2).depth == 2);
-	assert(g_list != nullptr && g_fence != nullptr && g_gate != nullptr);
+	{
+		const WatcherObjects watcher = watcher_get();
+		assert(watcher.list != nullptr && watcher.fence != nullptr && watcher.gate != nullptr);
+	}
 	for (int i = 0; i < 4; i++)
-		assert(g_own[i].views != nullptr && g_own[i].buffer != nullptr && g_own[i].allocator != nullptr && g_own[i].map != nullptr);
-	assert(!own_objects());
+	{
+		const Own *own = watcher_own(i);
+		assert(own->views != nullptr && own->buffer != nullptr && own->allocator != nullptr && own->map != nullptr);
+	}
+	assert(!watcher_objects());
 	assert(g_release_pending.load() && g_release_device.Get() == device1.Get());
 
 	puts("  device lifecycle 4c: the retry reaped the thread and joined the watcher, the drain failed and stayed pending");
@@ -527,22 +552,26 @@ static void test_device_lifecycle()
 	assert(g_over_test_colour != nullptr && lifecycle_on(g_over_test_colour.Get(), device2.Get()));
 	g_over_test_colour->SetName(L"lifecycle test colour");
 	puts("  device lifecycle 5b: test colour made on device 2, making own objects");
-	assert(own_objects());
+	assert(watcher_objects());
 	puts("  device lifecycle 5c: own objects made on device 2, making passes");
 	assert(pass_objects());
 	puts("  device lifecycle 5d: passes made on device 2");
 	assert(pass_build_state() == PassBuildState::Ready);
-	assert(g_list != nullptr && lifecycle_on(g_list.Get(), device2.Get()) && g_list_inside != nullptr);
+	{
+		const WatcherObjects watcher = watcher_get();
+		assert(watcher.list != nullptr && lifecycle_on(watcher.list, device2.Get()) && watcher.inside != nullptr);
+		assert(watcher.fence != nullptr && lifecycle_on(watcher.fence, device2.Get()));
+		assert(watcher.gate != nullptr && lifecycle_on(watcher.gate, device2.Get()));
+		assert(watcher.done != nullptr && watcher.sent_event != nullptr && watcher.watch_thread != nullptr);
+	}
 	for (int i = 0; i < 4; i++)
 	{
-		assert(g_own[i].views != nullptr && lifecycle_on(g_own[i].views.Get(), device2.Get()));
-		assert(g_own[i].buffer != nullptr && lifecycle_on(g_own[i].buffer.Get(), device2.Get()));
-		assert(g_own[i].allocator != nullptr && lifecycle_on(g_own[i].allocator.Get(), device2.Get()));
-		assert(g_own[i].map != nullptr && g_own[i].sent == 0);
+		Own *own = watcher_own(i);
+		assert(own->views != nullptr && lifecycle_on(own->views.Get(), device2.Get()));
+		assert(own->buffer != nullptr && lifecycle_on(own->buffer.Get(), device2.Get()));
+		assert(own->allocator != nullptr && lifecycle_on(own->allocator.Get(), device2.Get()));
+		assert(own->map != nullptr && own->sent == 0);
 	}
-	assert(g_fence != nullptr && lifecycle_on(g_fence.Get(), device2.Get()));
-	assert(g_gate != nullptr && lifecycle_on(g_gate.Get(), device2.Get()));
-	assert(g_done != nullptr && g_sent_event != nullptr && g_watch_thread != nullptr);
 	for (int i = 0; i < 12; i++)
 		assert(lifecycle_pass_on(device2.Get(), i));
 	assert(device_list() == device2.Get() && device_game() == device2.Get() && device_card() == device2.Get());
@@ -574,16 +603,18 @@ static void test_device_lifecycle()
 
 	// 6. A device the add-on does not know is named in the log and left alone.
 	ID3D12Device *const list_before = device_list(), *const game_before = device_game(), *const device_before = device_card();
-	ID3D12GraphicsCommandList *const object_before = g_list.Get();
-	const HANDLE thread_before = g_watch_thread, event_before = g_sent_event, done_before = g_done;
+	const WatcherObjects watcher_before = watcher_get();
 	mark = test_lines.size();
 	assert(!release_device_objects(reinterpret_cast<ID3D12Device *>(static_cast<uintptr_t>(0x10))));
 	assert(cal_said_since(mark, "a device was destroyed that the add-on does not know"));
 	assert(device_list() == list_before && device_game() == game_before && device_card() == device_before);
-	assert(g_list.Get() == object_before && g_watch_thread == thread_before && g_sent_event == event_before && g_done == done_before);
-	assert(g_fence != nullptr && g_gate != nullptr && lifecycle_pass(0).signature != nullptr && lifecycle_pass(11).signature != nullptr);
+	{
+		const WatcherObjects watcher_after = watcher_get();
+		assert(watcher_after.list == watcher_before.list && watcher_after.watch_thread == watcher_before.watch_thread && watcher_after.sent_event == watcher_before.sent_event && watcher_after.done == watcher_before.done);
+		assert(watcher_after.fence != nullptr && watcher_after.gate != nullptr && lifecycle_pass(0).signature != nullptr && lifecycle_pass(11).signature != nullptr);
+	}
 	for (int i = 0; i < 4; i++)
-		assert(g_own[i].views != nullptr);
+		assert(watcher_own(i)->views != nullptr);
 	assert(g_over_thread != nullptr && layer_get().queue != nullptr && g_over_test_chain.load() == chain2.Get());
 
 	puts("  device lifecycle 6: unknown device refused and left alone");

@@ -206,7 +206,7 @@ static void test_cal_from_picture()
 	CalGpu gpu;
 	*device_list_slot() = gpu.device;
 	device_card_set(gpu.device.Get());
-	g_fence = gpu.fence;
+	*watcher_fence_slot() = gpu.fence;
 	cal_forget_all();
 
 	const uint32_t W = 320, H = 180;
@@ -283,7 +283,7 @@ static void test_cal_from_picture()
 	// (The captures are left on the calibration state; test_hud starts from its own device and does not use it.)
 	g_cal.pending_n = 0;
 	g_cal.prev_have = false;
-	g_fence.Reset();
+	watcher_fence_slot()->Reset();
 	device_list_slot()->Reset();
 	device_card_set(nullptr);
 }
@@ -297,7 +297,7 @@ static void test_cal_from_picture()
 	CalGpu gpu;
 	*device_list_slot() = gpu.device;
 	device_card_set(gpu.device.Get());
-	g_fence = gpu.fence;
+	*watcher_fence_slot() = gpu.fence;
 	cal_forget_all();
 	g_generic_auto.store(true);
 	g_generic_turn.store(0.03f);
@@ -444,7 +444,7 @@ static void test_cal_from_picture()
 	puts("PASS multi-frame turn-per-count calibration: tiny 30 fps turns, refusals, convergence, recovery and a constant frame index");
 	g_generic_turn.store(0.03f);
 	g_cal.pending_n = 0;
-	g_fence.Reset();
+	watcher_fence_slot()->Reset();
 	device_list_slot()->Reset();
 	device_card_set(nullptr);
 }

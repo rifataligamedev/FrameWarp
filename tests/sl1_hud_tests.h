@@ -185,7 +185,7 @@ static void test_sl1_hud_and_gun_warp()
 	CalGpu gpu;
 	device_card_set(gpu.device.Get());
 	*device_list_slot() = gpu.device;
-	g_fence = gpu.fence;
+	*watcher_fence_slot() = gpu.fence;
 	pass_forget();
 	g_mask_like[0] = g_mask_like[1] = 0;
 
@@ -273,7 +273,7 @@ static void test_sl1_hud_and_gun_warp()
 
 	// 2. The gun's mask from that depth: every pixel of the gun's region (nearer than the distance) marked, no other.
 	assert(pass_objects());
-	assert(work_out_mask(gpu.list.Get(), g_own[0], copied_depth, nearest, false));
+	assert(work_out_mask(gpu.list.Get(), *watcher_own(0), copied_depth, nearest, false));
 	gpu.finish();
 	const std::vector<uint8_t> mask = hold_download(gpu, g_mask.Get(), W, H);
 	size_t marked = 0;
@@ -289,7 +289,7 @@ static void test_sl1_hud_and_gun_warp()
 
 	// 3. The HUD's cover from the picture with the HUD against the picture without it: one under the HUD, none elsewhere.
 	assert(cover_objects(W, H));
-	work_out_cover(gpu.list.Get(), g_own[0], g_colour.Get(), scene.Get(), W, H);
+	work_out_cover(gpu.list.Get(), *watcher_own(0), g_colour.Get(), scene.Get(), W, H);
 	gpu.finish();
 	const std::vector<uint8_t> cover = hold_download(gpu, g_cover.Get(), W, H);
 	for (uint32_t y = 0; y < H; y++)
@@ -326,7 +326,7 @@ static void test_sl1_hud_and_gun_warp()
 		cal_upload(gpu, shown_tex.Get(), shown10.data(), W * 4, W, W * 4, H, DXGI_FORMAT_R10G10B10A2_UNORM);
 		cal_upload(gpu, scene_bgra.Get(), bgra.data(), W * 4, W, W * 4, H, DXGI_FORMAT_B8G8R8A8_UNORM);
 		assert(cover_objects(W, H));
-		work_out_cover(gpu.list.Get(), g_own[0], shown_tex.Get(), scene_bgra.Get(), W, H);
+		work_out_cover(gpu.list.Get(), *watcher_own(0), shown_tex.Get(), scene_bgra.Get(), W, H);
 		gpu.finish();
 		const std::vector<uint8_t> cover8 = hold_download(gpu, g_cover.Get(), W, H);
 		size_t covered8 = 0;
@@ -585,7 +585,7 @@ static void test_sl1_hud_and_gun_warp()
 		cal_upload(gpu, frame_tex.Get(), frame8.data(), W * 4, W, W * 4, H, DXGI_FORMAT_R8G8B8A8_UNORM);
 		cal_upload(gpu, layer_tex.Get(), layer8.data(), W * 4, W, W * 4, H, DXGI_FORMAT_R8G8B8A8_UNORM);
 		// (The picture without the HUD, stretched into the frame's size: `scene` still holds section 3's background.)
-		assert(work_out_stretched(gpu.list.Get(), g_own[0], frame_tex.Get(), held_small.Get(), DXGI_FORMAT_R8G8B8A8_UNORM, scene.Get(), W, H, layer_tex.Get()));
+		assert(work_out_stretched(gpu.list.Get(), *watcher_own(0), frame_tex.Get(), held_small.Get(), DXGI_FORMAT_R8G8B8A8_UNORM, scene.Get(), W, H, layer_tex.Get()));
 		gpu.finish();
 		const std::vector<uint8_t> grown = hold_download(gpu, g_scene_full.Get(), W, H);
 		const std::vector<uint8_t> gate_small = hold_download(gpu, g_cover_gate.Get(), SW, SH);
@@ -638,13 +638,13 @@ static void test_sl1_hud_and_gun_warp()
 	// (Put the shared state back for the tests that follow, as test_hold_hud does.)
 	depth_forget();
 	pass_forget();
-	for (Own &own : g_own)
-		own.views.Reset();
+	for (uint32_t i = 0; i < 4; i++)
+		watcher_own(i)->views.Reset();
 	g_cover.Reset();
 	g_mask.Reset();
 	g_mask_like[0] = g_mask_like[1] = 0;
 	g_colour.Reset();
-	g_fence.Reset();
+	watcher_fence_slot()->Reset();
 	device_list_slot()->Reset();
 	device_card_set(nullptr);
 	puts("PASS Streamline 1.x HUD + gun on WARP: stencil-family depth copied and read, gun masked, HUD covered, both pixels the game's own, rest warped");

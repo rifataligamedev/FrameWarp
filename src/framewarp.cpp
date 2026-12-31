@@ -922,25 +922,8 @@ static void start_mouse()
 
 // --- What is known of each frame ---------------------------------------------
 
-struct Vec3
-{
-	double x, y, z;
-};
-
-static Vec3 vec(const float *v)
-{
-	return {v[0], v[1], v[2]};
-}
-static double dot(const Vec3 &a, const Vec3 &b)
-{
-	return a.x * b.x + a.y * b.y + a.z * b.z;
-}
-
-// A camera's three directions in the world (the world's Z is up).
-struct Axes
-{
-	Vec3 right, up, fwd;
-};
+// (The camera directions and their vector helpers: see src/axes.h.)
+#include "axes.h"
 
 // `part` of the way from camera `a` to camera `b`, which are not far apart.
 static Axes partway(const Axes &a, const Axes &b, double part)
@@ -4981,93 +4964,13 @@ static void redirect_all()
 
 // --- The warp, at the present --------------------------------------------------
 
-// One warp's own things: there are four, used in turn.
-struct Own
-{
-	views::Pose profile = {};
-	ComPtr<ID3D12CommandAllocator> allocator;
-	uint64_t sent = 0;
-	// The two cameras as NVIDIA's runtime reads them when the card runs the
-	// warp (Latewarp.MatrixBuffer), and what it takes to write them once more
-	// at that moment, with the mouse as it is then. (Under g_late_lock.)
-	ComPtr<ID3D12Resource> buffer;
-	float *map = nullptr;
-	Axes axes = {};
-	float view_to_clip[16] = {};
-	double per_count[2] = {};
-	int64_t base[2] = {};
-	// The camera the picture was drawn with, if that is not `axes` (a picture frame generation made: see g_fg_test),
-	// and how much earlier than now the mouse is read for it.
-	Axes rendered = {};
-	uint64_t earlier_us = 0, floor_us = 0;
-	// The aimed camera's projection (wider than the drawn one's when the view is zoomed out), and whether the
-	// picture is a frozen one: its camera may then stand any distance from where it was drawn.
-	float clip_aimed[16] = {};
-	bool any_distance = false;
-	// The report the game drew the frame from.
-	uint64_t took = 0;
-	// (again_reads: a game that hands over no camera whose mouse is read as the game reads it; the aim again at the
-	// gate compares the newest count read with base, the count the frame was drawn from.)
-	bool again = false, again_mouse = false, again_reads = false, moving = false;
-	// (again_reads: the number of mouse reads the frame's own sums are of: the input delay never looks further back.)
-	uint64_t again_floor = 0;
-	// The stick: whether it is read again when the card gets to the warp; the sum in the frame's camera; what it
-	// had turned by at the present; and the time the picture's camera is of.
-	bool stick = false;
-	double stick_base[2] = {}, stick_was[2] = {};
-	uint64_t stick_floor_us = 0;
-	uint64_t handed_us = 0, aimed_us = 0;
-	// When the game handed over the camera of the frame (0: not known, or not a frame of the game's own).
-	uint64_t camera_us = 0;
-	// The turn as it was at the present, and when its frame was simulated.
-	double turn[2] = {};
-	uint64_t simulated_us = 0;
-	// Movement in the warp: which camera handed over the frame was drawn with, and where that one stands.
-	bool place = false;
-	uint64_t handed = 0;
-	double pos[3] = {};
-	// The game's own next camera (Streamline 1.x; see aim_next_camera): whether the present aims at it, the number of
-	// the frame its camera is looked for after, the one last used (0: none), and where the picture's camera stands.
-	bool aim_next = false, next_has_pos = false;
-	uint32_t next_after = 0, next_used = 0;
-	double next_pos[3] = {};
-	// The warp maps each pixel's ray in one step, with no depth read: the target camera stands where the picture's
-	// camera stands (see pure_turn). The gate may then only re-aim at cameras that stay in that place.
-	bool rotation_only = false;
-	// How far ahead of the game's own camera the frame was drawn.
-	double lead[2] = {};
-	// (The stop log: the camera the latest aim points the picture at, the turn it was made by, and how far ahead of
-	// the game's own camera that is. Written with the aim; not copied by copy_aim.)
-	Axes aim_target = {};
-	double aim_turn[2] = {};
-	double aim_ahead = 0;
-	double aim_shift[3] = {};
-	// One of the add-on's own frames between the game's (not counted with the warps of the game's frames).
-	bool extra = false;
-	// The three pictures of the pass that works out the HUD's cover, as the card is shown them.
-	ComPtr<ID3D12DescriptorHeap> views;
-};
-static Own g_own[4];
+// (The warp's own working objects, the slots, the fences, the gate and the watcher: see src/watcher_state.h.)
+#include "watcher_state.h"
+
 static uint64_t g_warps = 0;
-// NVIDIA's own plugin has the card wait, right before the warp, on a fence
-// that is signalled once the newest camera is in the buffer. So here: the
-// card waits at a gate before each warp, and the thread that watches the
-// card writes the buffer again and opens the gate the moment the card gets
-// there. A gate that is not opened in a quarter of a second is opened anyway.
+// (The lock around the warp's aim, shared with the watcher at the gate; the gate and the watcher's own objects
+// live in watcher_state.cpp.)
 static CRITICAL_SECTION g_late_lock;
-static ComPtr<ID3D12Fence> g_gate;
-static uint64_t g_gates = 0, g_gate_at_us[64] = {};
-static std::atomic<uint64_t> g_late_count{0}, g_late_sum_us{0}, g_gates_forced{0};
-static ComPtr<ID3D12GraphicsCommandList> g_list;
-// (True between a successful Reset and a successful Close: a list already closed is not closed again, which the
-// debug layer reports as an error.)
-static bool g_list_open = false;
-// The list above as the card's queue takes it: what ReShade's wrapper holds.
-static ID3D12CommandList *g_list_inside = nullptr;
-static thread_local bool t_making_list = false;
-static ComPtr<ID3D12Fence> g_fence;
-static uint64_t g_sent = 0;
-static HANDLE g_done = nullptr;
 
 static ComPtr<ID3D12Resource> g_colour, g_output;
 static uint64_t g_picture_like[3] = {};
@@ -5093,21 +4996,7 @@ struct Stats
 static Stats g_stats;
 static uint64_t g_last_line_us = 0, g_last_presents = 0;
 
-// How long after a warp was aimed (the mouse read, the list handed to the
-// queue) the card had finished it: a thread waits on the fence for each.
-static std::atomic<uint64_t> g_sent_known{0}, g_sent_at_us[64];
-// For the counter on screen: of each present, when the game began to simulate
-// its frame (0: not known) and whether it was warped. From those and the time
-// the card was done: how old the mouse in the picture is when the card has
-// finished it, as the game made it and as shown.
-static std::atomic<uint64_t> g_sent_simulated_us[64], g_sent_gate[64];
-// What each signal on the fence marks: 0 a frame as the game made it, 1 the
-// card about to run a warp (it waits at the gate), 2 a warp done. And whose.
-static std::atomic<uint8_t> g_sent_kind[64], g_sent_slot[64];
 static std::atomic<float> g_osd_game_ms{0}, g_osd_warp_ms{0};
-// Indexed by the final fence signal for a picture. The GPU gate may replace
-// the initial mouse selection right up until it releases the warp.
-static std::atomic<uint64_t> g_completed_us[64]{}, g_warp_report[64]{};
 static std::atomic<pc_latency::Reading> g_latency{};
 static std::atomic<uint64_t> g_latency_at{0};
 static std::atomic<bool> g_latency_reset{true};
@@ -5173,8 +5062,9 @@ static void load_viewmodel_distance(bool startup = false)
 // the lists are remade, without touching the passes.)
 static bool pass_heaps()
 {
-	for (Own &own : g_own)
+	for (uint32_t i = 0; i < 4; i++)
 	{
+		Own &own = *watcher_own(i);
 		// (Three for the cover's pass, two for the mask's, and three each for the three passes of frame generation's HUD.)
 		D3D12_DESCRIPTOR_HEAP_DESC heap = {};
 		heap.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
@@ -6292,19 +6182,6 @@ static void stretched_dump_write()
 }
 static uint64_t g_present_simulated_us = 0;
 static std::atomic<uint64_t> g_lag_sum_us{0}, g_lag_count{0}, g_lag_most_us{0}, g_behind_sum{0};
-static HANDLE g_sent_event = nullptr;
-// (The card watcher stops when this is set and its event is set; the handle is kept so that it can be joined before
-// anything it reads is let go of.)
-static std::atomic<bool> g_watch_stop{false};
-static HANDLE g_watch_thread = nullptr;
-
-static void open_gate(uint64_t gate)
-{
-	EnterCriticalSection(&g_late_lock);
-	if (g_gate != nullptr && g_gate->GetCompletedValue() < gate)
-		g_gate->Signal(gate);
-	LeaveCriticalSection(&g_late_lock);
-}
 
 // The warps as the card ran them: by how much, and by how much they would have been had their frames not been drawn
 // ahead (from the game's own camera to the same aim). (Under g_late_lock.)
@@ -6536,128 +6413,6 @@ static bool aim_again(Own &own, uint64_t now, uint64_t *selected = nullptr)
 	return true;
 }
 
-static DWORD WINAPI watch_the_card(void *)
-{
-	SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
-	const HANDLE finished = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-	uint64_t seen = 0, since = now_us(), game_sum = 0, game_count = 0, warp_sum = 0, warp_count = 0;
-	for (;;)
-	{
-		WaitForSingleObject(g_sent_event, 500);
-		if (g_watch_stop.load())
-			break;
-		const uint64_t sent = g_sent_known.load();
-		ID3D12Fence *fence = g_fence.Get();
-		if (fence == nullptr || finished == nullptr)
-			continue;
-		while (seen < sent)
-		{
-			if (g_watch_stop.load())
-				break;
-			const uint64_t next = seen + 1;
-			// (Found done already, and not the newest: when it was done is not known.)
-			bool timed = true;
-			if (fence->GetCompletedValue() < next)
-			{
-				if (FAILED(fence->SetEventOnCompletion(next, finished)) || WaitForSingleObject(finished, 1000) != WAIT_OBJECT_0)
-					break;
-			}
-			else if (next < sent)
-				timed = false;
-			seen = next;
-			const uint64_t done = now_us(), simulated = g_sent_simulated_us[seen % 64].load();
-			const uint8_t kind = g_sent_kind[seen % 64].load();
-			Own &own = g_own[g_sent_slot[seen % 64].load() % 4];
-			if (kind == 1)
-			{
-				// The card has the game's frame done and waits at the gate: the cameras once more, and on.
-				const uint64_t gate = g_sent_gate[seen % 64].load();
-				EnterCriticalSection(&g_late_lock);
-				if (g_gate != nullptr && g_gate->GetCompletedValue() < gate)
-				{
-					uint64_t selected = 0;
-					if (aim_again(own, done, &selected))
-					{
-						if (selected && g_sent_kind[(seen + 1) % 64].load() == 2)
-							g_warp_report[(seen + 1) % 64].store(selected, std::memory_order_release);
-						g_late_count++;
-						g_late_sum_us += done - own.handed_us;
-					}
-					if (own.camera_us != 0 && done > own.camera_us && done - own.camera_us < 200000)
-					{
-						const uint64_t reach = done - own.camera_us, before = g_reach_us.load(std::memory_order_relaxed);
-						g_reach_us.store(before == 0 ? reach : static_cast<uint64_t>(static_cast<double>(before) + (static_cast<double>(reach) - static_cast<double>(before)) * 0.05),
-							std::memory_order_relaxed);
-						own.camera_us = 0;
-					}
-					g_gate->Signal(gate);
-				}
-				LeaveCriticalSection(&g_late_lock);
-				continue;
-			}
-			if (timed)
-				g_completed_us[seen % 64].store(done, std::memory_order_release);
-			if (kind == 2 && timed)
-			{
-				EnterCriticalSection(&g_late_lock);
-				const uint64_t aimed = own.aimed_us;
-				const bool moving = own.moving;
-				LeaveCriticalSection(&g_late_lock);
-				const uint64_t lag = done - aimed;
-				if (done > aimed && lag < 1000000)
-				{
-					g_lag_sum_us += lag;
-					g_lag_count++;
-					if (lag > g_lag_most_us.load())
-						g_lag_most_us = lag;
-					if (moving)
-					{
-						warp_sum += lag;
-						warp_count++;
-					}
-				}
-			}
-			if (timed && simulated != 0 && done > simulated && done - simulated < 1000000)
-			{
-				game_sum += done - simulated;
-				game_count++;
-			}
-			if (done - since >= 500000)
-			{
-				if (game_count != 0)
-				{
-					g_osd_game_ms = static_cast<float>(game_sum / 1e3 / game_count);
-					g_game_delay_us = game_sum / game_count;
-				}
-				if (warp_count >= 3)
-				{
-					g_osd_warp_ms = static_cast<float>(warp_sum / 1e3 / warp_count);
-				}
-				since = done;
-				game_sum = game_count = warp_sum = warp_count = 0;
-			}
-		}
-	}
-	if (finished != nullptr)
-		CloseHandle(finished);
-	return 0;
-}
-
-// A gate the watching thread has not opened in a quarter of a second is opened here: the card is never left waiting.
-static void open_stale_gates(uint64_t now)
-{
-	if (g_gate == nullptr)
-		return;
-	const uint64_t open = g_gate->GetCompletedValue();
-	for (uint64_t gate = g_gates; gate > open && g_gates - gate < 60; gate--)
-	{
-		if (now - g_gate_at_us[gate % 64] < 250000)
-			continue;
-		open_gate(gate);
-		g_gates_forced++;
-		break;
-	}
-}
 // Test only: makes every fence wait report a failed drain, to check that a release then lets nothing go of.
 static std::atomic<bool> g_test_wait_fail{false};
 
@@ -6677,14 +6432,6 @@ static bool fence_wait(ID3D12Fence *fence, uint64_t value, HANDLE done, DWORD ms
 		return false;
 	const DWORD waited = WaitForSingleObject(done, ms);
 	return (waited == WAIT_OBJECT_0 || waited == WAIT_ABANDONED) && fence->GetCompletedValue() >= value;
-}
-
-// Waits until the card has finished the work marked `value` on g_fence. True when it has (or nothing is pending);
-// false when the wait could not be set up, timed out, or the fence does not show the work done yet. A false answer
-// means the slot may still be read by the card: do not reset its allocator or list, or overwrite its pictures.
-static bool wait_for(uint64_t value)
-{
-	return fence_wait(g_fence.Get(), value, g_done, 2000);
 }
 
 // --- Frames of the add-on's own, between the game's -----------------------------
@@ -8223,12 +7970,12 @@ static bool forget_picture()
 	std::lock_guard<std::mutex> hold(g_ngx_lock);
 	g_epoch++;
 	// (The game's work waiting at the gate is let on first, so that it can finish and the waits below can pass.)
-	open_gate(g_gates);
+	watcher_open_all_gates();
 	const LayerObjects layer = layer_get();
-	const bool layer_done = fence_wait(layer.fence, layer.sent, g_done, 2000);
+	const bool layer_done = fence_wait(layer.fence, layer.sent, watcher_done(), 2000);
 	const PlainObjects plain = plain_get();
-	const bool plain_done = fence_wait(plain.fence, plain.sent, g_done, 2000);
-	const bool main_done = wait_for(g_sent);
+	const bool plain_done = fence_wait(plain.fence, plain.sent, watcher_done(), 2000);
+	const bool main_done = watcher_wait_all();
 	if (!layer_done || !plain_done || !main_done)
 	{
 		if (!g_said_forget_wait)
@@ -8237,7 +7984,7 @@ static bool forget_picture()
 			say("Frame Warp: the card has not finished with the picture (layer %llu of %llu, plain %llu of %llu, main %llu of %llu); nothing is let go of and the wait is tried again",
 				static_cast<unsigned long long>(layer.fence != nullptr ? layer.fence->GetCompletedValue() : 0), static_cast<unsigned long long>(layer.sent),
 				static_cast<unsigned long long>(plain.fence != nullptr ? plain.fence->GetCompletedValue() : 0), static_cast<unsigned long long>(plain.sent),
-				static_cast<unsigned long long>(g_fence != nullptr ? g_fence->GetCompletedValue() : 0), static_cast<unsigned long long>(g_sent));
+				static_cast<unsigned long long>(watcher_fence() != nullptr ? watcher_fence()->GetCompletedValue() : 0), static_cast<unsigned long long>(watcher_sent()));
 		}
 		return false;
 	}
@@ -8283,8 +8030,7 @@ static bool forget_picture()
 // while the flag is up.
 static void on_init_command_list(reshade::api::command_list *list)
 {
-	if (t_making_list)
-		g_list_inside = reinterpret_cast<ID3D12CommandList *>(list->get_native());
+	watcher_made_command_list(reinterpret_cast<ID3D12CommandList *>(list->get_native()));
 	layer_made_command_list(reinterpret_cast<ID3D12CommandList *>(list->get_native()));
 	plain_made_command_list(reinterpret_cast<ID3D12CommandList *>(list->get_native()));
 	bare_made_command_list(reinterpret_cast<ID3D12CommandList *>(list->get_native()));
@@ -8317,107 +8063,6 @@ static bool finish_release_pending()
 		return true;
 	}
 	return release_device_objects(device);
-}
-
-static bool own_objects()
-{
-	// (An unfinished release of an earlier device comes first: no object of a new device may be made while the old
-	// device's objects are still held.)
-	if (!finish_release_pending())
-		return false;
-	device_list_take();
-	// (Not known before the game has evaluated DLSS once.)
-	ID3D12Device *device = device_list();
-	if (device == nullptr)
-		return false;
-	if (g_fence == nullptr && FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&g_fence))))
-		return false;
-	if (g_gate == nullptr && FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&g_gate))))
-		return false;
-	if (g_done == nullptr && (g_done = CreateEventW(nullptr, FALSE, FALSE, nullptr)) == nullptr)
-		return false;
-	if (g_list != nullptr)
-	{
-		over_thread_start();
-		return true;
-	}
-	for (Own &own : g_own)
-	{
-		if (FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&own.allocator))))
-			return false;
-		D3D12_HEAP_PROPERTIES heap = {};
-		heap.Type = D3D12_HEAP_TYPE_UPLOAD;
-		D3D12_RESOURCE_DESC desc = {};
-		desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-		desc.Width = 256;
-		desc.Height = 1;
-		desc.DepthOrArraySize = 1;
-		desc.MipLevels = 1;
-		desc.SampleDesc.Count = 1;
-		desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-		void *map = nullptr;
-		if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
-				IID_PPV_ARGS(&own.buffer))) ||
-			FAILED(own.buffer->Map(0, nullptr, &map)))
-			return false;
-		own.map = static_cast<float *>(map);
-	}
-	t_making_list = true;
-	const HRESULT made = device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, g_own[0].allocator.Get(), nullptr, IID_PPV_ARGS(&g_list));
-	t_making_list = false;
-	if (FAILED(made))
-		return false;
-	if (FAILED(g_list->Close()))
-	{
-		g_list.Reset();
-		return false;
-	}
-	g_list_open = false;
-	// (No word from ReShade: the list is not wrapped.)
-	if (g_list_inside == nullptr)
-		g_list_inside = g_list.Get();
-	say("Frame Warp: its command list was made through the game's device (%s the card's own device; the list %s wrapped)",
-		device == device_card() ? "which is" : "a wrapper of", g_list_inside == static_cast<ID3D12CommandList *>(g_list.Get()) ? "is not" : "is");
-	if (g_sent_event == nullptr)
-	{
-		g_sent_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-		if (g_sent_event != nullptr)
-		{
-			g_watch_stop.store(false);
-			g_watch_thread = CreateThread(nullptr, 0, watch_the_card, nullptr, 0, nullptr);
-		}
-	}
-	// (The layer's thread, for the device this list was made on: it leaves when the device is released and is
-	// started again on the next one.)
-	over_thread_start();
-	return true;
-}
-
-// (The card list was refused the use of its allocator, or would not close. The card is first let finish what it was
-// given; then the list, the allocators and their buffers are let go of and made again. The fences, the watching
-// thread and its event stay, so that what was handed over before is still counted and timed as it was.)
-static bool remake_own_objects()
-{
-	if (!finish_release_pending() || !forget_picture())
-		return false;
-	if (g_list != nullptr && g_list_open)
-		g_list->Close();
-	g_list_open = false;
-	EnterCriticalSection(&g_late_lock);
-	g_list.Reset();
-	g_list_inside = nullptr;
-	for (Own &own : g_own)
-	{
-		own.views.Reset();
-		own.buffer.Reset();
-		own.map = nullptr;
-		own.allocator.Reset();
-		own.sent = 0;
-	}
-	LeaveCriticalSection(&g_late_lock);
-	if (!own_objects())
-		return false;
-	return pass_heaps();
 }
 
 static void line(uint64_t presents)
@@ -8489,8 +8134,9 @@ static void line(uint64_t presents)
 	LeaveCriticalSection(&g_lock);
 	const double deg = 57.29577951308232;
 	const Stats s = g_stats;
-	const uint64_t lag_count = g_lag_count.exchange(0), behind = g_behind_sum.exchange(0), late_count = g_late_count.exchange(0);
-	const double late_sum = static_cast<double>(g_late_sum_us.exchange(0));
+	const WatcherCounters wc = watcher_take_counters();
+	const uint64_t lag_count = g_lag_count.exchange(0), behind = g_behind_sum.exchange(0), late_count = wc.late_count;
+	const double late_sum = static_cast<double>(wc.late_sum_us);
 	const double lag_sum = static_cast<double>(g_lag_sum_us.exchange(0)), lag_most = static_cast<double>(g_lag_most_us.exchange(0));
 	if (g_cameras.exchange(0) != 0 || s.warped != 0)
 		say("Frame Warp %s: %.0f frames a second; warped %llu (by %.2f degrees on average, at most %.2f, with mouse motion %.1f ms newer than the "
@@ -8515,7 +8161,7 @@ static void line(uint64_t presents)
 			lag_count != 0 ? lag_sum / 1e3 / lag_count : 0.0, lag_most / 1e3, lag_count, s.warped != 0 ? static_cast<double>(behind) / s.warped : 0.0,
 			s.fresh, s.fresh != 0 ? static_cast<double>(s.fresh_reports) / s.fresh : 0.0, g_passed_on.exchange(0), g_kept_back.exchange(0),
 			g_taken.load() ? "arriving at the add-on first" : "as the game reads it", g_osd_game_ms.load(), g_osd_warp_ms.load(), late_count,
-			late_count != 0 ? late_sum / 1e3 / late_count : 0.0, g_gates_forced.exchange(0), s.hud, g_layer_copies.exchange(0), s.no_back, s.no_queue,
+			late_count != 0 ? late_sum / 1e3 / late_count : 0.0, wc.gates_forced, s.hud, g_layer_copies.exchange(0), s.no_back, s.no_queue,
 			s.no_own, s.no_output, s.no_frozen, s.no_colour, s.no_reset, s.no_wait, s.no_close, s.remakes);
 	{
 		DelayStat delay_now;
@@ -9375,15 +9021,16 @@ static void warp_at_present(reshade::api::command_queue *queue, reshade::api::sw
 		}
 		return;
 	}
-	if (!own_objects())
+	if (!watcher_objects())
 	{
 		g_stats.no_own++;
 		if (!g_said_own)
 		{
+			const WatcherObjects watcher = watcher_get();
 			g_said_own = true;
 			say("Frame Warp: no warp: the add-on's own card objects could not be made (the game's device %s, its device %s, its list %s, its event %s)",
-				device_game() != nullptr ? "known" : "not known", device_list() != nullptr ? "known" : "not known", g_list != nullptr ? "made" : "not made",
-				g_done != nullptr ? "made" : "not made");
+				device_game() != nullptr ? "known" : "not known", device_list() != nullptr ? "known" : "not known", watcher.list != nullptr ? "made" : "not made",
+				watcher.done != nullptr ? "made" : "not made");
 		}
 		return;
 	}
@@ -9470,11 +9117,11 @@ static void warp_at_present(reshade::api::command_queue *queue, reshade::api::sw
 	}
 
 	const uint8_t slot = static_cast<uint8_t>(g_warps % 4);
-	Own &own = g_own[slot];
+	Own &own = *watcher_own(slot);
 	// (The card must be done with the slot before its allocator, list or pictures are touched again. If the wait
 	// fails or times out, nothing is reset or remade here: this frame is shown as it is and the next frame on this
 	// slot waits again. Resetting an allocator the card may still be reading was what made a slow card fail.)
-	if (!wait_for(own.sent))
+	if (!watcher_wait(own.sent))
 	{
 		g_stats.no_wait++;
 		if (!g_said_wait)
@@ -9482,22 +9129,16 @@ static void warp_at_present(reshade::api::command_queue *queue, reshade::api::sw
 			g_said_wait = true;
 			say("Frame Warp: no warp: the card did not finish with the add-on's slot %u within 2 s (sent %llu, completed %llu); the slot is left as it is and waited for again",
 				static_cast<unsigned>(slot), static_cast<unsigned long long>(own.sent),
-				static_cast<unsigned long long>(g_fence != nullptr ? g_fence->GetCompletedValue() : 0));
+				static_cast<unsigned long long>(watcher_fence() != nullptr ? watcher_fence()->GetCompletedValue() : 0));
 		}
 		return;
 	}
-	const HRESULT allocator_reset = own.allocator->Reset();
 	HRESULT list_reset = S_OK;
-	if (SUCCEEDED(allocator_reset))
-	{
-		list_reset = g_list->Reset(own.allocator.Get(), nullptr);
-		if (SUCCEEDED(list_reset))
-			g_list_open = true;
-	}
+	const HRESULT allocator_reset = watcher_reset_slot(slot, list_reset);
 	if (FAILED(allocator_reset) || FAILED(list_reset))
 	{
 		g_stats.no_reset++;
-		const bool remade = remake_own_objects();
+		const bool remade = watcher_remake();
 		if (remade)
 			g_stats.remakes++;
 		if (!g_said_reset)
@@ -9505,12 +9146,12 @@ static void warp_at_present(reshade::api::command_queue *queue, reshade::api::sw
 			g_said_reset = true;
 			say("Frame Warp: no warp: the card list's reset was refused (allocator 0x%08X, list 0x%08X; slot %u, %llu warps so far, the card %s); its own card objects were %s",
 				static_cast<unsigned>(allocator_reset), static_cast<unsigned>(list_reset), static_cast<unsigned>(slot),
-				static_cast<unsigned long long>(g_warps), g_fence != nullptr && g_fence->GetCompletedValue() >= g_sent ? "finished" : "not finished",
+				static_cast<unsigned long long>(g_warps), watcher_finished() ? "finished" : "not finished",
 				remade ? "remade" : "not remade");
 		}
 		return;
 	}
-	ID3D12GraphicsCommandList *list = g_list.Get();
+	ID3D12GraphicsCommandList *list = watcher_list();
 
 	// (The software warp maps each pixel's ray in one step, with no depth read at all, when the target camera
 	// stands exactly where the picture's camera stands: a game without Streamline turns its camera on the spot, and
@@ -10150,10 +9791,10 @@ static void warp_at_present(reshade::api::command_queue *queue, reshade::api::sw
 		barriers[1] = transition(back, bgra ? D3D12_RESOURCE_STATE_RENDER_TARGET : D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT);
 		list->ResourceBarrier(2, barriers);
 	}
-	if (FAILED(list->Close()))
+	if (!watcher_close_list())
 	{
 		g_stats.no_close++;
-		const bool remade = remake_own_objects();
+		const bool remade = watcher_remake();
 		if (remade)
 			g_stats.remakes++;
 		if (!g_said_close)
@@ -10161,50 +9802,34 @@ static void warp_at_present(reshade::api::command_queue *queue, reshade::api::sw
 			g_said_close = true;
 			say("Frame Warp: no warp: the card list would not close (slot %u, %llu warps so far, the card %s); its own card objects were %s",
 				static_cast<unsigned>(slot), static_cast<unsigned long long>(g_warps),
-				g_fence != nullptr && g_fence->GetCompletedValue() >= g_sent ? "finished" : "not finished", remade ? "remade" : "not remade");
+				watcher_finished() ? "finished" : "not finished", remade ? "remade" : "not remade");
 		}
 		return;
 	}
-	g_list_open = false;
-	ID3D12CommandList *lists[] = {g_list_inside};
-	g_behind_sum += g_sent - std::min(g_sent, g_fence->GetCompletedValue());
-	// The card tells when it gets to the warp, and waits there for the gate.
-	const uint64_t gate = ++g_gates;
-	g_gate_at_us[gate % 64] = now;
-	g_sent++;
-	g_sent_at_us[g_sent % 64] = now;
-	g_sent_simulated_us[g_sent % 64] = 0;
-	g_sent_kind[g_sent % 64] = 1;
-	g_sent_slot[g_sent % 64] = slot;
-	g_sent_gate[g_sent % 64] = gate;
-	native_queue->Signal(g_fence.Get(), g_sent);
-	native_queue->Wait(g_gate.Get(), gate);
-	native_queue->ExecuteCommandLists(1, lists);
-	g_sent++;
-	g_sent_at_us[g_sent % 64] = now;
-	g_sent_simulated_us[g_sent % 64] = frame.simulated_us;
-	g_sent_kind[g_sent % 64] = evaluated ? 2 : 0;
-	g_warp_report[g_sent % 64].store(ran && !testing ? selected_report : 0, std::memory_order_release);
-	g_sent_slot[g_sent % 64] = slot;
+	g_behind_sum += watcher_behind();
+	WatcherRun run;
+	run.slot = slot;
+	run.now = now;
+	run.simulated_us = frame.simulated_us;
+	run.evaluated = evaluated;
+	run.report = ran && !testing ? selected_report : 0;
+	const uint64_t sent = watcher_run_gate(native_queue, run);
 	g_signalled = true;
-	native_queue->Signal(g_fence.Get(), g_sent);
 	if (cal_slot >= 0)
-		cal_signalled(cal_slot, g_sent);  // (From here on the grid may be read back once the card has passed this.)
+		cal_signalled(cal_slot, sent);  // (From here on the grid may be read back once the card has passed this.)
 	g_warps++;
-	own.sent = g_sent;
+	own.sent = sent;
 	if (dumped)
 	{
 		g_dump = 2;
-		g_dump_sent = g_sent;
+		g_dump_sent = sent;
 	}
 	if (g_burst_state == 1 && g_burst.size() >= BURST_COUNT)
 	{
 		g_burst_state = 2;
-		g_burst_sent = g_sent;
+		g_burst_sent = sent;
 	}
-	g_sent_known = g_sent;
-	if (g_sent_event != nullptr)
-		SetEvent(g_sent_event);
+	watcher_notice(sent);
 	if (evaluated && g_extra_fps.load(std::memory_order_relaxed) > 0)
 	{
 		// (For the add-on's own layer: this frame, to be warped there as often as is asked for.)
@@ -10213,8 +9838,8 @@ static void warp_at_present(reshade::api::command_queue *queue, reshade::api::sw
 		taken.fallback = generic;
 		taken.epoch = g_epoch.load();
 		taken.at_us = now;
-		taken.fence = g_fence;
-		taken.ready = g_sent;
+		taken.fence = watcher_fence();
+		taken.ready = sent;
 		taken.in = in;
 		memcpy(taken.both, both, sizeof(both));
 		memcpy(taken.rendered, rendered, sizeof(rendered));
@@ -10857,7 +10482,7 @@ static void track_latency(reshade::api::swapchain *swapchain, bool first, uint64
 	{
 		tracker.reset(g_arrived_count.load(std::memory_order_acquire), now_us());
 		last_id = 0;
-		last_sent = g_sent;
+		last_sent = watcher_sent();
 		g_latency_at.store(0);
 	}
 	auto *chain = reinterpret_cast<IDXGISwapChain *>(swapchain->get_native());
@@ -10872,11 +10497,11 @@ static void track_latency(reshade::api::swapchain *swapchain, bool first, uint64
 		stats.SyncQPCTime.QuadPart > g_started.QuadPart)
 		flip = static_cast<uint64_t>((stats.SyncQPCTime.QuadPart - g_started.QuadPart) * 1000000 / g_frequency.QuadPart);
 	const uint64_t now = now_us(), newest = g_arrived_count.load(std::memory_order_acquire);
-	tracker.present(first, game_report, g_sent > last_sent ? g_sent : 0, id, now);
-	last_sent = g_sent;
+	tracker.present(first, game_report, watcher_sent() > last_sent ? watcher_sent() : 0, id, now);
+	last_sent = watcher_sent();
 	tracker.observe(stats.PresentCount, flip, now,
-		[](uint64_t signal) { return g_warp_report[signal % 64].load(std::memory_order_acquire); },
-		[](uint64_t signal) { return g_completed_us[signal % 64].load(std::memory_order_acquire); },
+		[](uint64_t signal) { return watcher_warp_report(signal); },
+		[](uint64_t signal) { return watcher_completed_us(signal); },
 		[newest](uint64_t report) -> uint64_t {
 			if (newest - report >= ARRIVED - 2)
 				return 0;
@@ -11019,7 +10644,7 @@ static void on_present_inner(reshade::api::command_queue *queue, reshade::api::s
 		layer.held = nullptr;
 	}
 	LeaveCriticalSection(&g_lock);
-	if (g_dump == 2 && g_fence != nullptr && g_fence->GetCompletedValue() >= g_dump_sent)
+	if (g_dump == 2 && watcher_card_done(g_dump_sent))
 	{
 		g_dump = 0;
 		if (g_dump_stretched)
@@ -11027,7 +10652,7 @@ static void on_present_inner(reshade::api::command_queue *queue, reshade::api::s
 		else
 			dump_write();
 	}
-	if (g_burst_state == 2 && g_fence != nullptr && g_fence->GetCompletedValue() >= g_burst_sent)
+	if (g_burst_state == 2 && watcher_card_done(g_burst_sent))
 	{
 		g_burst_state = 0;
 		burst_write();
@@ -11105,16 +10730,16 @@ static void on_present_inner(reshade::api::command_queue *queue, reshade::api::s
 		}
 	}
 	// While the layer is shown, the game's frame is not handed on before the card has the one before done (see g_layer_test).
-	if (g_layer_test.load() != 7 && g_over_showing.load() && g_fence != nullptr && g_fence->GetCompletedValue() < g_sent)
+	if (g_layer_test.load() != 7 && g_over_showing.load() && watcher_fence() != nullptr && watcher_fence()->GetCompletedValue() < watcher_sent())
 	{
 		static const HANDLE waited = CreateEventW(nullptr, FALSE, FALSE, nullptr);
 		const uint64_t from = now_us();
-		if (waited != nullptr && SUCCEEDED(g_fence->SetEventOnCompletion(g_sent, waited)))
+		if (waited != nullptr && SUCCEEDED(watcher_fence()->SetEventOnCompletion(watcher_sent(), waited)))
 			WaitForSingleObject(waited, 50);
 		g_over.held++;
 		g_over.held_sum_us += now_us() - from;
 	}
-	open_stale_gates(now_us());
+	watcher_open_stale_gates(now_us());
 	g_taken_now = false;
 	warp_at_present(queue, swapchain, picture);
 	// (A frame that was not warped is shown on the add-on's own layer as it is.)
@@ -11139,74 +10764,19 @@ static void on_present_inner(reshade::api::command_queue *queue, reshade::api::s
 	}
 
 	// Not warped: the card is still asked when it has the frame done.
-	if (g_signalled || queue == nullptr || swapchain->get_device()->get_api() != reshade::api::device_api::d3d12 || !own_objects())
+	if (g_signalled || queue == nullptr || swapchain->get_device()->get_api() != reshade::api::device_api::d3d12 || !watcher_objects())
 		return;
 	ID3D12CommandQueue *native_queue = reinterpret_cast<ID3D12CommandQueue *>(queue->get_native());
 	if (native_queue == nullptr)
 		return;
-	g_sent++;
-	g_sent_at_us[g_sent % 64] = now_us();
-	g_sent_simulated_us[g_sent % 64] = g_present_simulated_us;
-	g_sent_kind[g_sent % 64] = 0;
-	g_warp_report[g_sent % 64].store(0, std::memory_order_release);
-	native_queue->Signal(g_fence.Get(), g_sent);
-	g_sent_known = g_sent;
-	if (g_sent_event != nullptr)
-		SetEvent(g_sent_event);
+	const uint64_t sent = watcher_signal_present(native_queue, now_us(), g_present_simulated_us);
+	watcher_notice(sent);
 }
 
 // The straight-release stages of release_device_objects, one helper per group of device-bound objects. They run
 // only after the layer's thread and the card watcher have stopped and forget_picture has succeeded; each keeps
 // the locks it always took. The letters are the stages in release_device_objects and in
 // docs/architecture-notes.md (section 4.2).
-
-// (c) The watcher-read state: the list, the slots, the fences, the rings and the handles. (The list is closed at
-// rest; it is closed here only if a failed Close left it open.)
-static void release_watcher_state()
-{
-	if (g_list != nullptr && g_list_open)
-		g_list->Close();
-	g_list_open = false;
-	EnterCriticalSection(&g_late_lock);
-	g_list.Reset();
-	g_list_inside = nullptr;
-	for (Own &own : g_own)
-	{
-		own.views.Reset();
-		own.buffer.Reset();
-		own.map = nullptr;
-		own.allocator.Reset();
-		own.sent = 0;
-	}
-	g_fence.Reset();
-	g_gate.Reset();
-	LeaveCriticalSection(&g_late_lock);
-	if (g_done != nullptr)
-	{
-		CloseHandle(g_done);
-		g_done = nullptr;
-	}
-	if (g_sent_event != nullptr)
-	{
-		CloseHandle(g_sent_event);
-		g_sent_event = nullptr;
-	}
-	g_sent = 0;
-	g_sent_known.store(0);
-	g_gates = 0;
-	memset(g_gate_at_us, 0, sizeof(g_gate_at_us));
-	for (int i = 0; i < 64; i++)
-	{
-		g_sent_at_us[i].store(0);
-		g_sent_simulated_us[i].store(0);
-		g_sent_gate[i].store(0);
-		g_sent_kind[i].store(0);
-		g_sent_slot[i].store(0);
-	}
-	memset(g_completed_us, 0, sizeof(g_completed_us));
-	memset(g_warp_report, 0, sizeof(g_warp_report));
-	g_watch_stop.store(false);
-}
 
 // (d) The twelve passes, and the once-only flag that holds them.
 static void release_pass_objects()
@@ -11250,20 +10820,12 @@ static bool release_device_objects(ID3D12Device *native)
 		return false;
 	}
 	// (a) The card watcher: stop it and wait for it to finish what it is doing before anything it reads is let go of.
-	g_watch_stop.store(true);
-	if (g_sent_event != nullptr)
-		SetEvent(g_sent_event);
-	if (g_watch_thread != nullptr)
+	if (!watcher_stop(3000))
 	{
-		if (WaitForSingleObject(g_watch_thread, 3000) != WAIT_OBJECT_0)
-		{
-			if (g_release_said_stage.exchange(2, std::memory_order_relaxed) != 2)
-				say("Frame Warp device: the card watcher has not left within 3 s; nothing is let go of on this release (it is tried again later)");
-			release_mark_pending(native);
-			return false;
-		}
-		CloseHandle(g_watch_thread);
-		g_watch_thread = nullptr;
+		if (g_release_said_stage.exchange(2, std::memory_order_relaxed) != 2)
+			say("Frame Warp device: the card watcher has not left within 3 s; nothing is let go of on this release (it is tried again later)");
+		release_mark_pending(native);
+		return false;
 	}
 	// (b) The picture's textures and the warp's own feature. It waits for the card to be done with every list handed
 	// over before, the layer's last picture among them.
@@ -11278,7 +10840,7 @@ static bool release_device_objects(ID3D12Device *native)
 	depth_forget();
 	layer_forget();
 	// (c) The watcher-read state: the list, the slots, the fences, the rings and the handles.
-	release_watcher_state();
+	watcher_forget();
 	// (d) The twelve passes, and the once-only flag that holds them.
 	release_pass_objects();
 	// (e) The back bridge.
@@ -11765,7 +11327,7 @@ static void on_destroy_swapchain(reshade::api::swapchain *swapchain, bool)
 {
 	if (g_over_window.load() != nullptr && static_cast<HWND>(swapchain->get_hwnd()) == g_over_window.load())
 		return;
-	if (g_fence != nullptr)
+	if (watcher_fence() != nullptr)
 		(void)forget_picture();
 }
 
@@ -11795,7 +11357,10 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE addon_module, HMODULE re
 	// The device record (device_record.cpp) holds the card's device, the game's device and the list's device;
 	// the bindings below take its slots so that every module and the release routine read the same record.
 	device_bind(DeviceHost{&g_lock});
-	calibration_bind(CalibrationHost{device_list_slot(), std::addressof(g_fence), &g_generic_auto, &g_generic_turn, &now_us, &transition});
+	// The warp's own working objects (watcher_state.cpp) hold the slots, list, fences, gate and watcher; the
+	// bindings below share its fence, wait event and build, and the watcher reaches the gate's aim again through it.
+	watcher_bind(WatcherHost{&g_late_lock, &now_us, device_card_slot(), &fence_wait, &aim_again, &finish_release_pending, &forget_picture, &pass_heaps, &over_thread_start, &device_list_take, device_list_slot(), &g_reach_us, &g_lag_sum_us, &g_lag_count, &g_lag_most_us, &g_game_delay_us, &g_osd_game_ms, &g_osd_warp_ms});
+	calibration_bind(CalibrationHost{device_list_slot(), watcher_fence_slot(), &g_generic_auto, &g_generic_turn, &now_us, &transition});
 	// The shared passes (passes.cpp) are made on this device and ask for the slot heaps through this binding.
 	pass_bind(PassHost{device_list_slot(), &pass_heaps});
 	// The BGRA back bridge (back_bridge.cpp) is made on this device.
@@ -11805,9 +11370,9 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE addon_module, HMODULE re
 	// The HUD hold (hold.cpp) is made on this device and makes and retires its pictures through these helpers.
 	hold_bind(HoldHost{device_list_slot(), &texture, &retire_texture});
 	// The plain layer (plain_layer.cpp) is made on this device; it copies into the picture of the day and hands frames over.
-	plain_bind(PlainHost{device_list_slot(), std::addressof(g_output), std::addressof(g_colour), &g_done, &g_picture_like, &texture, &turn_pictures, &plain_taken});
+	plain_bind(PlainHost{device_list_slot(), std::addressof(g_output), std::addressof(g_colour), watcher_done_slot(), &g_picture_like, &texture, &turn_pictures, &plain_taken});
 	// The bare-HUD experiment (bare_hud.cpp) is made on this device and lays the HUD on through the last pass.
-	bare_bind(BareHost{device_list_slot(), &texture, &retire_texture, &own_objects, &three_into_one});
+	bare_bind(BareHost{device_list_slot(), &texture, &retire_texture, &watcher_objects, &three_into_one});
 	// The HUD-look diagnostic (hud_look.cpp) only reads, and removes its trigger file through this callback when done.
 	hudlook_bind(HudLookHost{&hudlook_trigger_done});
 	// The game's depth copies (depth_copies.cpp) copy under the lock, make and retire pictures through these helpers.

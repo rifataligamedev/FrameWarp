@@ -47,7 +47,7 @@ static void test_hold_hud()
 	CalGpu gpu;
 	device_card_set(gpu.device.Get());
 	*device_list_slot() = gpu.device;
-	g_fence = gpu.fence;
+	*watcher_fence_slot() = gpu.fence;
 	pass_forget();  // (nothing on this device yet)
 
 	const uint32_t W = 320, H = 180;
@@ -119,7 +119,7 @@ static void test_hold_hud()
 	ID3D12Resource *mask = nullptr;
 	const double hold_turn[2] = {hold_yaw, hold_pitch};
 	const uint64_t t0 = 1000000;
-	assert(!hold_hud_frame(gpu.list.Get(), g_own[0].views.Get(), g_colour.Get(), hold_turn, W, H, DXGI_FORMAT_R8G8B8A8_UNORM, t0, &mask));
+	assert(!hold_hud_frame(gpu.list.Get(), watcher_own(0)->views.Get(), g_colour.Get(), hold_turn, W, H, DXGI_FORMAT_R8G8B8A8_UNORM, t0, &mask));
 	assert(mask == nullptr);
 	gpu.finish();
 
@@ -127,7 +127,7 @@ static void test_hold_hud()
 	// place, so a mark is possible now.
 	cal_upload(gpu, g_colour.Get(), picture[1].data(), W * 4, W, W * 4, H, DXGI_FORMAT_R8G8B8A8_UNORM);
 	const uint64_t t1 = t0 + 33333;
-	assert(hold_hud_frame(gpu.list.Get(), g_own[0].views.Get(), g_colour.Get(), next_turn, W, H, DXGI_FORMAT_R8G8B8A8_UNORM, t1, &mask));
+	assert(hold_hud_frame(gpu.list.Get(), watcher_own(0)->views.Get(), g_colour.Get(), next_turn, W, H, DXGI_FORMAT_R8G8B8A8_UNORM, t1, &mask));
 	gpu.finish();
 	const HoldHudObjects held = hold_hud_get();
 	const int slot = held.slot;
@@ -479,7 +479,7 @@ static void test_hold_hud()
 		// (g_colour still holds frame 1. The turn saved at present 1 was next_turn, 0.10 degrees: too little to mark.)
 		ID3D12Resource *kept = nullptr;
 		const uint64_t t2 = t1 + 33333;
-		assert(hold_hud_frame(gpu.list.Get(), g_own[0].views.Get(), g_colour.Get(), next_turn, W, H, DXGI_FORMAT_R8G8B8A8_UNORM, t2, &kept));
+		assert(hold_hud_frame(gpu.list.Get(), watcher_own(0)->views.Get(), g_colour.Get(), next_turn, W, H, DXGI_FORMAT_R8G8B8A8_UNORM, t2, &kept));
 		gpu.finish();
 		{
 			const HoldHudObjects same = hold_hud_get();
@@ -489,7 +489,7 @@ static void test_hold_hud()
 		// Past HOLD_KEEP_US with the view still barely turning: no mark is handed out.
 		kept = mask;
 		const uint64_t t3 = t1 + HOLD_KEEP_US + 1;
-		assert(!hold_hud_frame(gpu.list.Get(), g_own[0].views.Get(), g_colour.Get(), next_turn, W, H, DXGI_FORMAT_R8G8B8A8_UNORM, t3, &kept));
+		assert(!hold_hud_frame(gpu.list.Get(), watcher_own(0)->views.Get(), g_colour.Get(), next_turn, W, H, DXGI_FORMAT_R8G8B8A8_UNORM, t3, &kept));
 		gpu.finish();
 		assert(kept == nullptr && hold_hud_get().slot == slot);
 		// (A turn again: the next present marks afresh, in the next of the three textures, and hands it out.)
@@ -497,12 +497,12 @@ static void test_hold_hud()
 		ID3D12Resource *fresh = mask;
 		const uint64_t t4 = t3 + 33333;
 		cal_upload(gpu, g_colour.Get(), picture[0].data(), W * 4, W, W * 4, H, DXGI_FORMAT_R8G8B8A8_UNORM);
-		assert(!hold_hud_frame(gpu.list.Get(), g_own[0].views.Get(), g_colour.Get(), turn_again, W, H, DXGI_FORMAT_R8G8B8A8_UNORM, t4, &fresh));
+		assert(!hold_hud_frame(gpu.list.Get(), watcher_own(0)->views.Get(), g_colour.Get(), turn_again, W, H, DXGI_FORMAT_R8G8B8A8_UNORM, t4, &fresh));
 		gpu.finish();
 		assert(fresh == nullptr && hold_hud_get().slot == slot);
 		cal_upload(gpu, g_colour.Get(), picture[1].data(), W * 4, W, W * 4, H, DXGI_FORMAT_R8G8B8A8_UNORM);
 		const uint64_t t5 = t4 + 33333;
-		assert(hold_hud_frame(gpu.list.Get(), g_own[0].views.Get(), g_colour.Get(), turn_again, W, H, DXGI_FORMAT_R8G8B8A8_UNORM, t5, &fresh));
+		assert(hold_hud_frame(gpu.list.Get(), watcher_own(0)->views.Get(), g_colour.Get(), turn_again, W, H, DXGI_FORMAT_R8G8B8A8_UNORM, t5, &fresh));
 		gpu.finish();
 		const int next_slot = (slot + 1) % 3;
 		{
@@ -518,10 +518,10 @@ static void test_hold_hud()
 	// makes a device of its own and calls pass_objects() again.)
 	hold_forget();
 	pass_forget();
-	for (Own &own : g_own)
-		own.views.Reset();
+	for (uint32_t i = 0; i < 4; i++)
+		watcher_own(i)->views.Reset();
 	g_colour.Reset();
-	g_fence.Reset();
+	watcher_fence_slot()->Reset();
 	device_list_slot()->Reset();
 	device_card_set(nullptr);
 	puts("PASS HUD holding on WARP: mark by what stayed, HUD kept still, marked texels never sampled, no HUD colour smeared "
