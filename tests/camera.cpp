@@ -81,6 +81,8 @@ static void install_test_host()
 	hold_bind(HoldHost{std::addressof(g_list_device), &texture, &retire_texture});
 	// The plain layer (src/plain_layer.cpp) is made on this device and copies into the picture of the day.
 	plain_bind(PlainHost{std::addressof(g_list_device), std::addressof(g_output), std::addressof(g_colour), &g_done, &g_picture_like, &texture, &turn_pictures, &plain_taken});
+	// The bare-HUD experiment (src/bare_hud.cpp) is made on this device and lays the HUD on through the last pass.
+	bare_bind(BareHost{std::addressof(g_list_device), &texture, &retire_texture, &own_objects, &three_into_one});
 }
 // The add-on's use of base_cap: the limiter off by default and the Streamline Reflex lookup and sleep wrapper.
 // (The pure limiter tests, tests/base_cap_tests.h, run in build\logic_test.exe.)

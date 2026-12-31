@@ -109,6 +109,7 @@
 #include "smear.h"
 #include "hold.h"
 #include "plain_layer.h"
+#include "bare_hud.h"
 #pragma comment(lib, "gdi32.lib")
 #pragma comment(lib, "dwmapi.lib")
 
@@ -1786,13 +1787,8 @@ static Scene g_scenes[4];
 // which is the game's own frame with its HUD exactly where the picture is that frame, and the HUD as the game drew
 // it over whatever the picture is where it is not. (The add-on's own step, not NVIDIA's: its runtime is given a
 // picture with no HUD in it and no HUD to leave.) Not wanted: framewarp-hudlast.off next to the add-on.
-// (Under the lock: the count of the HUD's copies at the last frame shown bare.)
-static uint64_t g_ui_bare_tag = 0;
-// Wanted, and the present's side is ready for it: set at each present.
-static std::atomic<bool> g_bare_wanted{false};
 // (Looks: without frame generation too, framewarp-hudlast-test.on; the HUD not laid on, framewarp-hudlast-nolay.on.)
 static std::atomic<bool> g_bare_test{false}, g_bare_nolay{false}, g_bare_off{false};
-static std::atomic<uint64_t> g_bare_frames{0}, g_bare_laid{0}, g_bare_missed{0};
 static std::atomic<uint64_t> g_layer_copies{0};
 
 // A format a copy can be made in and NVIDIA's runtime can read.
@@ -2449,8 +2445,7 @@ static void ui_show_bare(ID3D12GraphicsCommandList *list, ID3D12Resource *shown,
 	target.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
 	list->CopyTextureRegion(&target, 0, 0, 0, &source, nullptr);
 	list->ResourceBarrier(as_it_is ? 1 : 2, back);
-	g_ui_bare_tag = g_ui.tagged;
-	g_bare_frames.fetch_add(1, std::memory_order_relaxed);
+	bare_note_shown(g_ui.tagged);
 }
 
 
@@ -3913,7 +3908,7 @@ static uint32_t on_set_tag(const sl::ViewportHandle &viewport, const sl::Resourc
 					layer.tagged++;
 				// SDR only. In HDR the two outputs have different transfer functions.
 				// Leave both in place for the game's own colour transform and DLSS-G.
-				if (layer.copied && with_hud != nullptr && g_bare_wanted.load(std::memory_order_relaxed) &&
+				if (layer.copied && with_hud != nullptr && bare_wanted() &&
 					readable(native->GetDesc().Format) == DXGI_FORMAT_R8G8B8A8_UNORM)
 					ui_show_bare(static_cast<ID3D12GraphicsCommandList *>(list), with_hud, native, one.resource->state);
 			}
@@ -4003,7 +3998,7 @@ static void marked_index(uint32_t marker, uint32_t index)
 		counted = g_hudless.tagged;
 		static uint64_t counted_layer = 0;
 		scene.layer = g_ui.tagged != counted_layer ? g_ui.copy : nullptr;
-		scene.bare = scene.layer != nullptr && scene.picture != nullptr && g_ui_bare_tag == g_ui.tagged;
+		scene.bare = scene.layer != nullptr && scene.picture != nullptr && bare_shown_tag() == g_ui.tagged;
 		counted_layer = g_ui.tagged;
 		LeaveCriticalSection(&g_lock);
 	}
@@ -6949,10 +6944,6 @@ static void turn_pictures()
 	std::swap(g_mask_before[0], g_mask_before[1]);
 }
 
-// (And the list the HUD is laid on with.)
-static ID3D12CommandList *g_bare_inside = nullptr;
-static thread_local bool t_making_bare = false;
-
 // The add-on's own thread, queue, window and swap chain.
 static ComPtr<ID3D12GraphicsCommandList> g_extra_list;
 // (True between a successful Reset and a successful Close, as for g_list.)
@@ -8469,8 +8460,7 @@ static void on_init_command_list(reshade::api::command_list *list)
 	if (t_making_extra)
 		g_extra_inside = reinterpret_cast<ID3D12CommandList *>(list->get_native());
 	plain_made_command_list(reinterpret_cast<ID3D12CommandList *>(list->get_native()));
-	if (t_making_bare)
-		g_bare_inside = reinterpret_cast<ID3D12CommandList *>(list->get_native());
+	bare_made_command_list(reinterpret_cast<ID3D12CommandList *>(list->get_native()));
 }
 
 static bool release_device_objects(ID3D12Device *native);
@@ -10486,67 +10476,8 @@ static void warp_at_present(reshade::api::command_queue *queue, reshade::api::sw
 
 // --- The HUD, laid on last: at the present ---------------------------------------
 
-static ComPtr<ID3D12GraphicsCommandList> g_bare_list;
-static ComPtr<ID3D12CommandAllocator> g_bare_allocator[8];
-static ComPtr<ID3D12DescriptorHeap> g_bare_views[8];
-static uint64_t g_bare_sent_of[8] = {}, g_bare_sent = 0, g_bare_lists = 0;
-static ComPtr<ID3D12Fence> g_bare_fence;
-static HANDLE g_bare_done = nullptr;
-static ComPtr<ID3D12Resource> g_bare_in, g_bare_out;
-static uint64_t g_bare_like[3] = {};
-static bool g_bare_failed = false;
-
-// What it takes to lay the HUD on a picture of this size. (At the present.)
-static bool bare_objects(const D3D12_RESOURCE_DESC &desc, DXGI_FORMAT written)
-{
-	if (g_bare_failed || !own_objects() || !pass_objects())
-		return false;
-	ID3D12Device *device = g_list_device.Get();
-	if (g_bare_list == nullptr)
-	{
-		g_bare_failed = true;
-		g_bare_done = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-		if (g_bare_done == nullptr || FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&g_bare_fence))))
-			return false;
-		for (int i = 0; i < 8; i++)
-		{
-			D3D12_DESCRIPTOR_HEAP_DESC heap = {};
-			heap.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-			heap.NumDescriptors = 4;
-			heap.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
-			if (FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&g_bare_allocator[i]))) ||
-				FAILED(device->CreateDescriptorHeap(&heap, IID_PPV_ARGS(&g_bare_views[i]))))
-				return false;
-		}
-		ComPtr<ID3D12GraphicsCommandList> list;
-		t_making_bare = true;
-		const HRESULT made = device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, g_bare_allocator[0].Get(), nullptr, IID_PPV_ARGS(&list));
-		t_making_bare = false;
-		if (FAILED(made))
-			return false;
-		list->Close();
-		if (g_bare_inside == nullptr)
-			g_bare_inside = list.Get();
-		g_bare_list = list;
-		g_bare_failed = false;
-	}
-	const uint64_t like[3] = {desc.Width, desc.Height, static_cast<uint64_t>(written)};
-	if (memcmp(like, g_bare_like, sizeof(like)) != 0 || g_bare_in == nullptr || g_bare_out == nullptr)
-	{
-		EnterCriticalSection(&g_lock);
-		for (ComPtr<ID3D12Resource> *old : {std::addressof(g_bare_in), std::addressof(g_bare_out)})
-			if (*old != nullptr)
-				g_retired.emplace_back(g_presents.load() + 600, std::move(*old));
-		LeaveCriticalSection(&g_lock);
-		g_bare_in = texture(written, desc.Width, desc.Height, D3D12_RESOURCE_FLAG_NONE);
-		g_bare_out = texture(written, desc.Width, desc.Height, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
-		memcpy(g_bare_like, like, sizeof(like));
-	}
-	return g_bare_in != nullptr && g_bare_out != nullptr;
-}
-
 // At each present, after the warp: whether the game is to show its frames without the HUD from here on, and the HUD
-// laid on this picture if it has none in it.
+// laid on this picture if it has none in it. (The objects and the draw are in bare_hud.cpp.)
 static void hud_last(reshade::api::command_queue *queue, reshade::api::swapchain *swapchain)
 {
 	if (queue == nullptr || swapchain->get_device()->get_api() != reshade::api::device_api::d3d12)
@@ -10565,11 +10496,11 @@ static void hud_last(reshade::api::command_queue *queue, reshade::api::swapchain
 	const bool bare = bare_picture(index, &layer, &scene);
 	if (!asked && !bare)
 	{
-		g_bare_wanted.store(false, std::memory_order_relaxed);
+		bare_set_wanted(false);
 		return;
 	}
 	const bool able = written != DXGI_FORMAT_UNKNOWN && bare_objects(desc, written);
-	if (g_bare_wanted.exchange(asked && able) != (asked && able))
+	if (bare_set_wanted(asked && able) != (asked && able))
 		say("Frame Warp: the HUD is %s", asked && able ? "laid on last: the game shows its frames without it, and frame generation and the warp work under it" :
 			"the game's to show again");
 	static uint64_t said_us = 0;
@@ -10577,9 +10508,10 @@ static void hud_last(reshade::api::command_queue *queue, reshade::api::swapchain
 	if (now - said_us > 5000000)
 	{
 		said_us = now;
+		const BareHudCounts counts = bare_take_counts();
 		say("Frame Warp HUD last: the game showed %llu frames without the HUD; it was laid on %llu pictures after the warp, and not on %llu that had none",
-			static_cast<unsigned long long>(g_bare_frames.exchange(0)), static_cast<unsigned long long>(g_bare_laid.exchange(0)),
-			static_cast<unsigned long long>(g_bare_missed.exchange(0)));
+			static_cast<unsigned long long>(counts.frames), static_cast<unsigned long long>(counts.laid),
+			static_cast<unsigned long long>(counts.missed));
 	}
 	if (!bare)
 		return;
@@ -10591,44 +10523,10 @@ static void hud_last(reshade::api::command_queue *queue, reshade::api::swapchain
 	};
 	if (!able || !fits(layer.Get()) || !fits(scene.Get()) || g_bare_nolay.load(std::memory_order_relaxed))
 	{
-		g_bare_missed.fetch_add(1, std::memory_order_relaxed);
+		bare_note_missed();
 		return;
 	}
-	const int slot = static_cast<int>(g_bare_lists++ % 8);
-	if (g_bare_fence->GetCompletedValue() < g_bare_sent_of[slot] && SUCCEEDED(g_bare_fence->SetEventOnCompletion(g_bare_sent_of[slot], g_bare_done)))
-		WaitForSingleObject(g_bare_done, 2000);
-	if (FAILED(g_bare_allocator[slot]->Reset()) || FAILED(g_bare_list->Reset(g_bare_allocator[slot].Get(), nullptr)))
-	{
-		g_bare_missed.fetch_add(1, std::memory_order_relaxed);
-		return;
-	}
-	ID3D12GraphicsCommandList *list = g_bare_list.Get();
-	D3D12_RESOURCE_BARRIER barriers[2] = {transition(back, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_SOURCE),
-		transition(g_bare_in.Get(), REST, D3D12_RESOURCE_STATE_COPY_DEST)};
-	list->ResourceBarrier(2, barriers);
-	list->CopyResource(g_bare_in.Get(), back);
-	barriers[0] = transition(back, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
-	barriers[1] = transition(g_bare_in.Get(), D3D12_RESOURCE_STATE_COPY_DEST, REST);
-	list->ResourceBarrier(2, barriers);
-	const PassObjects last_pass = pass_get(PassId::Last);
-	three_into_one(list, g_bare_views[slot].Get(), 0, last_pass.signature, last_pass.pipeline, g_bare_in.Get(), layer.Get(), scene.Get(), g_bare_out.Get(),
-		static_cast<uint32_t>(desc.Width), desc.Height);
-	D3D12_RESOURCE_BARRIER out = transition(g_bare_out.Get(), REST, D3D12_RESOURCE_STATE_COPY_SOURCE);
-	list->ResourceBarrier(1, &out);
-	list->CopyResource(back, g_bare_out.Get());
-	barriers[0] = transition(back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT);
-	barriers[1] = transition(g_bare_out.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, REST);
-	list->ResourceBarrier(2, barriers);
-	if (FAILED(list->Close()))
-	{
-		g_bare_missed.fetch_add(1, std::memory_order_relaxed);
-		return;
-	}
-	ID3D12CommandList *lists[] = {g_bare_inside};
-	native_queue->ExecuteCommandLists(1, lists);
-	g_bare_sent_of[slot] = ++g_bare_sent;
-	native_queue->Signal(g_bare_fence.Get(), g_bare_sent);
-	g_bare_laid.fetch_add(1, std::memory_order_relaxed);
+	bare_draw(native_queue, back, layer.Get(), scene.Get(), desc.Width, desc.Height);
 }
 
 // --- A look at how the game presents ---------------------------------------------
@@ -11781,30 +11679,6 @@ static void release_pass_objects()
 	pass_forget();
 }
 
-// (i) The bare-HUD experiment.
-static void release_bare_hud()
-{
-	g_bare_list.Reset();
-	g_bare_inside = nullptr;
-	for (int i = 0; i < 8; i++)
-	{
-		g_bare_allocator[i].Reset();
-		g_bare_views[i].Reset();
-		g_bare_sent_of[i] = 0;
-	}
-	g_bare_sent = g_bare_lists = 0;
-	g_bare_fence.Reset();
-	if (g_bare_done != nullptr)
-	{
-		CloseHandle(g_bare_done);
-		g_bare_done = nullptr;
-	}
-	g_bare_in.Reset();
-	g_bare_out.Reset();
-	memset(g_bare_like, 0, sizeof(g_bare_like));
-	g_bare_failed = false;
-}
-
 // (j) The HUD look diagnostic's pipeline map (framewarp-hud.on).
 static void release_hud_look()
 {
@@ -11899,7 +11773,7 @@ static bool release_device_objects(ID3D12Device *native)
 	// (h) The plain list and fence. (The layer's queue, fence and own objects went in (b2).)
 	plain_forget();
 	// (i) The bare-HUD experiment.
-	release_bare_hud();
+	bare_forget();
 	// (j) The HUD look diagnostic's pipeline map.
 	release_hud_look();
 	// (k) The picture-measured turn.
@@ -12356,7 +12230,7 @@ static void on_init_swapchain(reshade::api::swapchain *swapchain, bool resize)
 	const DXGI_FORMAT format = hud_format(static_cast<DXGI_FORMAT>(desc.texture.format));
 	if (g_hud_format.exchange(format) != format)
 	{
-		g_bare_wanted.store(false);
+		bare_set_wanted(false);
 		g_ui_native.store(false);
 	}
 	say("Frame Warp: swap chain %s: %ux%u, format %u", resize ? "resized" : "made", desc.texture.width, desc.texture.height,
@@ -12407,6 +12281,8 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE addon_module, HMODULE re
 	hold_bind(HoldHost{std::addressof(g_list_device), &texture, &retire_texture});
 	// The plain layer (plain_layer.cpp) is made on this device; it copies into the picture of the day and hands frames over.
 	plain_bind(PlainHost{std::addressof(g_list_device), std::addressof(g_output), std::addressof(g_colour), &g_done, &g_picture_like, &texture, &turn_pictures, &plain_taken});
+	// The bare-HUD experiment (bare_hud.cpp) is made on this device and lays the HUD on through the last pass.
+	bare_bind(BareHost{std::addressof(g_list_device), &texture, &retire_texture, &own_objects, &three_into_one});
 	reshade::register_event<reshade::addon_event::init_swapchain>(on_init_swapchain);
 	reshade::register_event<reshade::addon_event::destroy_swapchain>(on_destroy_swapchain);
 	reshade::register_event<reshade::addon_event::destroy_device>(on_destroy_device);

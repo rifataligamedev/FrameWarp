@@ -415,7 +415,7 @@ comments in the source.
 Step 2 moved the straight-release stages (b2)-(l) into named helpers that `release_device_objects` calls in the
 order of the table: `release_depth_copies` (b2, followed by `over_forget_objects`), `release_watcher_state` (c),
 `release_pass_objects` (d), `smear_forget` (f), `hold_forget` (g), `plain_forget` (h),
-`release_bare_hud` (i), `release_hud_debug` (j) and `release_device_record` (l). Stages (e) and (k) stay one line
+`bare_forget` (i), `release_hud_debug` (j) and `release_device_record` (l). Stages (e) and (k) stay one line
 at the call site, and stages (0), (a), (b) and the pending-release handling stay in `release_device_objects`
 itself. Step 3 moved the picture-measured turn calibration out of `framewarp.cpp` into `src/calibration.cpp` and
 `src/calibration.h`: the `CAL_*` constants, `CalSlot`/`CalPending`/`CalSnap`/`CalState`, `g_cal` and every `cal_*`
@@ -540,6 +540,30 @@ host pointers. Release stage (h) stays in the same place and now calls `plain_fo
 and `Ready`, and after release checks every borrowed pointer is null, the counters are zero and the state is
 `Untried`; the tests no longer touch the plain layer's storage. `src/plain_layer.cpp` is on all four compile
 lines (the two add-on builds and the two camera-test builds).
+
+Step 12 extracted the bare-HUD experiment (framewarp-hudlast: the game shows its frames without the HUD and the
+HUD is laid on last, over the warped picture, through the last pass). The list and its native wrapper, the
+thread-local flag that catches the list ReShade makes, the eight allocators and view heaps, the sent marks, the
+fence, the wait event, the two pictures the pass works in and their size-and-format record, the once-only-failed
+flag, the wanted flag, the counters and the tag of the HUD's copies at the last frame shown bare moved from
+`framewarp.cpp` into `src/bare_hud.cpp` and `src/bare_hud.h`. The build (`bare_objects`), the wait event
+and slot setup, the copy in, the call of `three_into_one` with `pass_get(PassId::Last)`, the copy back, the
+submit and signal are unchanged. `bare_hud.h` exposes `BareHost` (the device, the texture maker, the
+retired-picture callback, `own_objects` and `three_into_one`), `bare_bind`, `BareHudObjects`, `bare_get`
+(borrowed raw pointers), `bare_wanted`, `bare_set_wanted`, `bare_shown_tag`, `bare_note_shown`,
+`bare_note_missed`, `bare_take_counts`, `bare_objects`, `bare_draw`, `bare_made_command_list` (called by
+`on_init_command_list`) and `bare_forget`. The old pictures are retired one at a time (`in` then `out`) through
+the host's `retire_texture` instead of under one `g_lock` hold: the same entries in the same order, with one lock
+hold each. `hud_last` keeps the HUD-last decision, its settings (`g_bare_test`, `g_bare_nolay`, `g_bare_off`),
+`bare_picture`, `hud_format`, the `fits` check and its log lines; it asks the module through
+`bare_set_wanted`/`bare_wanted`, draws through `bare_draw` and takes the counters through `bare_take_counts`.
+`ui_show_bare` notes a frame shown bare with `bare_note_shown(g_ui.tagged)` and the present path reads
+`bare_wanted()` and `bare_shown_tag()`. Release stage (i) stays in the same place and now calls `bare_forget()`,
+which does what `release_bare_hud` did. The lifecycle test builds the real bare HUD on WARP for the test colour's
+size and format, checks the borrowed snapshot, and after release checks every borrowed pointer is null, the
+counters and marks are zero, the two pictures are gone and the wanted flag is clear; the tests no longer touch the
+bare HUD's storage. `src/bare_hud.cpp` is on all four compile lines (the two add-on builds and the two
+camera-test builds).
 
 | Stage | Line | What happens | On failure |
 |---|---|---|---|

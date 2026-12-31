@@ -178,7 +178,8 @@ static void test_device_lifecycle()
 	puts("  device lifecycle 2: card list remade");
 
 	// 3. A half-made state, as after failures partway through start-up: a real bridge, a real edge smear, a real
-	//    HUD hold and the plain layer's list and fence on device 1, and the shared passes left by real partial builds. (The passes are let go of first,
+	//    HUD hold, the plain layer's list and fence and the bare HUD's list, slots and pictures on device 1, and the
+	//    shared passes left by real partial builds. (The passes are let go of first,
 	//    then made to fail on purpose: before a pass is made, after a pass has its root signature but no pipeline,
 	//    and after all twelve are made when the slot heaps cannot be. The last build is left for the release below
 	//    to clear.)
@@ -227,6 +228,26 @@ static void test_device_lifecycle()
 			assert(plain.views[i] != nullptr && lifecycle_on(plain.views[i], device1.Get()) && plain.sent_of[i] == 0);
 		}
 		assert(plain.sent == 0 && plain.plains == 0);
+	}
+	// The bare HUD: the real build on device 1 for the test colour's size and format.
+	bare_forget();
+	assert(bare_objects(g_over_test_colour->GetDesc(), DXGI_FORMAT_R8G8B8A8_UNORM));
+	assert(!bare_wanted() && bare_shown_tag() == 0);
+	{
+		const BareHudObjects barehud = bare_get();
+		assert(barehud.list != nullptr && lifecycle_on(barehud.list, device1.Get()));
+		assert(barehud.inside != nullptr && lifecycle_on(barehud.inside, device1.Get()));
+		assert(barehud.fence != nullptr && lifecycle_on(barehud.fence, device1.Get()));
+		assert(barehud.done != nullptr);
+		assert(barehud.in != nullptr && lifecycle_on(barehud.in, device1.Get()));
+		assert(barehud.out != nullptr && lifecycle_on(barehud.out, device1.Get()));
+		for (int i = 0; i < 8; i++)
+		{
+			assert(barehud.allocator[i] != nullptr && lifecycle_on(barehud.allocator[i], device1.Get()));
+			assert(barehud.views[i] != nullptr && lifecycle_on(barehud.views[i], device1.Get()) && barehud.sent_of[i] == 0);
+		}
+		assert(barehud.sent == 0 && barehud.lists == 0 && !barehud.failed && !barehud.wanted);
+		assert(barehud.like[0] == 64 && barehud.like[1] == 36 && barehud.like[2] == static_cast<uint64_t>(DXGI_FORMAT_R8G8B8A8_UNORM));
 	}
 	// The passes: let the complete set go, then make the real build fail at each of its points in turn.
 	pass_forget();
@@ -355,12 +376,16 @@ static void test_device_lifecycle()
 		assert(g_retired.empty());
 		for (const Frame &frame : g_frames)
 			assert(frame.depth == -1);
-		assert(g_bare_list == nullptr && g_bare_inside == nullptr && g_bare_fence == nullptr && g_bare_done == nullptr);
-		assert(g_bare_in == nullptr && g_bare_out == nullptr && g_bare_sent == 0 && g_bare_lists == 0 && !g_bare_failed);
-		for (int i = 0; i < 8; i++)
-			assert(g_bare_allocator[i] == nullptr && g_bare_views[i] == nullptr && g_bare_sent_of[i] == 0);
-		for (int i = 0; i < 3; i++)
-			assert(g_bare_like[i] == 0);
+		{
+			const BareHudObjects barehud = bare_get();
+			assert(barehud.list == nullptr && barehud.inside == nullptr && barehud.fence == nullptr && barehud.done == nullptr);
+			assert(barehud.in == nullptr && barehud.out == nullptr && barehud.sent == 0 && barehud.lists == 0 && !barehud.failed);
+			for (int i = 0; i < 8; i++)
+				assert(barehud.allocator[i] == nullptr && barehud.views[i] == nullptr && barehud.sent_of[i] == 0);
+			for (int i = 0; i < 3; i++)
+				assert(barehud.like[i] == 0);
+			assert(!barehud.wanted && !bare_wanted());
+		}
 		{
 			std::lock_guard<std::mutex> lock(g_hudlook_lock);
 			assert(g_hud_pipelines.empty());
