@@ -415,7 +415,7 @@ comments in the source.
 Step 2 moved the straight-release stages (b2)-(l) into named helpers that `release_device_objects` calls in the
 order of the table: `release_depth_copies` (b2, followed by `over_forget_objects`), `release_watcher_state` (c),
 `release_pass_objects` (d), `smear_forget` (f), `hold_forget` (g), `plain_forget` (h),
-`bare_forget` (i), `release_hud_debug` (j) and `release_device_record` (l). Stages (e) and (k) stay one line
+`bare_forget` (i), `hudlook_forget` (j) and `release_device_record` (l). Stages (e) and (k) stay one line
 at the call site, and stages (0), (a), (b) and the pending-release handling stay in `release_device_objects`
 itself. Step 3 moved the picture-measured turn calibration out of `framewarp.cpp` into `src/calibration.cpp` and
 `src/calibration.h`: the `CAL_*` constants, `CalSlot`/`CalPending`/`CalSnap`/`CalState`, `g_cal` and every `cal_*`
@@ -563,6 +563,26 @@ which does what `release_bare_hud` did. The lifecycle test builds the real bare 
 size and format, checks the borrowed snapshot, and after release checks every borrowed pointer is null, the
 counters and marks are zero, the two pictures are gone and the wanted flag is clear; the tests no longer touch the
 bare HUD's storage. `src/bare_hud.cpp` is on all four compile lines (the two add-on builds and the two
+camera-test builds).
+
+Step 13 extracted the HUD-look diagnostic (framewarp-hud.on: for 240 presents every draw into a screen-sized picture,
+with the pipeline it uses and how that blends, and whether it comes after the game handed over the frame without its
+HUD on the same list, and every copy from or to such a picture). The pipeline map (`HudPipeline`, now
+`HudLookPipeline` in the header), each list's state, the draws and copies collected, the look's state, its wanted
+flag, present count, size and counters, the thread-local handed-over flag and all ten ReShade handlers moved from
+`framewarp.cpp` into `src/hud_look.cpp` and `src/hud_look.h`. The handlers' bodies and the report are unchanged; the
+pipeline handler's insertion is the new `hudlook_record_pipeline`, and the bind handler is renamed
+`hudlook_pipeline_bound` so the host binding can keep the `hudlook_bind` name. `hud_look.h` exposes `HudLookHost`
+(the callback that removes the trigger file), `hudlook_bind`, `HudLookPipeline`, `hudlook_enable` (sets the wanted
+flag and registers the handlers in the old order), `hudlook_present` (the old start and 240-present finish, called
+from `on_present` with `g_said_hud && g_stats.warped > 20`), `hudlook_tagged`, `hudlook_record_pipeline`,
+`hudlook_pipeline_count` and `hudlook_forget`. `AddonInit` still checks the file, calls `hudlook_enable()` and logs
+the same line; `hudlook_write` removes the trigger file through the host's `hudlook_trigger_done` (in
+`framewarp.cpp`: `DeleteFileW(beside(L"framewarp-hud.on").c_str())`). Release stage (j) stays in the same place and
+now calls `hudlook_forget()`, which does what `release_hud_look` did (clears the pipeline map only; the lists and
+draws go at the next look's start). The lifecycle test records two pipelines through `hudlook_record_pipeline`,
+checks the count and, after release, checks the map is empty through `hudlook_pipeline_count`; it no longer touches
+the diagnostic's storage. `src/hud_look.cpp` is on all four compile lines (the two add-on builds and the two
 camera-test builds).
 
 | Stage | Line | What happens | On failure |

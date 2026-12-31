@@ -83,6 +83,8 @@ static void install_test_host()
 	plain_bind(PlainHost{std::addressof(g_list_device), std::addressof(g_output), std::addressof(g_colour), &g_done, &g_picture_like, &texture, &turn_pictures, &plain_taken});
 	// The bare-HUD experiment (src/bare_hud.cpp) is made on this device and lays the HUD on through the last pass.
 	bare_bind(BareHost{std::addressof(g_list_device), &texture, &retire_texture, &own_objects, &three_into_one});
+	// The HUD-look diagnostic (src/hud_look.cpp) only reads, and removes its trigger file through this callback when done.
+	hudlook_bind(HudLookHost{&hudlook_trigger_done});
 }
 // The add-on's use of base_cap: the limiter off by default and the Streamline Reflex lookup and sleep wrapper.
 // (The pure limiter tests, tests/base_cap_tests.h, run in build\logic_test.exe.)

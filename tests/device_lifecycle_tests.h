@@ -287,13 +287,10 @@ static void test_device_lifecycle()
 		const PassObjects gate = pass_get(PassId::Gate);
 		assert(gate.signature != nullptr && lifecycle_on(gate.signature, device1.Get()) && gate.pipeline == nullptr);
 	}
-	// A pipeline seen by the HUD look diagnostic on device 1: release stage (j) must clear its map.
-	{
-		std::lock_guard<std::mutex> lock(g_hudlook_lock);
-		g_hud_pipelines[1] = HudPipeline{};
-		g_hud_pipelines[2] = HudPipeline{};
-		assert(!g_hud_pipelines.empty());
-	}
+	// Two pipelines seen by the HUD look diagnostic: release stage (j) must clear its map.
+	hudlook_record_pipeline(1, HudLookPipeline{});
+	hudlook_record_pipeline(2, HudLookPipeline{});
+	assert(hudlook_pipeline_count() == 2);
 
 	puts("  device lifecycle 3: half-made state in place");
 
@@ -386,10 +383,7 @@ static void test_device_lifecycle()
 				assert(barehud.like[i] == 0);
 			assert(!barehud.wanted && !bare_wanted());
 		}
-		{
-			std::lock_guard<std::mutex> lock(g_hudlook_lock);
-			assert(g_hud_pipelines.empty());
-		}
+		assert(hudlook_pipeline_count() == 0);
 		assert(!g_cal.tried && !g_cal.ready && g_cal.signature == nullptr && g_cal.pipeline == nullptr);
 		assert(g_sent == 0 && g_sent_known.load() == 0 && g_gates == 0);
 		for (int i = 0; i < 64; i++)
