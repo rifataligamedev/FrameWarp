@@ -59,9 +59,9 @@ LayerObjects layer_get();
 bool layer_objects();
 // Resets the allocator and the list for one more picture: the list when it is open on the card, null when
 // either reset failed (the open flag is then as it was).
-ID3D12GraphicsCommandList *layer_reset_list();
+ID3D12GraphicsCommandList *layer_reset_list(HRESULT *result = nullptr);
 // Closes the list; true when it closed (the open flag is then clear). False leaves it open.
-bool layer_close_list();
+bool layer_close_list(HRESULT *result = nullptr);
 // Hands the closed list to the card's queue, signals the fence with the next sent value and keeps it.
 void layer_submit();
 // (True when the card has finished every picture handed over on the layer's own queue, the last present among

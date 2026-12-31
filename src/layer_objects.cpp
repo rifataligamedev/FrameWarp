@@ -149,17 +149,25 @@ bool layer_objects()
 	return true;
 }
 
-ID3D12GraphicsCommandList *layer_reset_list()
+ID3D12GraphicsCommandList *layer_reset_list(HRESULT *result)
 {
-	if (FAILED(g_extra_allocator->Reset()) || FAILED(g_extra_list->Reset(g_extra_allocator.Get(), nullptr)))
+	HRESULT hr = g_extra_allocator->Reset();
+	if (SUCCEEDED(hr))
+		hr = g_extra_list->Reset(g_extra_allocator.Get(), nullptr);
+	if (result != nullptr)
+		*result = hr;
+	if (FAILED(hr))
 		return nullptr;
 	g_extra_open = true;
 	return g_extra_list.Get();
 }
 
-bool layer_close_list()
+bool layer_close_list(HRESULT *result)
 {
-	if (FAILED(g_extra_list->Close()))
+	const HRESULT hr = g_extra_list->Close();
+	if (result != nullptr)
+		*result = hr;
+	if (FAILED(hr))
 		return false;
 	g_extra_open = false;
 	return true;

@@ -112,7 +112,9 @@ events file. No other thread touches a session file.
 The report is replaced atomically: it is written to `<run>-report.tmp` and renamed over the old one
 (`MoveFileExW` with `MOVEFILE_REPLACE_EXISTING`), so a crash during a rewrite cannot leave a half report. The
 add-on is pinned (DllMain keeps the module loaded with `GET_MODULE_HANDLE_EX_FLAG_PIN`), so no unload step is
-relied on: the files are kept current as the session runs, and a hard exit loses at most the current window.
+relied on: the files are flushed at each 5 s window boundary, and a hard exit loses at most the current
+window. `AddonUninit` also calls `session_record::stop()` when ReShade unloads the add-on, so a clean exit
+writes the final partial window and closes the files.
 
 If the folder or a file cannot be opened, one line says so once (`Frame Warp session: ... could not be
 written; nothing is recorded`) and the recorder switches itself off; it does not retry every window. Old runs
@@ -315,9 +317,9 @@ carries the window's start and end time):
 4. Display statistics (corroboration, not scan-out):
 
    `Frame Warp hand-over checks: layer presents 247, layer present-refresh 247, layer sync 247 (stats valid);
-   game presents 150, game present-refresh 150 (stats valid); DWM refreshes 300 over the window; layer
-   pictures handed over after their boundary: 2 of 247 (at most 1.36 ms late); hand-overs exceeded DWM
-   refreshes by 0`
+   game chain presents 150, present-refresh 150 (stats valid; the chain's counters can jump in bulk while
+   covered); layer chain refreshes 247 over the window; layer pictures handed over after their boundary:
+   2 of 247 (at most 1.36 ms late); hand-overs exceeded layer chain refreshes by 0`
 
 ## Tear and flip evidence
 
@@ -330,12 +332,17 @@ the conditions that make it possible or likely, and the counters that corroborat
   "late" count, now with the worst lateness in the same window);
 - `GetFrameStatistics` on both swap chains, read once per window on the thread that owns the chain: the
   game chain as today (already gated on `PresentRefreshCount == SyncRefreshCount` for the latency tracker),
-  the layer chain the same way; each read is marked "stats valid" or "stats not available". Presents above
-  refreshes means pictures did not each get a refresh of their own. Per the research note, flip statistics
-  are unreliable in some multi-monitor and overlay setups, so a missing read is recorded as missing and never
-  as zero;
-- DWM's refresh counter delta over the same window, from `DwmGetCompositionTimingInfo` on the writer thread:
-  the desktop's own count of how many refreshes happened while those hand-overs were made.
+  the layer chain the same way; each read is marked "stats valid" or "stats not available". The counters
+  are cumulative, so each valid read is turned into its change since the previous valid read; presents
+  above refreshes means pictures did not each get a refresh of their own. In the field the game chain's
+  counters froze for 15-60 s and then jumped in bulk while the layer covered its window, so its per-window
+  figures are labelled as chain counters that can jump in bulk, its totals are checked against the counted
+  game presents (G + g rows), and only the layer chain's refresh counter is used as the window's refresh
+  count. Per the research note, flip statistics are unreliable in some multi-monitor and overlay setups, so
+  a missing read is recorded as missing and never as zero;
+- DWM's `DwmGetCompositionTimingInfo` supplies the display's refresh rate only (at session start): its
+  `cRefresh` counts composition cycles (about 1.5 per display refresh on a 60 Hz screen in the field), not
+  refreshes, so it is not used as a refresh count.
 
 ## Correlation ids
 
@@ -445,8 +452,8 @@ warnings.
 ## Cost
 
 Nothing is added on the GPU: no passes, copies, queries or readbacks; every number is a timestamp, a fence
-value or a counter the add-on already has, plus two `GetFrameStatistics` reads and one DWM timing read per
-5 s window and one DXGI memory query a second, all off the hot path. On the CPU, a producer's per-picture
+value or a counter the add-on already has, plus two `GetFrameStatistics` reads per 5 s window and one DWM
+timing read at session start, and one DXGI memory query a second, all off the hot path. On the CPU, a producer's per-picture
 work is filling a fixed-size record, one QPC stamp and a lock-free claim into the ring; formatting,
 statistics, report rewriting and all file I/O are on the writer thread, and the marker poller runs every
 10 ms. The recorder measures its own producer-side enqueue cost per producer kind and the drop counts and
@@ -456,7 +463,8 @@ high, the switch can be turned off or the per-picture timeline narrowed.
 ## Limits (what the record cannot tell)
 
 - Hand-over times are not scan-out times; DWM can hold or defer a frame. The cadence is an estimate from
-  hand-overs, corroborated with `GetFrameStatistics` and DWM's refresh counter, not captured from the monitor.
+  hand-overs, corroborated with `GetFrameStatistics` (the layer chain's refresh counter; DWM supplies the
+  display's refresh rate), not captured from the monitor.
 - The fence columns are submission-to-fence and hand-over-to-fence latencies on the layer's own queue; they
   include queueing and scheduling, completion is observed at the layer thread's wait (so it may be later than
   the true completion by wake-up granularity), and they do not include the layer's `Present` call (reported

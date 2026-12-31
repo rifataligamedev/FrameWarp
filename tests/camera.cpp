@@ -56,6 +56,7 @@ static void test_set_float(const char *, float) {}
 #include "sl1_next_tests.h"
 #include "gate_aim_tests.h"
 #include "sl1_hud_tests.h"
+#include "session_record_tests.h"
 using namespace views;
 static void install_test_host()
 {
@@ -520,4 +521,5 @@ int main(int argc, char **argv)
 	test_hud();
 	test_sl1_next_camera();
 	test_gate_aim();
+	session_record_tests::run();
 }

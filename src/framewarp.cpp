@@ -115,6 +115,7 @@
 #include "layer_objects.h"
 #include "device_record.h"
 #include "descriptor_layout.h"
+#include "session_record.h"
 #pragma comment(lib, "gdi32.lib")
 #pragma comment(lib, "dwmapi.lib")
 
@@ -284,6 +285,7 @@ static void say(const char *format, ...)
 	_vsnprintf_s(text, sizeof(text), _TRUNCATE, format, args);
 	va_end(args);
 	host::log_info(text);
+	session_record::log_line(text);
 }
 
 void logf(const char *format, ...)
@@ -6492,6 +6494,7 @@ static std::atomic<HWND> g_over_window{nullptr};
 // NVIDIA's runtime, used by one thread at a time; and a count that goes up when the picture's textures are let go.
 static std::mutex g_ngx_lock;
 static std::atomic<uint64_t> g_epoch{0};
+static std::atomic<uint32_t> g_take_ids{0};
 
 // One of the game's frames as it was taken at its present: what it takes to show it, and to warp it once more.
 struct Taken
@@ -6499,6 +6502,7 @@ struct Taken
 	bool warp = false;
 	bool fallback = false;  // (of a game without Streamline: its extra frames wait for cal_trusted too)
 	uint64_t epoch = 0, at_us = 0, ready = 0;
+	uint32_t id = 0, frame = 0;  // (the diagnostics recorder: taken-picture id and the game frame it was taken from)
 	// (Its pictures are whole once the card has passed `ready` on this fence.)
 	ComPtr<ID3D12Fence> fence;
 	WarpInputs in;
@@ -6522,6 +6526,8 @@ static void plain_taken(ID3D12Resource *colour, ID3D12Fence *fence, uint64_t rea
 {
 	Taken taken;
 	taken.epoch = g_epoch.load();
+	taken.id = g_take_ids.fetch_add(1, std::memory_order_relaxed) + 1;
+	taken.frame = static_cast<uint32_t>(g_game_frames.load(std::memory_order_relaxed));
 	taken.at_us = now_us();
 	taken.fence = fence;
 	taken.ready = ready;
@@ -7210,6 +7216,7 @@ static bool screen_make(Screen &screen, const Taken &like, HANDLE done, bool wai
 	const LayerObjects layer = layer_get();
 	ComPtr<IDXGISwapChain1> chain;
 	HRESULT made = factory->CreateSwapChainForHwnd(layer.queue, screen.window, &desc, nullptr, nullptr, &chain);
+	HRESULT chained = S_OK;
 	if (FAILED(made) && waitable)
 	{
 		// (No waitable swap chain here: made without one, and the layer keeps its own timing.)
@@ -7219,9 +7226,10 @@ static bool screen_make(Screen &screen, const Taken &like, HANDLE done, bool wai
 		waitable = false;
 		say("Frame Warp extra: the layer's waitable swap chain could not be made (0x%08lX); it is made without one and keeps its own timing", static_cast<unsigned long>(first));
 	}
-	if (FAILED(made) || FAILED(chain.As(&screen.chain)))
+	if (FAILED(made) || FAILED(chained = chain.As(&screen.chain)))
 	{
 		say("Frame Warp extra: no swap chain for the add-on's own layer (0x%08lX)", static_cast<unsigned long>(made));
+		session_record::lifecycle_gen(session_record::life_gen_stats_failed, static_cast<uint64_t>(static_cast<uint32_t>(FAILED(made) ? made : chained)));
 		return false;
 	}
 	factory->MakeWindowAssociation(screen.window, DXGI_MWA_NO_WINDOW_CHANGES | DXGI_MWA_NO_ALT_ENTER);
@@ -7237,11 +7245,20 @@ static bool screen_make(Screen &screen, const Taken &like, HANDLE done, bool wai
 	}
 	screen.waitable_asked = asked;
 	for (UINT i = 0; i < 3; i++)
-		if (FAILED(screen.chain->GetBuffer(i, IID_PPV_ARGS(&screen.buffers[i]))))
+	{
+		const HRESULT got = screen.chain->GetBuffer(i, IID_PPV_ARGS(&screen.buffers[i]));
+		if (FAILED(got))
+		{
+			session_record::lifecycle_gen(session_record::life_gen_stats_failed, static_cast<uint64_t>(static_cast<uint32_t>(got)));
 			return false;
+		}
+	}
 	screen.output = texture(like.format, like.width, like.height, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
 	if (screen.output == nullptr)
+	{
+		session_record::lifecycle_gen(session_record::life_gen_stats_failed, 0);
 		return false;
+	}
 	{
 		// (The two numbers: without them the layer still works.)
 		D3D12_HEAP_PROPERTIES heap = {};
@@ -7285,6 +7302,7 @@ static bool screen_make(Screen &screen, const Taken &like, HANDLE done, bool wai
 	say("Frame Warp extra: the add-on's own layer over the game's window: %ux%u, format %u, %s%s", like.width, like.height, static_cast<uint32_t>(like.format),
 		screen.tearing ? "presented without waiting for the screen" : "tearing not allowed here",
 		screen.waitable ? ", its swap chain waitable at most one picture ahead" : "");
+	session_record::lifecycle_gen(session_record::life_gen_layer_screen);
 	return true;
 }
 
@@ -7315,13 +7333,19 @@ static StopLog g_stop_log;
 
 // One frame of the add-on's own: the frame taken, warped to where the mouse points now (or as it is), and shown.
 // False if there is nothing new to show. (The add-on's own thread.)
-static bool over_draw(Screen &screen, Taken &taken, bool fresh, uint64_t now, float *last, uint64_t &sent_us, int test, uint64_t slot_at)
+static bool over_draw(Screen &screen, Taken &taken, bool fresh, uint64_t now, float *last, uint64_t &sent_us, int test, uint64_t slot_at, uint64_t &shown_at, uint64_t card_wait_us)
 {
+	const uint32_t pic = session_record::active() ? session_record::next_pic() : 0;
+	shown_at = 0;
 	// (The test: see g_layer_test.)
 	const bool work = taken.warp && (fresh || test != 2), show = fresh || test != 1;
 	std::lock_guard<std::mutex> hold(g_ngx_lock);
-	if (taken.epoch != g_epoch.load())
+	const uint64_t epoch_now = g_epoch.load();
+	if (taken.epoch != epoch_now)
+	{
+		session_record::outcome(session_record::out_taken_stale, taken.frame, taken.id, pic, static_cast<uint32_t>(epoch_now), 0, static_cast<uint32_t>(taken.epoch), 0);
 		return false;
+	}
 	const LayerObjects layer = layer_get();
 	Own &own = *layer.own;
 	bool reaimed = false;
@@ -7342,12 +7366,14 @@ static bool over_draw(Screen &screen, Taken &taken, bool fresh, uint64_t now, fl
 			// (The picture on the screen is the one this would have been: counted as shown for the counter, as a game counts a frame that is the same as its last.)
 			g_over.same++;
 			g_over.presents++;
+			session_record::outcome(session_record::out_same_aim, taken.frame, taken.id, pic, static_cast<uint32_t>(taken.epoch), 0, 0, 0);
 			return false;
 		}
 	}
 	else if (!fresh)
 	{
 		g_over.presents++;
+		session_record::outcome(session_record::out_no_take, taken.frame, taken.id, pic, static_cast<uint32_t>(taken.epoch), 0, 0, 0);
 		return false;
 	}
 	// (The swap chain's frame-latency object, when the chain has one and a picture is presented: drawn only once the
@@ -7366,14 +7392,17 @@ static bool over_draw(Screen &screen, Taken &taken, bool fresh, uint64_t now, fl
 		if (got != WAIT_OBJECT_0)
 		{
 			g_over.latency_missed++;
+			session_record::outcome(session_record::out_slot_passed, taken.frame, taken.id, pic, static_cast<uint32_t>(taken.epoch), 0, 0, 0);
 			return false;
 		}
 		latency_got = true;
 	}
-	ID3D12GraphicsCommandList *list = layer_reset_list();
+	HRESULT list_hr = S_OK;
+	ID3D12GraphicsCommandList *list = layer_reset_list(&list_hr);
 	if (list == nullptr)
 	{
 		g_over.failed++;
+		session_record::outcome(session_record::out_reset_list, taken.frame, taken.id, pic, static_cast<uint32_t>(taken.epoch), 0, 0, static_cast<uint64_t>(static_cast<uint32_t>(list_hr)));
 		if (latency_got)
 			screen.remake = true;
 		return false;
@@ -7430,9 +7459,11 @@ static bool over_draw(Screen &screen, Taken &taken, bool fresh, uint64_t now, fl
 		barriers[0] = transition(screen.output.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, REST);
 		list->ResourceBarrier(1, barriers);
 	}
-	if (!layer_close_list())
+	HRESULT close_hr = S_OK;
+	if (!layer_close_list(&close_hr))
 	{
 		g_over.failed++;
+		session_record::outcome(session_record::out_close_list, taken.frame, taken.id, pic, static_cast<uint32_t>(taken.epoch), 0, 0, static_cast<uint64_t>(static_cast<uint32_t>(close_hr)));
 		if (latency_got)
 			screen.remake = true;
 		return false;
@@ -7442,19 +7473,22 @@ static bool over_draw(Screen &screen, Taken &taken, bool fresh, uint64_t now, fl
 	if (!show)
 	{
 		g_over.unseen++;
+		session_record::outcome(session_record::out_not_shown, taken.frame, taken.id, pic, static_cast<uint32_t>(taken.epoch), 0, 0, 0);
 		return true;
 	}
 	if (taken.warp && !work)
 		g_over.again++;
-	const uint64_t shown_at = now_us();
+	shown_at = now_us();
 	const HRESULT presented = screen.chain->Present(0, screen.tearing ? DXGI_PRESENT_ALLOW_TEARING : 0);
 	const uint64_t took = now_us() - sent_us;
 	if (took > g_over.present_most_us.load())
 		g_over.present_most_us = took;
 	if (FAILED(presented))
 	{
+		shown_at = 0;
 		say("Frame Warp extra: presenting on the add-on's own layer failed (0x%08lX); no more of it", static_cast<unsigned long>(presented));
 		screen.failed = true;
+		session_record::outcome(session_record::out_present_failed, taken.frame, taken.id, pic, static_cast<uint32_t>(taken.epoch), 0, 0, static_cast<uint64_t>(static_cast<uint32_t>(presented)));
 		return false;
 	}
 	g_over.shown++;
@@ -7538,6 +7572,28 @@ static bool over_draw(Screen &screen, Taken &taken, bool fresh, uint64_t now, fl
 		g_over.slot_count++;
 		if (period != 0 && delay >= period)
 			g_over.slot_late++;
+	}
+	{
+		// (Session diagnostics: the picture handed over to the screen, with the layer thread's own timings.)
+		session_record::LayerHandOver hand_over;
+		hand_over.at = shown_at;
+		hand_over.src = fresh ? session_record::src_layer : session_record::src_aim;
+		hand_over.pic = pic;
+		hand_over.take = taken.id;
+		hand_over.frame = taken.frame;
+		hand_over.epoch = static_cast<uint32_t>(taken.epoch);
+		hand_over.degraded = work && !warped;
+		hand_over.late_known = slot_at != 0;
+		hand_over.late_us = slot_at != 0 && shown_at > slot_at ? shown_at - slot_at : 0;
+		hand_over.refresh_us = slot_at != 0 ? g_over.slot_period_us.load() : 0;
+		// (The slot interval is kept in microseconds: whole refreshes to a picture is what the record's pace is.)
+		const uint64_t pace_period_us = g_over.slot_period_us.load();
+		const uint64_t pace_us = (std::max)(g_over.slot_pace_us.load(), pace_period_us);
+		hand_over.pace = slot_at != 0 && pace_period_us != 0 ? static_cast<uint32_t>((pace_us + pace_period_us / 2) / pace_period_us) : 0;
+		hand_over.wait_us = card_wait_us;
+		hand_over.age_us = now - std::min(now, taken.at_us);
+		hand_over.work_us = shown_at > now ? shown_at - now : 0;
+		session_record::hand_over_layer(hand_over);
 	}
 	return true;
 }
@@ -7649,6 +7705,10 @@ static DWORD WINAPI over_thread(void *)
 	bool said_timer = false; // the desktop does not say where the screen's refreshes are (said once)
 	int placed_test = 0;
 	float last[32] = {};
+	// (Session diagnostics: the layer thread's state-change records and the layer chain's statistics boundary.)
+	int said_not_eligible = -1;
+	bool said_no_recent = false, said_objects = false;
+	uint64_t layer_stats_at = 0, card_wait_us = 0, shown_at = 0;
 	const auto hide = [&]() {
 		g_over_showing.store(false);
 		slot_at = 0;
@@ -7683,18 +7743,58 @@ static DWORD WINAPI over_thread(void *)
 			!(have && taken.fallback && g_fallback_untrusted.load(std::memory_order_relaxed)));
 		if (!showable)
 		{
+			uint32_t reason = session_record::eligible_ok;
+			if (!test_run)
+			{
+				if (!g_on.load())
+					reason = session_record::eligible_off;
+				else if (g_gave_up.load())
+					reason = session_record::eligible_gave_up;
+				else if (g_menu_open.load())
+					reason = session_record::eligible_menu_open;
+				else if (breaker != nullptr)
+					reason = session_record::eligible_breaker;
+				else if (looking)
+					reason = session_record::eligible_paused;
+				else if (generating)
+					reason = session_record::eligible_generating;
+				else if (g_extra_fps.load() <= 0)
+					reason = session_record::eligible_extra_fps_zero;
+				else if (done == nullptr)
+					reason = session_record::eligible_no_layer_object;
+				else if (game == nullptr)
+					reason = session_record::eligible_no_game_window;
+				else if (GetForegroundWindow() != GetAncestor(game, GA_ROOT))
+					reason = session_record::eligible_not_foreground;
+				else if (IsIconic(game))
+					reason = session_record::eligible_minimised;
+				else if (screen.failed)
+					reason = session_record::eligible_screen_failed;
+				else if (have && taken.fallback && g_fallback_untrusted.load(std::memory_order_relaxed))
+					reason = session_record::eligible_fallback_untrusted;
+			}
 			hide();
+			uint64_t cleared = 0;
 			{
 				std::lock_guard<std::mutex> hold(g_taken_lock);
+				cleared = g_queue_of_taken.size();
 				g_queue_of_taken.clear();
+			}
+			if (static_cast<int>(reason) != said_not_eligible)
+			{
+				said_not_eligible = static_cast<int>(reason);
+				session_record::outcome(session_record::out_not_eligible, static_cast<uint32_t>(g_game_frames.load(std::memory_order_relaxed)), have ? taken.id : 0, 0,
+					static_cast<uint32_t>(g_epoch.load(std::memory_order_relaxed)), 0, reason, cleared);
 			}
 			if (have)
 				taken = Taken{};
 			have = fresh = false;
+			said_no_recent = false;
 			if (over_wait(20))
 				break;
 			continue;
 		}
+		said_not_eligible = -1;
 		uint64_t now = now_us();
 		if (test_run)
 		{
@@ -7703,6 +7803,8 @@ static DWORD WINAPI over_thread(void *)
 			{
 				taken = Taken{};
 				taken.epoch = g_epoch.load();
+				taken.id = g_take_ids.fetch_add(1, std::memory_order_relaxed) + 1;
+				taken.frame = static_cast<uint32_t>(g_game_frames.load(std::memory_order_relaxed));
 				taken.at_us = now;
 				taken.colour = g_over_test_colour;
 				taken.width = g_over_test_width;
@@ -7721,7 +7823,11 @@ static DWORD WINAPI over_thread(void *)
 				while (!g_queue_of_taken.empty() && g_queue_of_taken.front().fence->GetCompletedValue() >= g_queue_of_taken.front().ready)
 				{
 					if (fresh)
+					{
 						g_over.dropped++;
+						session_record::outcome(session_record::out_taken_replaced, g_queue_of_taken.front().frame, taken.id, 0, static_cast<uint32_t>(taken.epoch), 0,
+							g_queue_of_taken.front().id, taken.frame);
+					}
 					taken = std::move(g_queue_of_taken.front());
 					g_queue_of_taken.pop_front();
 					have = fresh = true;
@@ -7734,29 +7840,65 @@ static DWORD WINAPI over_thread(void *)
 				}
 				while (g_queue_of_taken.size() > 8)
 				{
+					session_record::outcome(session_record::out_taken_trimmed, g_queue_of_taken.front().frame, g_queue_of_taken.front().id, 0,
+						static_cast<uint32_t>(g_queue_of_taken.front().epoch), 0, 0, 0);
 					g_queue_of_taken.pop_front();
 					g_over.dropped++;
 				}
 			}
-			if (have && taken.epoch != g_epoch.load())
+			const uint64_t epoch_after = g_epoch.load();
+			if (have && taken.epoch != epoch_after)
 			{
+				session_record::outcome(session_record::out_taken_stale, taken.frame, taken.id, 0, static_cast<uint32_t>(epoch_after), 0, static_cast<uint32_t>(taken.epoch), 0);
 				taken = Taken{};
 				have = fresh = false;
 			}
 			// None for a while (the game is loading, or stopped): the game's own window is seen again.
 			if (!have || now - taken_us > 150000)
 			{
+				if (!said_no_recent)
+				{
+					said_no_recent = true;
+					session_record::outcome(session_record::out_no_recent_picture, static_cast<uint32_t>(g_game_frames.load(std::memory_order_relaxed)), have ? taken.id : 0, 0,
+						static_cast<uint32_t>(g_epoch.load(std::memory_order_relaxed)), 0, 0, 0);
+				}
 				hide();
 				sleep_until(timer, now + 1000);
 				continue;
 			}
+			said_no_recent = false;
 		}
-		if (!layer_objects() || !screen_make(screen, taken, done, test_run ? false : g_layer_waitable.load()))
+		const bool layer_ready = layer_objects();
+		const bool screen_ready = layer_ready && screen_make(screen, taken, done, test_run ? false : g_layer_waitable.load());
+		if (!layer_ready || !screen_ready)
 		{
+			if (!said_objects)
+			{
+				said_objects = true;
+				const uint32_t fail_frame = have ? taken.frame : static_cast<uint32_t>(g_game_frames.load(std::memory_order_relaxed));
+				const uint32_t fail_take = have ? taken.id : 0;
+				const uint32_t fail_epoch = static_cast<uint32_t>(g_epoch.load(std::memory_order_relaxed));
+				if (!layer_ready || screen.failed)
+					session_record::outcome(session_record::out_objects_failed, fail_frame, fail_take, 0, fail_epoch, 0, 0, 0);
+				else
+					session_record::outcome(session_record::out_objects_unavailable, fail_frame, fail_take, 0, fail_epoch, 0, 0, 0);
+			}
 			hide();
 			if (over_wait(50))
 				break;
 			continue;
+		}
+		said_objects = false;
+		// (Session diagnostics: the layer chain's own present statistics, read once every 5 s on this thread.)
+		{
+			const uint64_t stats_now = now_us();
+			if (layer_stats_at == 0 || stats_now >= layer_stats_at)
+			{
+				layer_stats_at = stats_now + 5000000ull;
+				DXGI_FRAME_STATISTICS stats = {};
+				const bool valid = screen.chain != nullptr && screen.chain->GetFrameStatistics(&stats) == S_OK;
+				session_record::layer_stats(valid, stats.PresentCount, stats.PresentRefreshCount, stats.SyncRefreshCount);
+			}
 		}
 		const int test = g_layer_test.load();
 		if (test != placed_test)
@@ -7789,6 +7931,7 @@ static DWORD WINAPI over_thread(void *)
 		// The card first finishes the one before: the game's own work is not held up by a pile of these.
 		const LayerObjects layer = layer_get();
 		uint64_t sent = layer.sent;
+		card_wait_us = 0;
 		if (layer.fence->GetCompletedValue() < sent)
 		{
 			const uint64_t waited_from = now_us();
@@ -7803,8 +7946,11 @@ static DWORD WINAPI over_thread(void *)
 			if (layer.fence->GetCompletedValue() < sent)
 			{
 				g_over.busy++;
+				session_record::outcome(session_record::out_card_busy, have ? taken.frame : static_cast<uint32_t>(g_game_frames.load(std::memory_order_relaxed)), have ? taken.id : 0, 0,
+					static_cast<uint32_t>(g_epoch.load(std::memory_order_relaxed)), sent, 0, 0);
 				continue;
 			}
+			card_wait_us = waited_for;
 			now = now_us();
 		}
 		if (next < now)
@@ -7813,7 +7959,8 @@ static DWORD WINAPI over_thread(void *)
 		const bool no_limit = fps > EXTRA_MOST;
 		const uint64_t period = no_limit ? 0 : 1000000ull / static_cast<uint64_t>(fps);
 		bool drew = false;
-		if ((fresh || test != 3) && over_draw(screen, taken, fresh, now, last, sent_us, test, slot_at))
+		shown_at = 0;
+		if ((fresh || test != 3) && over_draw(screen, taken, fresh, now, last, sent_us, test, slot_at, shown_at, card_wait_us))
 		{
 			drew = true;
 			fresh = false;
@@ -7821,14 +7968,31 @@ static DWORD WINAPI over_thread(void *)
 			ResetEvent(done);
 			// (Seen only once its first picture is there.)
 			const DWORD patience = !screen.visible ? 100 : static_cast<DWORD>(std::max<uint64_t>(period / 1000, 1));
-			if (SUCCEEDED(layer.fence->SetEventOnCompletion(sent, done)) && WaitForSingleObject(done, patience) == WAIT_OBJECT_0)
+			uint64_t fence_at = now_us();
+			session_record::FenceState fence_state = session_record::fence_timeout;
+			if (SUCCEEDED(layer.fence->SetEventOnCompletion(sent, done)))
 			{
-				const uint64_t lag = now_us() - sent_us;
-				g_over.timed++;
-				g_over.lag_sum_us += lag;
-				if (lag > g_over.lag_most_us.load())
-					g_over.lag_most_us = lag;
+				if (WaitForSingleObject(done, patience) == WAIT_OBJECT_0)
+				{
+					fence_at = now_us();
+					fence_state = session_record::fence_done;
+					const uint64_t lag = fence_at - sent_us;
+					g_over.timed++;
+					g_over.lag_sum_us += lag;
+					if (lag > g_over.lag_most_us.load())
+						g_over.lag_most_us = lag;
+				}
+				else
+					fence_at = now_us();
 			}
+			else
+			{
+				fence_state = session_record::fence_setup;
+				fence_at = now_us();
+			}
+			if (shown_at != 0 && session_record::active())
+				session_record::layer_fence(fence_at, session_record::pic_now(), sent, fence_state, true,
+					fence_at > sent_us ? fence_at - sent_us : 0, fence_at > shown_at ? fence_at - shown_at : 0);
 			if (test == 6 && screen.visible)
 			{
 				ShowWindow(screen.window, SW_HIDE);
@@ -7971,6 +8135,7 @@ static bool forget_picture()
 	// (None of the add-on's own frames under way, and none more of this picture: NVIDIA's runtime is let go of below.)
 	std::lock_guard<std::mutex> hold(g_ngx_lock);
 	g_epoch++;
+	session_record::lifecycle_epoch(static_cast<uint32_t>(g_epoch.load()));
 	// (The game's work waiting at the gate is let on first, so that it can finish and the waits below can pass.)
 	watcher_open_all_gates();
 	const LayerObjects layer = layer_get();
@@ -8427,6 +8592,11 @@ static int spaced_camera(const spaced_2x::Picture &picture, const Frame &before,
 // (Parked switch: true stops the present path from using the HUD hold; the hold itself is in hold.cpp.)
 static constexpr bool HOLD_HUD_TEST_PARKED = false;
 
+// (Session diagnostics: the hold-back wait and the game-present lateness captured for this present.)
+static thread_local uint64_t t_present_wait_us = 0;
+static thread_local bool t_present_held = false, t_present_cap_hit = false, t_present_layer_chain = false, t_game_late_known = false;
+static thread_local uint64_t t_game_late_us = 0;
+
 static void warp_at_present(reshade::api::command_queue *queue, reshade::api::swapchain *swapchain, const spaced_2x::Picture &timing)
 {
 	const uint64_t presents = g_presents.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -8440,6 +8610,8 @@ static void warp_at_present(reshade::api::command_queue *queue, reshade::api::sw
 		if (slots.period_us != 0)
 		{
 			const uint64_t off = at - slots.at_us;
+			t_game_late_us = off;
+			t_game_late_known = true;
 			g_over.game_slot_sum_us += off;
 			if (off > g_over.game_slot_most_us.load())
 				g_over.game_slot_most_us = off;
@@ -8504,7 +8676,10 @@ static void warp_at_present(reshade::api::command_queue *queue, reshade::api::sw
 	reshade::api::device *device = swapchain->get_device();
 	if (device->get_api() != reshade::api::device_api::d3d12 || queue == nullptr)
 		return;
+	const bool new_card = device_card() != reinterpret_cast<ID3D12Device *>(device->get_native());
 	device_card_set(reinterpret_cast<ID3D12Device *>(device->get_native()));
+	if (new_card)
+		session_record::lifecycle_gen(session_record::life_gen_device);
 	ID3D12CommandQueue *native_queue = reinterpret_cast<ID3D12CommandQueue *>(queue->get_native());
 	// (A game that never evaluates DLSS does not tell the add-on its device: the present's queue does.)
 	device_game_from_queue(native_queue);
@@ -9839,6 +10014,8 @@ static void warp_at_present(reshade::api::command_queue *queue, reshade::api::sw
 		taken.warp = true;
 		taken.fallback = generic;
 		taken.epoch = g_epoch.load();
+		taken.id = g_take_ids.fetch_add(1, std::memory_order_relaxed) + 1;
+		taken.frame = static_cast<uint32_t>(g_game_frames.load(std::memory_order_relaxed));
 		taken.at_us = now;
 		taken.fence = watcher_fence();
 		taken.ready = sent;
@@ -10090,6 +10267,12 @@ static void look_finished(reshade::api::command_queue *, reshade::api::swapchain
 {
 	seen(8);
 }
+// (Session diagnostics: ReShade's present call returned for the game's chain; matched to the open present request.)
+static void session_finished_present(reshade::api::command_queue *, reshade::api::swapchain *)
+{
+	if (session_record::active())
+		session_record::finish_present(now_us());
+}
 // The card's own swap chain: four of its functions pass through here while the look lasts.
 static HRESULT STDMETHODCALLTYPE look_present(IDXGISwapChain *chain, UINT interval, UINT flags)
 {
@@ -10267,6 +10450,17 @@ static void on_present_inner(reshade::api::command_queue *queue, reshade::api::s
 static void on_present(reshade::api::command_queue *queue, reshade::api::swapchain *swapchain, const reshade::api::rect *, const reshade::api::rect *,
 	uint32_t, const reshade::api::rect *)
 {
+	const HWND present_over = g_over_window.load(std::memory_order_relaxed);
+	const bool present_layer_chain = present_over != nullptr && static_cast<HWND>(swapchain->get_hwnd()) == present_over;
+	t_present_layer_chain = present_layer_chain;
+	t_present_wait_us = 0;
+	t_present_held = t_present_cap_hit = false;
+	t_game_late_known = false;
+	t_game_late_us = 0;
+	const uint64_t present_enter_at = now_us();
+	if (!present_layer_chain)
+		session_record::present_enter(present_enter_at, static_cast<uint32_t>(g_game_frames.load(std::memory_order_relaxed)), g_over_showing.load(std::memory_order_relaxed),
+			static_cast<uint32_t>(g_epoch.load(std::memory_order_relaxed)));
 	// (Streamline 1.x export table: looked for until sl.interposer.dll is there and hooked, then once.)
 	sl1_poll();
 	if (g_look_wanted && g_looking.load() == 0 && g_said_first && g_stats.warped > 20)
@@ -10293,6 +10487,14 @@ static void on_present(reshade::api::command_queue *queue, reshade::api::swapcha
 	t_presenting = true;
 	on_present_inner(queue, swapchain);
 	t_presenting = false;
+	if (!present_layer_chain)
+	{
+		const uint64_t present_leave_at = now_us();
+		const uint64_t present_age = g_present_simulated_us != 0 && present_leave_at > g_present_simulated_us ? present_leave_at - g_present_simulated_us : 0;
+		session_record::present_return(present_leave_at, static_cast<uint32_t>(g_game_frames.load(std::memory_order_relaxed)), g_over_showing.load(std::memory_order_relaxed),
+			static_cast<uint32_t>(g_epoch.load(std::memory_order_relaxed)), t_present_wait_us, t_present_held, t_present_cap_hit, present_age, t_game_late_us,
+			t_game_late_known);
+	}
 	if (g_shot.load(std::memory_order_relaxed) == 1 && g_shot.exchange(0) == 1)
 		shot_write();
 }
@@ -10548,6 +10750,20 @@ static void on_present_inner(reshade::api::command_queue *queue, reshade::api::s
 	if (g_over_window.load() != nullptr && static_cast<HWND>(swapchain->get_hwnd()) == g_over_window.load())
 		return;
 	rec_flush();
+	// (Session diagnostics: the game chain's own present statistics, read once every 5 s on the thread that owns it.)
+	if (session_record::active())
+	{
+		static uint64_t session_stats_at = 0;
+		const uint64_t stats_now = now_us();
+		if (session_stats_at == 0 || stats_now >= session_stats_at)
+		{
+			session_stats_at = stats_now + 5000000ull;
+			auto *session_chain = reinterpret_cast<IDXGISwapChain *>(swapchain->get_native());
+			DXGI_FRAME_STATISTICS session_stats = {};
+			const bool session_valid = session_chain != nullptr && session_chain->GetFrameStatistics(&session_stats) == S_OK;
+			session_record::game_stats(session_valid, session_stats.PresentCount, session_stats.PresentRefreshCount, session_stats.SyncRefreshCount);
+		}
+	}
 	// When the game began to simulate the frame being presented (once a frame).
 	static uint32_t last = 0xFFFFFFFFu;
 	const uint32_t index = g_presenting.load(std::memory_order_relaxed);
@@ -10736,10 +10952,15 @@ static void on_present_inner(reshade::api::command_queue *queue, reshade::api::s
 	{
 		static const HANDLE waited = CreateEventW(nullptr, FALSE, FALSE, nullptr);
 		const uint64_t from = now_us();
+		DWORD waited_ms = WAIT_FAILED;
 		if (waited != nullptr && SUCCEEDED(watcher_fence()->SetEventOnCompletion(watcher_sent(), waited)))
-			WaitForSingleObject(waited, 50);
+			waited_ms = WaitForSingleObject(waited, 50);
+		const uint64_t held_us = now_us() - from;
+		t_present_held = true;
+		t_present_wait_us = held_us;
+		t_present_cap_hit = waited_ms == WAIT_TIMEOUT;
 		g_over.held++;
-		g_over.held_sum_us += now_us() - from;
+		g_over.held_sum_us += held_us;
 	}
 	watcher_open_stale_gates(now_us());
 	g_taken_now = false;
@@ -11294,6 +11515,7 @@ static void on_init_swapchain(reshade::api::swapchain *swapchain, bool resize)
 	const reshade::api::resource_desc desc = device->get_resource_desc(swapchain->get_current_back_buffer());
 	g_game_window.store(static_cast<HWND>(swapchain->get_hwnd()));
 	++g_swapchain_generation;
+	session_record::lifecycle_gen(session_record::life_gen_swapchain);
 	g_latency_reset.store(true);
 	g_latency_at.store(0);
 	g_back_width.store(desc.texture.width);
@@ -11439,6 +11661,7 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE addon_module, HMODULE re
 		g_fg_mult.store(mult >= 2 && mult <= FG_MULT_MOST ? mult : 0);
 	load_fg_timing();
 	reshade::register_event<reshade::addon_event::reshade_open_overlay>(on_open_overlay);
+	reshade::register_event<reshade::addon_event::finish_present>(session_finished_present);
 	// (The layer's thread: it is started here when it is not yet running, and again with the next device's list.)
 	over_thread_start();
 	if (GetFileAttributesW(beside(L"framewarp-presents.on").c_str()) != INVALID_FILE_ATTRIBUTES)
@@ -11493,12 +11716,40 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE addon_module, HMODULE re
 	hook_look_turn();
 	hook_plane_cameras();
 	start_mouse();
+	if (GetFileAttributesW(beside(L"framewarp-session.on").c_str()) != INVALID_FILE_ATTRIBUTES)
+	{
+		session_record::Config session;
+		const std::wstring folder = beside(L"framewarp-sessions");
+		wcsncpy_s(session.folder, folder.c_str(), _TRUNCATE);
+		session.clock = []() -> uint64_t { return now_us(); };
+		session.log = [](const char *text) { host::log_info(text); };
+		session.adapter = [](LUID &luid) -> bool {
+			ID3D12Device *card = device_card();
+			if (card == nullptr)
+				return false;
+			luid = card->GetAdapterLuid();
+			return true;
+		};
+		snprintf(session.build, sizeof(session.build), "FrameWarp %s %s", __DATE__, __TIME__);
+		session.width = static_cast<uint32_t>(GetSystemMetrics(SM_CXSCREEN));
+		session.height = static_cast<uint32_t>(GetSystemMetrics(SM_CYSCREEN));
+		session.extra_fps = g_extra_fps.load();
+		session.base_fps_limit_x100 = static_cast<int>(std::lround(limit * 100.0));
+		session.input_delay_ms = g_input_delay_ms.load();
+		session.base_fps_cap = cap;
+		session.waitable_layer = g_layer_waitable.load();
+		session.system_samples = true;
+		session.poll_marker_key = true;
+		session_record::start(session);
+	}
 	return true;
 }
 
 extern "C" __declspec(dllexport) void AddonUninit(HMODULE addon_module, HMODULE reshade_module)
 {
 	g_cap.target.store(0);
+	// (Close the session while ReShade's log still works: the writer flushes the last partial window and closes the files.)
+	session_record::stop();
 	// (The hooks on sl.interposer.dll come out with the add-on; the next AddonInit's sl1_poll puts them back.)
 	sl1_shutdown();
 	reshade::unregister_addon(addon_module, reshade_module);
