@@ -413,7 +413,7 @@ Do not reorder these stages without proving the dependency the new order would c
 comments in the source.
 
 Step 2 moved the straight-release stages (b2)-(l) into named helpers that `release_device_objects` calls in the
-order of the table: `depth_forget` (b2, followed by `over_forget_objects`), `release_watcher_state` (c),
+order of the table: `depth_forget` (b2, followed by `layer_forget`), `release_watcher_state` (c),
 `release_pass_objects` (d), `smear_forget` (f), `hold_forget` (g), `plain_forget` (h),
 `bare_forget` (i), `hudlook_forget` (j) and `release_device_record` (l). Stages (e) and (k) stay one line
 at the call site, and stages (0), (a), (b) and the pending-release handling stay in `release_device_objects`
@@ -603,6 +603,23 @@ through `depth_copy` on a list of device 1, stages the tagged depth and a retire
 and the frame markers before and after release through `depth_get`, and no longer touches the module's storage; the
 Streamline 1.x HUD test sets the tag and resets through the module's calls. `src/depth_copies.cpp` is on all four
 compile lines (the two add-on builds and the two camera-test builds).
+
+Step 15 extracted the layer's own device objects (the second half of release stage (b2)). The queue, the fence and
+its sent mark, the list (and the thread-local flag that catches it as ReShade makes it), the list the card's queue
+takes (`inside`), the allocator, the upload buffer record (`Own`), the open flag, the tried flag and the test's
+build count moved from `framewarp.cpp` into `src/layer_objects.cpp` and `src/layer_objects.h`. The layer's thread,
+window, swap chain and pictures stay in `framewarp.cpp`. The upload buffer's creation and let-go (a new `Own`, its
+upload buffer, map and extra flag, and the test's debug name) are host helpers (`layer_make_own`, `layer_let_own`
+in `framewarp.cpp`) because `Own` stays in `framewarp.cpp`; the host also hands over the device the list is made on,
+the card's device, the release-pending, stop and test flags and `fence_wait` (so the test's forced wait failure
+still applies). `layer_objects.h` exposes `LayerHost`, `layer_bind`, `LayerObjects`, `layer_get`, `layer_objects`,
+`layer_reset_list` and `layer_close_list` (the open flag never leaves the module), `layer_submit` (execute, signal
+the next sent value and keep it), `layer_drain` (the old `over_queue_drained`), `layer_made_command_list` (called
+in `on_init_command_list` before the plain and bare hooks), `layer_made_count` (the test's build count, read by
+`screen_make`) and `layer_forget`. Release stage (b2) stays in the same place and now calls `layer_forget()` after
+`depth_forget()`. `AddonInit` and the camera test's `install_test_host` bind `LayerHost`. The lifecycle test checks
+the layer's objects and the clean state through `layer_get` instead of the globals; the checks are unchanged.
+`src/layer_objects.cpp` is on all four compile lines (the two add-on builds and the two camera-test builds).
 
 | Stage | Line | What happens | On failure |
 |---|---|---|---|

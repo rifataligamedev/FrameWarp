@@ -87,6 +87,10 @@ static void install_test_host()
 	hudlook_bind(HudLookHost{&hudlook_trigger_done});
 	// The game's depth copies (src/depth_copies.cpp) copy under the lock, make and retire pictures through these helpers.
 	depth_bind(DepthHost{&g_lock, &g_device, &texture, &retire_texture, &retire_clear, &frame_note_depth, &frames_forget_depth});
+	// The layer's own device objects (src/layer_objects.cpp) are made on this device; the build waits for the
+	// layer's stop flag and an unfinished release, and hands pictures over through the card wait and upload
+	// buffer helpers.
+	layer_bind(LayerHost{std::addressof(g_list_device), &g_device, &g_release_pending, &g_over_stop, &g_over_test, &fence_wait, &layer_make_own, &layer_let_own});
 }
 // The add-on's use of base_cap: the limiter off by default and the Streamline Reflex lookup and sleep wrapper.
 // (The pure limiter tests, tests/base_cap_tests.h, run in build\logic_test.exe.)

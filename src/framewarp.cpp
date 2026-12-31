@@ -112,6 +112,7 @@
 #include "bare_hud.h"
 #include "hud_look.h"
 #include "depth_copies.h"
+#include "layer_objects.h"
 #pragma comment(lib, "gdi32.lib")
 #pragma comment(lib, "dwmapi.lib")
 
@@ -6865,17 +6866,8 @@ static void turn_pictures()
 	std::swap(g_mask_before[0], g_mask_before[1]);
 }
 
-// The add-on's own thread, queue, window and swap chain.
-static ComPtr<ID3D12GraphicsCommandList> g_extra_list;
-// (True between a successful Reset and a successful Close, as for g_list.)
-static bool g_extra_open = false;
-static ID3D12CommandList *g_extra_inside = nullptr;
-static thread_local bool t_making_extra = false;
-static ComPtr<ID3D12CommandAllocator> g_extra_allocator;
-static Own *g_extra_own = nullptr;
-static ComPtr<ID3D12CommandQueue> g_over_queue;
-static ComPtr<ID3D12Fence> g_over_fence;
-static std::atomic<uint64_t> g_over_sent{0};
+// The add-on's own thread, window and swap chain. (Its queue, fence, list, allocator and upload buffer are
+// the layer objects' module's; see layer_objects.cpp.)
 // The thread that shows the layer's pictures, and the event that asks it to leave. The handle is kept so that a
 // device's release can stop the thread and wait for it to have left before anything it uses is let go of.
 static HANDLE g_over_thread = nullptr, g_over_stop_event = nullptr;
@@ -6894,15 +6886,10 @@ static ComPtr<ID3D12Device> g_release_device;
 static std::atomic<int> g_release_said_stage{0};
 // (True once the layer's held window and swap chain have been told in the log; reset when its thread starts.)
 static std::atomic<bool> g_over_drain_said{false};
-// (Tried once for each device: over_objects is not tried again after a failure until the device is released.)
-static bool g_over_tried = false;
 // Tests and only tests turn this on (tests/device_lifecycle_tests.h): the layer's thread then shows a picture the
 // test hands it, with no game window and no game frames, so that its start, stop and making again on a new device
 // can be checked offline. Off in the game.
 static std::atomic<bool> g_over_test{false};
-// Test only: counts the layer's own objects made (1 for the first device, 2 for the second), for names of the
-// test's screen textures and the layer's queue and list that the D3D12 debug layer reports errors with.
-static int g_over_test_gen = 0;
 static std::atomic<bool> g_over_screen_up{false};
 static ComPtr<ID3D12Resource> g_over_test_colour;
 static uint32_t g_over_test_width = 0, g_over_test_height = 0;
@@ -6913,44 +6900,10 @@ static std::atomic<IDXGISwapChain3 *> g_over_test_chain{nullptr};
 static std::atomic<bool> g_over_test_exit_hold{false};
 static std::atomic<DWORD> g_over_test_stop_ms{0};
 
-// (Lets go of the layer's own queue, fence, list, allocator and upload buffer, and the state that says they were
-// made. The thread that uses them must have left first, and the card must be done with its last picture.)
-static void over_forget_objects()
+// (The layer's own upload buffer: an Own with its upload buffer made on the device, mapped and marked extra. The
+// layer objects' module makes and lets go of it through these two helpers.)
+static Own *layer_make_own(ID3D12Device *device, bool test_name)
 {
-	if (g_extra_list != nullptr && g_extra_open)
-		g_extra_list->Close();
-	g_extra_open = false;
-	g_extra_inside = nullptr;
-	g_extra_list.Reset();
-	g_extra_allocator.Reset();
-	if (g_extra_own != nullptr)
-	{
-		if (g_extra_own->map != nullptr && g_extra_own->buffer != nullptr)
-			g_extra_own->buffer->Unmap(0, nullptr);
-		g_extra_own->map = nullptr;
-		g_extra_own->buffer.Reset();
-		delete g_extra_own;
-		g_extra_own = nullptr;
-	}
-	g_over_queue.Reset();
-	g_over_fence.Reset();
-	g_over_sent.store(0);
-	g_over_tried = false;
-}
-
-static bool over_objects()
-{
-	if (g_extra_list != nullptr)
-		return true;
-	ID3D12Device *device = g_list_device.Get();
-	// (Nothing new while the layer is being asked to leave, or while an old device's release is unfinished.)
-	if (g_release_pending.load(std::memory_order_relaxed) || g_over_stop.load(std::memory_order_relaxed) || g_over_tried || device == nullptr || g_device == nullptr)
-		return false;
-	g_over_tried = true;
-	g_extra_own = new Own;
-	D3D12_COMMAND_QUEUE_DESC queue = {};
-	queue.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
-	queue.Priority = D3D12_COMMAND_QUEUE_PRIORITY_HIGH;
 	D3D12_HEAP_PROPERTIES heap = {};
 	heap.Type = D3D12_HEAP_TYPE_UPLOAD;
 	D3D12_RESOURCE_DESC desc = {};
@@ -6961,51 +6914,31 @@ static bool over_objects()
 	desc.MipLevels = 1;
 	desc.SampleDesc.Count = 1;
 	desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+	Own *own = new Own;
 	void *map = nullptr;
-	if (FAILED(g_device->CreateCommandQueue(&queue, IID_PPV_ARGS(&g_over_queue))) ||
-		FAILED(g_device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&g_over_fence))) ||
-		FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&g_extra_allocator))) ||
-		FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
-			IID_PPV_ARGS(&g_extra_own->buffer))) ||
-		FAILED(g_extra_own->buffer->Map(0, nullptr, &map)))
+	if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+		IID_PPV_ARGS(&own->buffer))) ||
+		FAILED(own->buffer->Map(0, nullptr, &map)))
 	{
-		say("Frame Warp extra: the add-on's own queue could not be made");
-		over_forget_objects();
-		g_over_tried = true;
-		return false;
+		delete own;
+		return nullptr;
 	}
-	g_extra_own->map = static_cast<float *>(map);
-	g_extra_own->extra = true;
-	t_making_extra = true;
-	ComPtr<ID3D12GraphicsCommandList> list;
-	const HRESULT made = device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, g_extra_allocator.Get(), nullptr, IID_PPV_ARGS(&list));
-	t_making_extra = false;
-	if (FAILED(made))
-	{
-		over_forget_objects();
-		g_over_tried = true;
-		return false;
-	}
-	g_extra_open = true;
-	if (SUCCEEDED(list->Close()))
-		g_extra_open = false;
-	if (g_extra_inside == nullptr)
-		g_extra_inside = list.Get();
-	g_extra_list = list;
-	if (g_over_test.load(std::memory_order_relaxed))
-	{
-		// (The offline test: names for the debug layer, so that its errors say which object they are about.)
-		const int gen = ++g_over_test_gen;
-		wchar_t name[32];
-		swprintf_s(name, L"layer queue %d", gen);
-		g_over_queue->SetName(name);
-		g_over_fence->SetName(L"layer fence");
-		g_extra_list->SetName(L"layer list");
-		g_extra_own->buffer->SetName(L"layer upload");
-	}
-	say("Frame Warp extra: the add-on has a queue of its own on the card");
-	return true;
+	own->map = static_cast<float *>(map);
+	own->extra = true;
+	// (The offline test: a name for the debug layer, so that its errors say which object they are about.)
+	if (test_name)
+		own->buffer->SetName(L"layer upload");
+	return own;
 }
+static void layer_let_own(Own *own)
+{
+	if (own->map != nullptr && own->buffer != nullptr)
+		own->buffer->Unmap(0, nullptr);
+	own->map = nullptr;
+	own->buffer.Reset();
+	delete own;
+}
+
 
 // The game's frames a second and the frames a second shown, written on the layer (ReShade's own counter is drawn on the
 // game's frames, which are under it). (The buffer is the big counter's size; the small one is written in a corner of it.)
@@ -7415,23 +7348,6 @@ static void label_write(Screen &screen, int base, int shown)
 		}
 }
 
-// (True when the card has finished every picture handed over on the layer's own queue, the last present among them,
-// at most `ms`. False when the wait could not be set up, timed out, or the fence does not show the work done yet:
-// the layer's window, swap chain and textures must then be kept. A fresh signal is put on the queue after everything
-// handed over so far: the system puts each picture's Present on the queue after the layer's own signal, so the sent
-// value alone does not cover the last Present, and letting go of the swap chain or its buffers while that work is
-// still in flight is a D3D12 corruption (the debug layer breaks on it). The fresh value becomes the sent one, so the
-// next picture counts on from it.)
-static bool over_queue_drained(HANDLE done, DWORD ms)
-{
-	if (g_over_queue == nullptr || g_over_fence == nullptr)
-		return false;
-	const uint64_t sent = g_over_sent.load() + 1;
-	if (FAILED(g_over_queue->Signal(g_over_fence.Get(), sent)))
-		return false;
-	g_over_sent.store(sent);
-	return fence_wait(g_over_fence.Get(), sent, done, ms);
-}
 
 // (Lets go of a layer's swap chain, its buffers, its output and label textures, its waitable handle and its
 // window. Used when the chain is made anew and when the layer's thread leaves: the caller waits for the card to be
@@ -7495,7 +7411,7 @@ static bool screen_make(Screen &screen, const Taken &like, HANDLE done, bool wai
 	}
 	// (Nothing of the one before still with the card. If the wait fails, the old chain, its buffers and its window
 	// stay as they are: screen_make returns false and the next turn of the layer's thread waits again.)
-	if (!over_queue_drained(done, 2000))
+	if (!layer_drain(done, 2000))
 	{
 		if (!g_over_drain_said.exchange(true))
 			say("Frame Warp extra: the card has not finished with the layer's pictures; its window and swap chain are kept and the wait is tried again");
@@ -7549,14 +7465,15 @@ static bool screen_make(Screen &screen, const Taken &like, HANDLE done, bool wai
 	// (What was asked for, kept apart from what was got: the chain is made again only when the ask changes, not on every
 	// frame, when the system refused a waitable one.)
 	const bool asked = waitable;
+	const LayerObjects layer = layer_get();
 	ComPtr<IDXGISwapChain1> chain;
-	HRESULT made = factory->CreateSwapChainForHwnd(g_over_queue.Get(), screen.window, &desc, nullptr, nullptr, &chain);
+	HRESULT made = factory->CreateSwapChainForHwnd(layer.queue, screen.window, &desc, nullptr, nullptr, &chain);
 	if (FAILED(made) && waitable)
 	{
 		// (No waitable swap chain here: made without one, and the layer keeps its own timing.)
 		const HRESULT first = made;
 		desc.Flags &= ~DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
-		made = factory->CreateSwapChainForHwnd(g_over_queue.Get(), screen.window, &desc, nullptr, nullptr, &chain);
+		made = factory->CreateSwapChainForHwnd(layer.queue, screen.window, &desc, nullptr, nullptr, &chain);
 		waitable = false;
 		say("Frame Warp extra: the layer's waitable swap chain could not be made (0x%08lX); it is made without one and keeps its own timing", static_cast<unsigned long>(first));
 	}
@@ -7604,7 +7521,7 @@ static bool screen_make(Screen &screen, const Taken &like, HANDLE done, bool wai
 	}
 	if (g_over_test.load(std::memory_order_relaxed))
 	{
-		const int gen = g_over_test_gen;
+		const int gen = layer_made_count();
 		wchar_t name[32];
 		for (UINT i = 0; i < 3; i++)
 		{
@@ -7663,7 +7580,8 @@ static bool over_draw(Screen &screen, Taken &taken, bool fresh, uint64_t now, fl
 	std::lock_guard<std::mutex> hold(g_ngx_lock);
 	if (taken.epoch != g_epoch.load())
 		return false;
-	Own &own = *g_extra_own;
+	const LayerObjects layer = layer_get();
+	Own &own = *layer.own;
 	bool reaimed = false;
 	if (taken.warp)
 	{
@@ -7710,15 +7628,14 @@ static bool over_draw(Screen &screen, Taken &taken, bool fresh, uint64_t now, fl
 		}
 		latency_got = true;
 	}
-	if (FAILED(g_extra_allocator->Reset()) || FAILED(g_extra_list->Reset(g_extra_allocator.Get(), nullptr)))
+	ID3D12GraphicsCommandList *list = layer_reset_list();
+	if (list == nullptr)
 	{
 		g_over.failed++;
 		if (latency_got)
 			screen.remake = true;
 		return false;
 	}
-	g_extra_open = true;
-	ID3D12GraphicsCommandList *list = g_extra_list.Get();
 	ID3D12Resource *const back = screen.buffers[screen.chain->GetCurrentBackBufferIndex() % 3].Get();
 	label_write(screen, static_cast<int>(g_fps_base.load() + 0.5f), static_cast<int>(g_fps_shown.load() + 0.5f));
 	D3D12_RESOURCE_BARRIER barriers[2];
@@ -7771,20 +7688,15 @@ static bool over_draw(Screen &screen, Taken &taken, bool fresh, uint64_t now, fl
 		barriers[0] = transition(screen.output.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, REST);
 		list->ResourceBarrier(1, barriers);
 	}
-	if (FAILED(list->Close()))
+	if (!layer_close_list())
 	{
 		g_over.failed++;
 		if (latency_got)
 			screen.remake = true;
 		return false;
 	}
-	g_extra_open = false;
-	ID3D12CommandList *lists[] = {g_extra_inside};
 	sent_us = now_us();
-	g_over_queue->ExecuteCommandLists(1, lists);
-	const uint64_t sent = g_over_sent.load() + 1;
-	g_over_queue->Signal(g_over_fence.Get(), sent);
-	g_over_sent.store(sent);
+	layer_submit();
 	if (!show)
 	{
 		g_over.unseen++;
@@ -8097,7 +8009,7 @@ static DWORD WINAPI over_thread(void *)
 				continue;
 			}
 		}
-		if (!over_objects() || !screen_make(screen, taken, done, test_run ? false : g_layer_waitable.load()))
+		if (!layer_objects() || !screen_make(screen, taken, done, test_run ? false : g_layer_waitable.load()))
 		{
 			hide();
 			if (over_wait(50))
@@ -8133,19 +8045,20 @@ static DWORD WINAPI over_thread(void *)
 			}
 		}
 		// The card first finishes the one before: the game's own work is not held up by a pile of these.
-		uint64_t sent = g_over_sent.load();
-		if (g_over_fence->GetCompletedValue() < sent)
+		const LayerObjects layer = layer_get();
+		uint64_t sent = layer.sent;
+		if (layer.fence->GetCompletedValue() < sent)
 		{
 			const uint64_t waited_from = now_us();
 			ResetEvent(done);
-			if (SUCCEEDED(g_over_fence->SetEventOnCompletion(sent, done)))
+			if (SUCCEEDED(layer.fence->SetEventOnCompletion(sent, done)))
 				WaitForSingleObject(done, 4);
 			const uint64_t waited_for = now_us() - waited_from;
 			g_over.waited++;
 			g_over.wait_sum_us += waited_for;
 			if (waited_for > g_over.wait_most_us.load())
 				g_over.wait_most_us = waited_for;
-			if (g_over_fence->GetCompletedValue() < sent)
+			if (layer.fence->GetCompletedValue() < sent)
 			{
 				g_over.busy++;
 				continue;
@@ -8162,11 +8075,11 @@ static DWORD WINAPI over_thread(void *)
 		{
 			drew = true;
 			fresh = false;
-			sent = g_over_sent.load();
+			sent = layer_get().sent;
 			ResetEvent(done);
 			// (Seen only once its first picture is there.)
 			const DWORD patience = !screen.visible ? 100 : static_cast<DWORD>(std::max<uint64_t>(period / 1000, 1));
-			if (SUCCEEDED(g_over_fence->SetEventOnCompletion(sent, done)) && WaitForSingleObject(done, patience) == WAIT_OBJECT_0)
+			if (SUCCEEDED(layer.fence->SetEventOnCompletion(sent, done)) && WaitForSingleObject(done, patience) == WAIT_OBJECT_0)
 			{
 				const uint64_t lag = now_us() - sent_us;
 				g_over.timed++;
@@ -8244,7 +8157,7 @@ static DWORD WINAPI over_thread(void *)
 	// wait fails, nothing of the screen is let go of and the wait is tried again: the thread does not leave while
 	// its swap chain may still be read, so the release that waits for it times out and lets nothing else go of.)
 	hide();
-	while (g_over_test_exit_hold.load(std::memory_order_relaxed) || !over_queue_drained(done, 2000))
+	while (g_over_test_exit_hold.load(std::memory_order_relaxed) || !layer_drain(done, 2000))
 	{
 		if (g_over_test_exit_hold.load(std::memory_order_relaxed))
 		{
@@ -8318,7 +8231,8 @@ static bool forget_picture()
 	g_epoch++;
 	// (The game's work waiting at the gate is let on first, so that it can finish and the waits below can pass.)
 	open_gate(g_gates);
-	const bool layer_done = fence_wait(g_over_fence.Get(), g_over_sent.load(), g_done, 2000);
+	const LayerObjects layer = layer_get();
+	const bool layer_done = fence_wait(layer.fence, layer.sent, g_done, 2000);
 	const PlainObjects plain = plain_get();
 	const bool plain_done = fence_wait(plain.fence, plain.sent, g_done, 2000);
 	const bool main_done = wait_for(g_sent);
@@ -8328,7 +8242,7 @@ static bool forget_picture()
 		{
 			g_said_forget_wait = true;
 			say("Frame Warp: the card has not finished with the picture (layer %llu of %llu, plain %llu of %llu, main %llu of %llu); nothing is let go of and the wait is tried again",
-				static_cast<unsigned long long>(g_over_fence != nullptr ? g_over_fence->GetCompletedValue() : 0), static_cast<unsigned long long>(g_over_sent.load()),
+				static_cast<unsigned long long>(layer.fence != nullptr ? layer.fence->GetCompletedValue() : 0), static_cast<unsigned long long>(layer.sent),
 				static_cast<unsigned long long>(plain.fence != nullptr ? plain.fence->GetCompletedValue() : 0), static_cast<unsigned long long>(plain.sent),
 				static_cast<unsigned long long>(g_fence != nullptr ? g_fence->GetCompletedValue() : 0), static_cast<unsigned long long>(g_sent));
 		}
@@ -8378,8 +8292,7 @@ static void on_init_command_list(reshade::api::command_list *list)
 {
 	if (t_making_list)
 		g_list_inside = reinterpret_cast<ID3D12CommandList *>(list->get_native());
-	if (t_making_extra)
-		g_extra_inside = reinterpret_cast<ID3D12CommandList *>(list->get_native());
+	layer_made_command_list(reinterpret_cast<ID3D12CommandList *>(list->get_native()));
 	plain_made_command_list(reinterpret_cast<ID3D12CommandList *>(list->get_native()));
 	bare_made_command_list(reinterpret_cast<ID3D12CommandList *>(list->get_native()));
 }
@@ -11393,7 +11306,7 @@ static bool release_device_objects(ID3D12Device *native)
 	}
 	// (b2) The game's depth copies, then the layer's own queue, fence, list, allocator and upload buffer.
 	depth_forget();
-	over_forget_objects();
+	layer_forget();
 	// (c) The watcher-read state: the list, the slots, the fences, the rings and the handles.
 	release_watcher_state();
 	// (d) The twelve passes, and the once-only flag that holds them.
@@ -11927,6 +11840,9 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE addon_module, HMODULE re
 	hudlook_bind(HudLookHost{&hudlook_trigger_done});
 	// The game's depth copies (depth_copies.cpp) copy under the lock, make and retire pictures through these helpers.
 	depth_bind(DepthHost{&g_lock, &g_device, &texture, &retire_texture, &retire_clear, &frame_note_depth, &frames_forget_depth});
+	// The layer's own device objects (layer_objects.cpp) are made on this device; the build waits for the layer's
+	// stop flag and an unfinished release, and hands pictures over through the card wait and upload buffer helpers.
+	layer_bind(LayerHost{std::addressof(g_list_device), &g_device, &g_release_pending, &g_over_stop, &g_over_test, &fence_wait, &layer_make_own, &layer_let_own});
 	reshade::register_event<reshade::addon_event::init_swapchain>(on_init_swapchain);
 	reshade::register_event<reshade::addon_event::destroy_swapchain>(on_destroy_swapchain);
 	reshade::register_event<reshade::addon_event::destroy_device>(on_destroy_device);

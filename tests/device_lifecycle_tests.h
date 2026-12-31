@@ -148,13 +148,16 @@ static void test_device_lifecycle()
 	assert(window1 != nullptr && IsWindow(window1));
 	ComPtr<IDXGISwapChain3> chain1 = g_over_test_chain.load();
 	assert(chain1 != nullptr);
-	assert(g_extra_list != nullptr && lifecycle_on(g_extra_list.Get(), device1.Get()));
-	assert(g_extra_allocator != nullptr && lifecycle_on(g_extra_allocator.Get(), device1.Get()));
-	assert(g_extra_own != nullptr && lifecycle_on(g_extra_own->buffer.Get(), device1.Get()) && g_extra_own->map != nullptr && g_extra_own->extra);
-	assert(g_extra_inside != nullptr);
-	assert(g_over_queue != nullptr && lifecycle_on(g_over_queue.Get(), device1.Get()));
-	assert(g_over_fence != nullptr && lifecycle_on(g_over_fence.Get(), device1.Get()));
-	assert(g_over_tried);
+	{
+		const LayerObjects layer = layer_get();
+		assert(layer.list != nullptr && lifecycle_on(layer.list, device1.Get()));
+		assert(layer.allocator != nullptr && lifecycle_on(layer.allocator, device1.Get()));
+		assert(layer.own != nullptr && lifecycle_on(layer.own->buffer.Get(), device1.Get()) && layer.own->map != nullptr && layer.own->extra);
+		assert(layer.inside != nullptr);
+		assert(layer.queue != nullptr && lifecycle_on(layer.queue, device1.Get()));
+		assert(layer.fence != nullptr && lifecycle_on(layer.fence, device1.Get()));
+		assert(layer.tried);
+	}
 	// A handle of the test's own on the layer's thread, to see that it has really ended after the release.
 	HANDLE thread1 = nullptr;
 	assert(DuplicateHandle(GetCurrentProcess(), g_over_thread, GetCurrentProcess(), &thread1, 0, FALSE, DUPLICATE_SAME_ACCESS));
@@ -370,9 +373,12 @@ static void test_device_lifecycle()
 		assert(plain_build_state() == PlainBuildState::Untried);
 		// The layer's thread has left, and its own queue, fence, list, allocator and upload buffer are gone.
 		assert(g_over_thread == nullptr && !g_over_stop.load());
-		assert(g_over_queue == nullptr && g_over_fence == nullptr && g_over_sent.load() == 0 && !g_over_tried);
-		assert(g_extra_list == nullptr && g_extra_inside == nullptr && g_extra_allocator == nullptr && g_extra_own == nullptr);
-		assert(!g_list_open && !g_extra_open);
+		{
+			const LayerObjects layer = layer_get();
+			assert(layer.queue == nullptr && layer.fence == nullptr && layer.sent == 0 && !layer.tried);
+			assert(layer.list == nullptr && layer.inside == nullptr && layer.allocator == nullptr && layer.own == nullptr && !layer.open);
+		}
+		assert(!g_list_open);
 		assert(!g_over_screen_up.load() && g_over_test_chain.load() == nullptr && g_over_window.load() == nullptr);
 		// The game's depth copies, their record, the tagged resource and the retired textures are gone, and no frame
 		// points into the ring.
@@ -414,8 +420,11 @@ static void test_device_lifecycle()
 	assert(g_release_pending.load() && g_release_device.Get() == device1.Get());
 	assert(g_over_thread != nullptr && g_over_stop.load() && g_over_stop_event != nullptr);
 	assert(g_over_screen_up.load() && g_over_test_chain.load() == chain1.Get() && IsWindow(window1));
-	assert(g_over_queue != nullptr && g_over_fence != nullptr);
-	assert(g_extra_list != nullptr && g_extra_allocator != nullptr && g_extra_own != nullptr && g_extra_inside != nullptr);
+	{
+		const LayerObjects layer = layer_get();
+		assert(layer.queue != nullptr && layer.fence != nullptr);
+		assert(layer.list != nullptr && layer.allocator != nullptr && layer.own != nullptr && layer.inside != nullptr);
+	}
 	assert(g_list != nullptr && g_fence != nullptr && g_gate != nullptr && g_watch_thread != nullptr && g_done != nullptr && g_sent_event != nullptr);
 	for (int i = 0; i < 4; i++)
 		assert(g_own[i].views != nullptr && g_own[i].buffer != nullptr && g_own[i].allocator != nullptr && g_own[i].map != nullptr);
@@ -453,8 +462,11 @@ static void test_device_lifecycle()
 	assert(g_watch_thread == nullptr);
 	assert(cal_said_since(mark, "Frame Warp device: the card has not finished with this device's work; nothing is let go of on this release"));
 	assert(g_release_pending.load() && g_release_device.Get() == device1.Get());
-	assert(g_over_queue != nullptr && g_over_fence != nullptr);
-	assert(g_extra_list != nullptr && g_extra_allocator != nullptr && g_extra_own != nullptr);
+	{
+		const LayerObjects layer = layer_get();
+		assert(layer.queue != nullptr && layer.fence != nullptr);
+		assert(layer.list != nullptr && layer.allocator != nullptr && layer.own != nullptr);
+	}
 	{
 		const DepthCopies depths = depth_get();
 		for (int i = 0; i < 3; i++)
@@ -542,13 +554,16 @@ static void test_device_lifecycle()
 	puts("  device lifecycle 5f: dropping chain 1");
 	chain1.Reset();
 	puts("  device lifecycle 5g: chain 1 dropped");
-	assert(g_extra_list != nullptr && lifecycle_on(g_extra_list.Get(), device2.Get()));
-	assert(g_extra_allocator != nullptr && lifecycle_on(g_extra_allocator.Get(), device2.Get()));
-	assert(g_extra_own != nullptr && lifecycle_on(g_extra_own->buffer.Get(), device2.Get()) && g_extra_own->map != nullptr && g_extra_own->extra);
-	assert(g_extra_inside != nullptr);
-	assert(g_over_queue != nullptr && lifecycle_on(g_over_queue.Get(), device2.Get()));
-	assert(g_over_fence != nullptr && lifecycle_on(g_over_fence.Get(), device2.Get()));
-	assert(g_over_tried);
+	{
+		const LayerObjects layer = layer_get();
+		assert(layer.list != nullptr && lifecycle_on(layer.list, device2.Get()));
+		assert(layer.allocator != nullptr && lifecycle_on(layer.allocator, device2.Get()));
+		assert(layer.own != nullptr && lifecycle_on(layer.own->buffer.Get(), device2.Get()) && layer.own->map != nullptr && layer.own->extra);
+		assert(layer.inside != nullptr);
+		assert(layer.queue != nullptr && lifecycle_on(layer.queue, device2.Get()));
+		assert(layer.fence != nullptr && lifecycle_on(layer.fence, device2.Get()));
+		assert(layer.tried);
+	}
 	HANDLE thread2 = nullptr;
 	assert(DuplicateHandle(GetCurrentProcess(), g_over_thread, GetCurrentProcess(), &thread2, 0, FALSE, DUPLICATE_SAME_ACCESS));
 
@@ -566,7 +581,7 @@ static void test_device_lifecycle()
 	assert(g_fence != nullptr && g_gate != nullptr && lifecycle_pass(0).signature != nullptr && lifecycle_pass(11).signature != nullptr);
 	for (int i = 0; i < 4; i++)
 		assert(g_own[i].views != nullptr);
-	assert(g_over_thread != nullptr && g_over_queue != nullptr && g_over_test_chain.load() == chain2.Get());
+	assert(g_over_thread != nullptr && layer_get().queue != nullptr && g_over_test_chain.load() == chain2.Get());
 
 	puts("  device lifecycle 6: unknown device refused and left alone");
 
