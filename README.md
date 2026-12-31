@@ -59,6 +59,9 @@ as stored; that path has been tested on WARP only, not yet in a game.
   fallback does, its limits, the `ReShade.log` lines that say which path is in use, and the offline tests.
 - [Plan: FrameWarp for games with upscaling / frame generation](docs/plan-upscaler-games.md) - what was verified
   about Bright Memory: Infinite and Streamline 1.5 (a dated proposal; the 1.x hook now lives in `src/sl1hook.*`).
+- [Plan: session diagnostics](docs/plan-session-diagnostics.md) - the proposed opt-in record (per-picture timeline,
+  cadence and stall counts, card state, markers) that lets a play session be described accurately afterwards;
+  a dated plan, not implemented yet.
 - [docs/research/](docs/research/) - dated research notes: Streamline 1.x Frame Warp on a GTX 1050 Ti, whether
   `nvngx_latewarp.dll` can run on Pascal, mouse-look smoothness at 30 fps, and Reflex 2 / OptiScaler on AMD.
 - [docs/log-report-2026-12-26.md](docs/log-report-2026-12-26.md) - analysis of one ULTRAKILL session log.
