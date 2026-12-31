@@ -108,6 +108,7 @@
 #include "back_bridge.h"
 #include "smear.h"
 #include "hold.h"
+#include "plain_layer.h"
 #pragma comment(lib, "gdi32.lib")
 #pragma comment(lib, "dwmapi.lib")
 
@@ -5165,7 +5166,7 @@ static int g_failures = 0;
 static bool g_said_format = false, g_said_first = false;
 // (Once each: a step before the warp that let the present go by without a word.)
 static bool g_said_back = false, g_said_queue = false, g_said_own = false, g_said_output = false, g_said_frozen = false, g_said_colour = false,
-	g_said_reset = false, g_said_wait = false, g_said_close = false, g_said_bridge = false, g_said_plain_wait = false, g_said_forget_wait = false;
+	g_said_reset = false, g_said_wait = false, g_said_close = false, g_said_bridge = false, g_said_forget_wait = false;
 
 // Since the last line in the log.
 struct Stats
@@ -6856,6 +6857,24 @@ static std::deque<Taken> g_queue_of_taken;
 // (The thread that presents.)
 static bool g_taken_now = false;
 
+// (What take_plain has copied into `colour` is ready when `fence` passes `ready`: hand it to the thread that shows
+// the add-on's own layer.)
+static void plain_taken(ID3D12Resource *colour, ID3D12Fence *fence, uint64_t ready, uint32_t width, uint32_t height, DXGI_FORMAT format)
+{
+	Taken taken;
+	taken.epoch = g_epoch.load();
+	taken.at_us = now_us();
+	taken.fence = fence;
+	taken.ready = ready;
+	taken.colour = colour;
+	taken.width = width;
+	taken.height = height;
+	taken.format = format;
+	std::lock_guard<std::mutex> hold(g_taken_lock);
+	g_queue_of_taken.push_back(std::move(taken));
+	g_taken_now = true;
+}
+
 struct Over
 {
 	std::atomic<uint64_t> shown{0}, warped{0}, plain{0}, same{0}, busy{0}, failed{0}, taken{0}, dropped{0}, timed{0}, lag_sum_us{0}, lag_most_us{0}, present_most_us{0};
@@ -6930,118 +6949,9 @@ static void turn_pictures()
 	std::swap(g_mask_before[0], g_mask_before[1]);
 }
 
-// A frame of the game's that is not warped (the mouse still, a menu): taken as it is. (The thread that presents.)
-static ComPtr<ID3D12GraphicsCommandList> g_plain_list;
-static ID3D12CommandList *g_plain_inside = nullptr;
-static thread_local bool t_making_plain = false;
 // (And the list the HUD is laid on with.)
 static ID3D12CommandList *g_bare_inside = nullptr;
 static thread_local bool t_making_bare = false;
-static ComPtr<ID3D12CommandAllocator> g_plain_allocator[4];
-static ComPtr<ID3D12DescriptorHeap> g_plain_views[4];  // (two each: an SRV then a UAV, for the bridge's compute pass)
-static uint64_t g_plain_sent_of[4] = {}, g_plain_sent = 0, g_plains = 0;
-static ComPtr<ID3D12Fence> g_plain_fence;
-
-static void take_plain(reshade::api::command_queue *queue, reshade::api::swapchain *swapchain)
-{
-	if (swapchain->get_device()->get_api() != reshade::api::device_api::d3d12)
-		return;
-	ID3D12Resource *back = reinterpret_cast<ID3D12Resource *>(swapchain->get_current_back_buffer().handle);
-	ID3D12CommandQueue *native_queue = reinterpret_cast<ID3D12CommandQueue *>(queue->get_native());
-	ID3D12Device *device = g_list_device.Get();
-	// (The picture's textures are made at the first warp: none taken before that.)
-	if (back == nullptr || native_queue == nullptr || device == nullptr || g_output == nullptr || g_done == nullptr)
-		return;
-	const D3D12_RESOURCE_DESC desc = back->GetDesc();
-	const uint64_t like[3] = {desc.Width, desc.Height, static_cast<uint64_t>(desc.Format)};
-	if (memcmp(like, g_picture_like, sizeof(like)) != 0)
-		return;
-	const bool bgra = bgra_format(desc.Format);
-	if (bgra && !back_objects())
-		return;
-	if (g_plain_list == nullptr)
-	{
-		if (g_plain_fence != nullptr || FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&g_plain_fence))))
-			return;
-		for (int i = 0; i < 4; i++)
-		{
-			D3D12_DESCRIPTOR_HEAP_DESC heap = {};
-			heap.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-			heap.NumDescriptors = 2;
-			heap.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
-			if (FAILED(device->CreateDescriptorHeap(&heap, IID_PPV_ARGS(&g_plain_views[i]))))
-				return;
-		}
-		for (ComPtr<ID3D12CommandAllocator> &allocator : g_plain_allocator)
-			if (FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator))))
-				return;
-		ComPtr<ID3D12GraphicsCommandList> list;
-		t_making_plain = true;
-		const HRESULT made = device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, g_plain_allocator[0].Get(), nullptr, IID_PPV_ARGS(&list));
-		t_making_plain = false;
-		if (FAILED(made))
-			return;
-		list->Close();
-		if (g_plain_inside == nullptr)
-			g_plain_inside = list.Get();
-		g_plain_list = list;
-	}
-	const DXGI_FORMAT written = g_output->GetDesc().Format;
-	turn_pictures();
-	if (g_colour == nullptr && (g_colour = texture(written, desc.Width, desc.Height, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)) == nullptr)
-		return;
-	const int slot = static_cast<int>(g_plains++ % 4);
-	// (The card must be done with the slot before its allocator or list is reset. If the wait fails, nothing is
-	// reset or handed over here: the slot is left as it is and waited for again on its next turn.)
-	if (!fence_wait(g_plain_fence.Get(), g_plain_sent_of[slot], g_done, 2000))
-	{
-		if (!g_said_plain_wait)
-		{
-			g_said_plain_wait = true;
-			say("Frame Warp extra: the card did not finish with the plain layer's slot %d within 2 s (sent %llu, completed %llu); the slot is left as it is and waited for again",
-				slot, static_cast<unsigned long long>(g_plain_sent_of[slot]),
-				static_cast<unsigned long long>(g_plain_fence != nullptr ? g_plain_fence->GetCompletedValue() : 0));
-		}
-		return;
-	}
-	if (FAILED(g_plain_allocator[slot]->Reset()) || FAILED(g_plain_list->Reset(g_plain_allocator[slot].Get(), nullptr)))
-		return;
-	ID3D12GraphicsCommandList *list = g_plain_list.Get();
-	if (bgra)
-	{
-		// (A BGRA buffer is read into our RGBA picture by the bridge's compute pass; the still frame is then
-		// warped on the add-on's own layer as it is.)
-		back_to_colour(list, g_plain_views[slot].Get(), g_colour.Get(), back, desc.Width, desc.Height, D3D12_RESOURCE_STATE_PRESENT);
-	}
-	else
-	{
-		D3D12_RESOURCE_BARRIER barriers[2] = {transition(back, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_SOURCE),
-			transition(g_colour.Get(), REST, D3D12_RESOURCE_STATE_COPY_DEST)};
-		list->ResourceBarrier(2, barriers);
-		list->CopyResource(g_colour.Get(), back);
-		barriers[0] = transition(back, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PRESENT);
-		barriers[1] = transition(g_colour.Get(), D3D12_RESOURCE_STATE_COPY_DEST, REST);
-		list->ResourceBarrier(2, barriers);
-	}
-	if (FAILED(list->Close()))
-		return;
-	ID3D12CommandList *lists[] = {g_plain_inside};
-	native_queue->ExecuteCommandLists(1, lists);
-	g_plain_sent_of[slot] = ++g_plain_sent;
-	native_queue->Signal(g_plain_fence.Get(), g_plain_sent);
-	Taken taken;
-	taken.epoch = g_epoch.load();
-	taken.at_us = now_us();
-	taken.fence = g_plain_fence;
-	taken.ready = g_plain_sent;
-	taken.colour = g_colour;
-	taken.width = static_cast<uint32_t>(desc.Width);
-	taken.height = desc.Height;
-	taken.format = written;
-	std::lock_guard<std::mutex> hold(g_taken_lock);
-	g_queue_of_taken.push_back(std::move(taken));
-	g_taken_now = true;
-}
 
 // The add-on's own thread, queue, window and swap chain.
 static ComPtr<ID3D12GraphicsCommandList> g_extra_list;
@@ -8497,7 +8407,8 @@ static bool forget_picture()
 	// (The game's work waiting at the gate is let on first, so that it can finish and the waits below can pass.)
 	open_gate(g_gates);
 	const bool layer_done = fence_wait(g_over_fence.Get(), g_over_sent.load(), g_done, 2000);
-	const bool plain_done = fence_wait(g_plain_fence.Get(), g_plain_sent, g_done, 2000);
+	const PlainObjects plain = plain_get();
+	const bool plain_done = fence_wait(plain.fence, plain.sent, g_done, 2000);
 	const bool main_done = wait_for(g_sent);
 	if (!layer_done || !plain_done || !main_done)
 	{
@@ -8506,7 +8417,7 @@ static bool forget_picture()
 			g_said_forget_wait = true;
 			say("Frame Warp: the card has not finished with the picture (layer %llu of %llu, plain %llu of %llu, main %llu of %llu); nothing is let go of and the wait is tried again",
 				static_cast<unsigned long long>(g_over_fence != nullptr ? g_over_fence->GetCompletedValue() : 0), static_cast<unsigned long long>(g_over_sent.load()),
-				static_cast<unsigned long long>(g_plain_fence != nullptr ? g_plain_fence->GetCompletedValue() : 0), static_cast<unsigned long long>(g_plain_sent),
+				static_cast<unsigned long long>(plain.fence != nullptr ? plain.fence->GetCompletedValue() : 0), static_cast<unsigned long long>(plain.sent),
 				static_cast<unsigned long long>(g_fence != nullptr ? g_fence->GetCompletedValue() : 0), static_cast<unsigned long long>(g_sent));
 		}
 		return false;
@@ -8557,8 +8468,7 @@ static void on_init_command_list(reshade::api::command_list *list)
 		g_list_inside = reinterpret_cast<ID3D12CommandList *>(list->get_native());
 	if (t_making_extra)
 		g_extra_inside = reinterpret_cast<ID3D12CommandList *>(list->get_native());
-	if (t_making_plain)
-		g_plain_inside = reinterpret_cast<ID3D12CommandList *>(list->get_native());
+	plain_made_command_list(reinterpret_cast<ID3D12CommandList *>(list->get_native()));
 	if (t_making_bare)
 		g_bare_inside = reinterpret_cast<ID3D12CommandList *>(list->get_native());
 }
@@ -11758,8 +11668,9 @@ static void on_present_inner(reshade::api::command_queue *queue, reshade::api::s
 	g_taken_now = false;
 	warp_at_present(queue, swapchain, picture);
 	// (A frame that was not warped is shown on the add-on's own layer as it is.)
-	if (!g_taken_now && g_extra_fps.load(std::memory_order_relaxed) > 0 && g_on.load() && !g_gave_up.load())
-		take_plain(queue, swapchain);
+	if (!g_taken_now && g_extra_fps.load(std::memory_order_relaxed) > 0 && g_on.load() && !g_gave_up.load() &&
+		swapchain->get_device()->get_api() == reshade::api::device_api::d3d12)
+		take_plain(reinterpret_cast<ID3D12CommandQueue *>(queue->get_native()), reinterpret_cast<ID3D12Resource *>(swapchain->get_current_back_buffer().handle));
 	hud_last(queue, swapchain);
 	g_present_hudless.Reset();
 	g_present_ui.Reset();
@@ -11868,21 +11779,6 @@ static void release_watcher_state()
 static void release_pass_objects()
 {
 	pass_forget();
-}
-
-// (h) The plain layer list and fence.
-static void release_plain_layer()
-{
-	g_plain_list.Reset();
-	g_plain_inside = nullptr;
-	for (int i = 0; i < 4; i++)
-	{
-		g_plain_allocator[i].Reset();
-		g_plain_views[i].Reset();
-		g_plain_sent_of[i] = 0;
-	}
-	g_plain_fence.Reset();
-	g_plain_sent = g_plains = 0;
 }
 
 // (i) The bare-HUD experiment.
@@ -12001,7 +11897,7 @@ static bool release_device_objects(ID3D12Device *native)
 	// (g) The HUD-holding fallback.
 	hold_forget();
 	// (h) The plain list and fence. (The layer's queue, fence and own objects went in (b2).)
-	release_plain_layer();
+	plain_forget();
 	// (i) The bare-HUD experiment.
 	release_bare_hud();
 	// (j) The HUD look diagnostic's pipeline map.
@@ -12509,6 +12405,8 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE addon_module, HMODULE re
 	smear_bind(SmearHost{std::addressof(g_list_device), &texture, &retire_texture});
 	// The HUD hold (hold.cpp) is made on this device and makes and retires its pictures through these helpers.
 	hold_bind(HoldHost{std::addressof(g_list_device), &texture, &retire_texture});
+	// The plain layer (plain_layer.cpp) is made on this device; it copies into the picture of the day and hands frames over.
+	plain_bind(PlainHost{std::addressof(g_list_device), std::addressof(g_output), std::addressof(g_colour), &g_done, &g_picture_like, &texture, &turn_pictures, &plain_taken});
 	reshade::register_event<reshade::addon_event::init_swapchain>(on_init_swapchain);
 	reshade::register_event<reshade::addon_event::destroy_swapchain>(on_destroy_swapchain);
 	reshade::register_event<reshade::addon_event::destroy_device>(on_destroy_device);

@@ -414,7 +414,7 @@ comments in the source.
 
 Step 2 moved the straight-release stages (b2)-(l) into named helpers that `release_device_objects` calls in the
 order of the table: `release_depth_copies` (b2, followed by `over_forget_objects`), `release_watcher_state` (c),
-`release_pass_objects` (d), `smear_forget` (f), `hold_forget` (g), `release_plain_layer` (h),
+`release_pass_objects` (d), `smear_forget` (f), `hold_forget` (g), `plain_forget` (h),
 `release_bare_hud` (i), `release_hud_debug` (j) and `release_device_record` (l). Stages (e) and (k) stay one line
 at the call site, and stages (0), (a), (b) and the pending-release handling stay in `release_device_objects`
 itself. Step 3 moved the picture-measured turn calibration out of `framewarp.cpp` into `src/calibration.cpp` and
@@ -516,6 +516,30 @@ borrowed snapshot and `Ready`, and after release checks every borrowed pointer i
 back to their starting values and the state is `Untried`; `tests/hold.h` reads the slot and the masks through
 `hold_hud_get()` and releases with `hold_forget()`. `src/hold.cpp` is on all four compile lines (the two add-on
 builds and the two camera-test builds).
+
+Step 11 extracted the plain layer (the list, four slots and fence by which a frame of the game's that was not
+warped, such as the mouse still or a menu, is copied into the picture as it is and handed to the add-on's own
+layer). The list and its native wrapper, the thread-local flag that catches the list ReShade makes, the four
+allocators and view heaps, the sent marks, the fence, the counters and the wait message's once flag, the lazy
+build, the slot wait, the copy and submit and the release moved from `framewarp.cpp` into `src/plain_layer.cpp`
+and `src/plain_layer.h`. The list build, slot wait, copy (the BGRA bridge path or the plain copy), submit and
+signal are unchanged; `take_plain` now takes the card's queue and the back buffer directly (the ReShade API
+check moved to the call site in `on_present_inner`). `plain_layer.h` exposes `PlainHost` (the device, the output
+picture, the picture, the wait event, the picture record `g_picture_like`, the texture maker, `turn_pictures`
+and the hand-over), `plain_bind`, `PlainObjects`, `plain_get` (borrowed raw pointers), `PlainBuildState`,
+`plain_build_state`, `plain_objects`, `plain_forget`, `plain_made_command_list` (called by
+`on_init_command_list`) and `take_plain`. The hand-over builds the `Taken` record in `plain_taken` in
+`framewarp.cpp`, which fills the same fields and pushes the same entry under `g_taken_lock` as the old tail of
+`take_plain` did. `forget_picture` reads the plain fence and sent count through `plain_get()` once and uses
+that snapshot for the wait and for the failure log line; the wait still uses `framewarp.cpp`'s `fence_wait`
+and so still sees the test hook. `PlainBuildState` is derived from the objects: `Ready` once the list is
+made, `NotReady` when the fence was made but the list was not (the old code did not try again then either),
+`Untried` before anything is made. `take_plain` keeps the checks of the add-on's own state through the bound
+host pointers. Release stage (h) stays in the same place and now calls `plain_forget()`, which does what
+`release_plain_layer` did. The lifecycle test builds the real plain layer on WARP, checks the borrowed snapshot
+and `Ready`, and after release checks every borrowed pointer is null, the counters are zero and the state is
+`Untried`; the tests no longer touch the plain layer's storage. `src/plain_layer.cpp` is on all four compile
+lines (the two add-on builds and the two camera-test builds).
 
 | Stage | Line | What happens | On failure |
 |---|---|---|---|

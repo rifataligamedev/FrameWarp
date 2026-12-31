@@ -177,8 +177,8 @@ static void test_device_lifecycle()
 
 	puts("  device lifecycle 2: card list remade");
 
-	// 3. A half-made state, as after failures partway through start-up: a real bridge, a real edge smear and a real
-	//    HUD hold on device 1, and the shared passes left by real partial builds. (The passes are let go of first,
+	// 3. A half-made state, as after failures partway through start-up: a real bridge, a real edge smear, a real
+	//    HUD hold and the plain layer's list and fence on device 1, and the shared passes left by real partial builds. (The passes are let go of first,
 	//    then made to fail on purpose: before a pass is made, after a pass has its root signature but no pipeline,
 	//    and after all twelve are made when the slot heaps cannot be. The last build is left for the release below
 	//    to clear.)
@@ -212,6 +212,21 @@ static void test_device_lifecycle()
 		assert(hold.previous != nullptr && lifecycle_on(hold.previous, device1.Get()));
 		for (int i = 0; i < 3; i++)
 			assert(hold.masks[i] != nullptr && lifecycle_on(hold.masks[i], device1.Get()));
+	}
+	plain_forget();
+	assert(plain_objects());
+	assert(plain_build_state() == PlainBuildState::Ready);
+	{
+		const PlainObjects plain = plain_get();
+		assert(plain.list != nullptr && lifecycle_on(plain.list, device1.Get()));
+		assert(plain.inside != nullptr && lifecycle_on(plain.inside, device1.Get()));
+		assert(plain.fence != nullptr && lifecycle_on(plain.fence, device1.Get()));
+		for (int i = 0; i < 4; i++)
+		{
+			assert(plain.allocator[i] != nullptr && lifecycle_on(plain.allocator[i], device1.Get()));
+			assert(plain.views[i] != nullptr && lifecycle_on(plain.views[i], device1.Get()) && plain.sent_of[i] == 0);
+		}
+		assert(plain.sent == 0 && plain.plains == 0);
 	}
 	// The passes: let the complete set go, then make the real build fail at each of its points in turn.
 	pass_forget();
@@ -319,9 +334,13 @@ static void test_device_lifecycle()
 			assert(hold.slot == 2 && hold.mask_us == 0);
 		}
 		assert(hold_hud_build_state() == HoldBuildState::Untried);
-		assert(g_plain_list == nullptr && g_plain_inside == nullptr && g_plain_fence == nullptr && g_plain_sent == 0 && g_plains == 0);
-		for (int i = 0; i < 4; i++)
-			assert(g_plain_allocator[i] == nullptr && g_plain_views[i] == nullptr && g_plain_sent_of[i] == 0);
+		{
+			const PlainObjects plain = plain_get();
+			assert(plain.list == nullptr && plain.inside == nullptr && plain.fence == nullptr && plain.sent == 0 && plain.plains == 0);
+			for (int i = 0; i < 4; i++)
+				assert(plain.allocator[i] == nullptr && plain.views[i] == nullptr && plain.sent_of[i] == 0);
+		}
+		assert(plain_build_state() == PlainBuildState::Untried);
 		// The layer's thread has left, and its own queue, fence, list, allocator and upload buffer are gone.
 		assert(g_over_thread == nullptr && !g_over_stop.load());
 		assert(g_over_queue == nullptr && g_over_fence == nullptr && g_over_sent.load() == 0 && !g_over_tried);
